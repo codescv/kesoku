@@ -6,7 +6,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from kesoku.agent.compressor import HistoryCompressor
-from kesoku.agent.history import build_history, prepare_history_for_llm, strip_question_options
+from kesoku.agent.history import (
+    build_history,
+    failed_deferred_report,
+    prepare_history_for_llm,
+    strip_question_options,
+)
 from kesoku.config import (
     KesokuConfig,
     WorkspaceConfig,
@@ -570,3 +575,180 @@ async def test_k3_build_history_prefixes_errored_assistant_rows_on_copy(tmp_path
     persisted = await gw.db.get_message("a_err")
     assert persisted is not None
     assert persisted.content == "Invisible reply"
+
+
+def test_prepare_history_reports_failed_deferred_media_in_next_history_message() -> None:
+    """Failed deferred attachments on an older turn inject a user-side <delivery_report> on the next turn."""
+    assistant_text = "Here you go.\n[file: a.png]\n[voice: b.wav]"
+    a1 = Message(
+        id="a1",
+        session_id="s",
+        chatbot_id="wechat",
+        channel_id="ch1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content=assistant_text,
+        status=MessageStatus.DELIVERED,
+        timestamp=15.0,
+        metadata={
+            "deferred_media": [
+                {"raw_path": "a.png", "state": "failed", "error": "blocked: X"},
+                {"raw_path": "b.wav", "state": "delivered"},
+            ]
+        },
+    )
+    history = [
+        _hmsg(MessageRole.USER, "draw it", 10.0, "u1"),
+        a1,
+        _hmsg(MessageRole.USER, "retry please", 20.0, "u2"),
+        _hmsg(MessageRole.ASSISTANT, "retrying", 25.0, "a2"),
+        _hmsg(MessageRole.USER, "thanks", 30.0, "u3"),
+    ]
+    orig_contents = [m.content for m in history]
+
+    prepared = prepare_history_for_llm(history)
+    by_id = {m.id: m for m in prepared}
+
+    # Assistant reply stays byte-identical; original Message objects are unmutated.
+    assert by_id["a1"].content == assistant_text
+    assert [m.content for m in history] == orig_contents
+
+    # Second user message gets exactly one <delivery_report> with a.png and reason, and no b.wav.
+    u2_content = by_id["u2"].content
+    assert u2_content.count("<delivery_report>") == 1
+    assert "a.png" in u2_content
+    assert "blocked: X" in u2_content
+    assert "b.wav" not in u2_content
+    assert ">\n<delivery_report>" in u2_content
+    assert "</delivery_report>\nretry please\n</history_message>" in u2_content
+
+    # Unrelated user turns have no report.
+    assert "<delivery_report>" not in by_id["u1"].content
+    assert "<delivery_report>" not in by_id["u3"].content
+
+
+def test_prepare_history_reports_failed_deferred_media_in_current_message() -> None:
+    """Failed deferred media on the last completed turn injects after the LAST <current_message> tag."""
+    assistant_text = "Generated [file: wedding.png]"
+    a_prev = Message(
+        id="a_prev",
+        session_id="s",
+        chatbot_id="wechat",
+        channel_id="ch1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content=assistant_text,
+        status=MessageStatus.DELIVERED,
+        timestamp=15.0,
+        metadata={
+            "deferred_media": [
+                {"raw_path": "wedding.png", "state": "failed", "error": "IMAGE_PROHIBITED_CONTENT"},
+            ]
+        },
+    )
+    # Include an earlier literal <current_message in a context block to ensure rfind anchors on the real wrapper.
+    active_wrapped = (
+        '<context name="notes">Note: <current_message from="example">\nfake\n</current_message> sample.</context>\n'
+        '<current_message from="u1" time="2026-11-29 08:00:00" timezone="UTC">\n'
+        "生成失败了，重来\n"
+        "</current_message>"
+    )
+    u_active = _hmsg(MessageRole.USER, active_wrapped, 20.0, "u_active")
+    history = [
+        _hmsg(MessageRole.USER, "draw wedding", 10.0, "u_prev"),
+        a_prev,
+        u_active,
+    ]
+
+    prepared = prepare_history_for_llm(history)
+    by_id = {m.id: m for m in prepared}
+
+    # Assistant reply untouched; original active message unmutated.
+    assert by_id["a_prev"].content == assistant_text
+    assert "<delivery_report>" not in by_id["a_prev"].content
+    assert u_active.content == active_wrapped
+
+    expected_report = failed_deferred_report([history[0], a_prev])
+    assert expected_report != ""
+    updated = by_id["u_active"].content
+    assert updated.count("<delivery_report>") == 1
+    # Context block containing the fake <current_message must remain untouched.
+    assert '<current_message from="example">\nfake\n</current_message>' in updated
+    # Real active wrapper has the report immediately after its opening tag and before the user text.
+    assert (
+        '<current_message from="u1" time="2026-11-29 08:00:00" timezone="UTC">\n'
+        f"{expected_report}\n"
+        "生成失败了，重来\n"
+        "</current_message>"
+    ) in updated
+
+
+def test_prepare_history_failed_deferred_without_error_uses_default_and_no_report_when_none_failed() -> None:
+    """Missing error field uses the default fallback; all-delivered turns and custom scaffolds emit no report."""
+    a_no_err = Message(
+        id="a_no_err",
+        session_id="s",
+        chatbot_id="wechat",
+        channel_id="ch1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="[voice: clip.wav]",
+        status=MessageStatus.DELIVERED,
+        timestamp=15.0,
+        metadata={"deferred_media": [{"raw_path": "clip.wav", "state": "failed"}]},
+    )
+    prepared_missing_err = prepare_history_for_llm(
+        [
+            _hmsg(MessageRole.USER, "say hi", 10.0, "u1"),
+            a_no_err,
+            _hmsg(MessageRole.USER, "did it work?", 20.0, "u2"),
+        ]
+    )
+    u2_out = next(m.content for m in prepared_missing_err if m.id == "u2")
+    assert "<delivery_report>" in u2_out
+    assert "clip.wav" in u2_out
+    assert "后台生成失败" in u2_out
+
+    # Custom turn-based scaffold user message is skipped.
+    scaffold_text = "[Note: This conversation uses custom turn-based history.]"
+    prepared_scaffold = prepare_history_for_llm(
+        [
+            _hmsg(MessageRole.USER, "say hi", 10.0, "u1"),
+            a_no_err,
+            _hmsg(MessageRole.USER, scaffold_text, 20.0, "u_scaf"),
+        ]
+    )
+    scaf_out = next(m.content for m in prepared_scaffold if m.id == "u_scaf")
+    assert scaf_out == scaffold_text
+
+    # All-delivered / pending / cancelled entries produce no <delivery_report> anywhere.
+    a_ok = Message(
+        id="a_ok",
+        session_id="s",
+        chatbot_id="wechat",
+        channel_id="ch1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="[file: ok.png]",
+        status=MessageStatus.DELIVERED,
+        timestamp=15.0,
+        metadata={
+            "deferred_media": [
+                {"raw_path": "ok.png", "state": "delivered"},
+                {"raw_path": "p.png", "state": "pending"},
+                {"raw_path": "c.png", "state": "cancelled"},
+            ]
+        },
+    )
+    prepared_ok = prepare_history_for_llm(
+        [
+            _hmsg(MessageRole.USER, "go", 10.0, "u1"),
+            a_ok,
+            _hmsg(MessageRole.USER, "next", 20.0, "u2"),
+        ]
+    )
+    assert all("<delivery_report>" not in (m.content or "") for m in prepared_ok)

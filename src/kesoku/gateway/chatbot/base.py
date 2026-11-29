@@ -1683,8 +1683,15 @@ class Chatbot(ABC):
 
         task.add_done_callback(_cleanup_done)
 
-    async def _set_deferred_entry_state(self, message: Message, entry_index: int, new_state: str) -> None:
-        """Update ``message.metadata['deferred_media'][entry_index]['state']`` under lock and persist."""
+    async def _set_deferred_entry_state(
+        self,
+        message: Message,
+        entry_index: int,
+        new_state: str,
+        *,
+        reason: str | None = None,
+    ) -> None:
+        """Update a deferred_media entry's ``state`` (and optional ``error``) under lock and persist."""
         lock = self._get_metadata_lock(message.id)
         async with lock:
             canonical_msg = self._deferred_messages.get(message.id, message)
@@ -1696,6 +1703,8 @@ class Chatbot(ABC):
             entry = entries[entry_index]
             if isinstance(entry, dict):
                 entry["state"] = new_state
+                if reason:
+                    entry["error"] = reason
                 await self._persist_message_metadata_locked(canonical_msg)
 
     async def _safe_fail_deferred(
@@ -1860,8 +1869,9 @@ class Chatbot(ABC):
                 if isinstance(live_marker, dict) and live_marker:
                     live_job_id = str(live_marker.get("job_id") or "").strip()
                     if expected_job_id and live_job_id and live_job_id != expected_job_id:
-                        await self._set_deferred_entry_state(message, entry_index, "failed")
-                        await self._safe_fail_deferred(handle, "已被新任务取代", message, segment)
+                        reason = "已被新任务取代"
+                        await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
+                        await self._safe_fail_deferred(handle, reason, message, segment)
                         return
                     effective_marker = live_marker
                     timeout_sec = clamp_timeout_sec(effective_marker)
@@ -1894,8 +1904,9 @@ class Chatbot(ABC):
                             f"Deferred delivery failed for '{target_path}' in session {message.session_id}: {exc}",
                             exc_info=True,
                         )
-                        await self._set_deferred_entry_state(message, entry_index, "failed")
-                        await self._safe_fail_deferred(handle, "附件上传失败", message, segment)
+                        reason = "附件上传失败"
+                        await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
+                        await self._safe_fail_deferred(handle, reason, message, segment)
                         return
 
                     await self._set_deferred_entry_state(message, entry_index, "delivered")
@@ -1908,7 +1919,7 @@ class Chatbot(ABC):
                         await asyncio.to_thread(unlink_if_job_matches, error_path, expected_job_id)
                         await asyncio.to_thread(unlink_if_job_matches, pending_path, expected_job_id)
                         reason = sanitize_error_reason(err_dict.get("error"), default="后台生成失败")
-                        await self._set_deferred_entry_state(message, entry_index, "failed")
+                        await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
                         await self._safe_fail_deferred(handle, reason, message, segment)
                         return
 
@@ -1918,8 +1929,9 @@ class Chatbot(ABC):
                         dead_since = now_mono
                     elif now_mono - dead_since >= grace_sec:
                         await asyncio.to_thread(unlink_if_job_matches, pending_path, expected_job_id)
-                        await self._set_deferred_entry_state(message, entry_index, "failed")
-                        await self._safe_fail_deferred(handle, "后台生成进程异常退出", message, segment)
+                        reason = "后台生成进程异常退出"
+                        await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
+                        await self._safe_fail_deferred(handle, reason, message, segment)
                         return
                 else:
                     dead_since = None
@@ -1929,22 +1941,24 @@ class Chatbot(ABC):
                         missing_since = now_mono
                     elif now_mono - missing_since >= grace_sec:
                         recheck = await asyncio.to_thread(read_json_dict, pending_path)
-                        await self._set_deferred_entry_state(message, entry_index, "failed")
                         if (
                             isinstance(recheck, dict)
                             and recheck
                             and expected_job_id
                             and str(recheck.get("job_id") or "").strip() not in ("", expected_job_id)
                         ):
-                            await self._safe_fail_deferred(handle, "已被新任务取代", message, segment)
+                            reason = "已被新任务取代"
                         else:
-                            await self._safe_fail_deferred(handle, "生成任务中断", message, segment)
+                            reason = "生成任务中断"
+                        await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
+                        await self._safe_fail_deferred(handle, reason, message, segment)
                         return
 
                 if time.time() > created_at + timeout_sec:
                     await terminate_deferred_worker(target_path, effective_marker)
-                    await self._set_deferred_entry_state(message, entry_index, "failed")
-                    await self._safe_fail_deferred(handle, "生成超时", message, segment)
+                    reason = "生成超时"
+                    await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
+                    await self._safe_fail_deferred(handle, reason, message, segment)
                     return
 
                 if dead_since is not None or missing_since is not None:
