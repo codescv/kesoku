@@ -413,6 +413,10 @@ async def test_wechat_deferred_send_later_and_failure_text(tmp_path: Any) -> Non
     _write_json(f"{img_err}.error.json", {"v": 1, "job_id": "wx2", "error": "quota exceeded"})
 
     await _wait_until(lambda: any("附件生成失败 (failed_card.png): quota exceeded" in t for t in sent_texts))
+    saved_wx_err = await db.get_message("m_wx2")
+    assert saved_wx_err is not None
+    assert saved_wx_err.metadata["deferred_media"][0]["state"] == "failed"
+    assert saved_wx_err.metadata["deferred_media"][0]["error"] == "quota exceeded"
 
     # Inline in-order voice on WeChat (`_voice_inline_wait_sec > 0`): waits inline and delivers before trailing text!
     wx_events: list[str] = []
@@ -742,6 +746,7 @@ async def test_dead_worker_pid_backfill_and_grace_period(tmp_path: Any) -> None:
     assert "后台生成进程异常退出" in handle.edit.await_args.kwargs["content"]
     saved = await db.get_message(msg.id)
     assert saved is not None and saved.metadata["deferred_media"][0]["state"] == "failed"
+    assert saved.metadata["deferred_media"][0]["error"] == "后台生成进程异常退出"
 
 
 @pytest.mark.asyncio
@@ -789,6 +794,10 @@ async def test_timeout_clamping_and_worker_termination(tmp_path: Any) -> None:
 
         await _wait_until(lambda: handle.edit.await_count == 1)
         assert "生成超时" in handle.edit.await_args.kwargs["content"]
+        saved_to = await db.get_message(msg.id)
+        assert saved_to is not None
+        assert saved_to.metadata["deferred_media"][0]["state"] == "failed"
+        assert saved_to.metadata["deferred_media"][0]["error"] == "生成超时"
         sleeper.wait(timeout=5)
         assert not is_pid_alive(sleeper.pid)
         assert not os.path.exists(f"{target}.pending.json")

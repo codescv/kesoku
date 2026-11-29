@@ -214,6 +214,73 @@ def segment_logical_turns(history: list[Message]) -> list[list[Message]]:
     return turns
 
 
+def failed_deferred_report(turn: list[Message]) -> str:
+    """Build a user-side ``<delivery_report>`` listing failed deferred attachments from a turn.
+
+    Inspects ASSISTANT TEXT messages in ``turn`` and collects every ``metadata['deferred_media']``
+    entry whose ``state == 'failed'`` in metadata order.
+
+    Args:
+        turn: Logical turn message list.
+
+    Returns:
+        A single ``<delivery_report>...</delivery_report>`` element if any attachment failed,
+        otherwise an empty string.
+    """
+    items: list[str] = []
+    for m in turn:
+        if m.role != MessageRole.ASSISTANT or m.type != MessageType.TEXT:
+            continue
+        metadata = m.metadata if isinstance(m.metadata, dict) else None
+        if not metadata:
+            continue
+        entries = metadata.get("deferred_media")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("state") != "failed":
+                continue
+            raw_path = str(entry.get("raw_path") or "").strip()
+            if raw_path:
+                name = raw_path
+            else:
+                path_val = str(entry.get("path") or "").strip()
+                name = os.path.basename(path_val) or path_val or "attachment"
+            error_text = str(entry.get("error") or "").strip() or "后台生成失败"
+            items.append(f"{name} — {error_text}")
+    if not items:
+        return ""
+    return f"<delivery_report>previous reply attachments NOT delivered: {'; '.join(items)}</delivery_report>"
+
+
+def _insert_delivery_report_into_current_message(content: str, report: str) -> str:
+    """Insert ``report`` immediately after the last ``<current_message ...>`` opening tag.
+
+    Uses ``rfind`` so earlier pinned/context blocks that might literally contain
+    ``<current_message`` cannot hijack the anchor.
+
+    Args:
+        content: Active user message content already wrapped in ``<current_message ...>``.
+        report: Non-empty ``<delivery_report>...</delivery_report>`` element.
+
+    Returns:
+        Updated content with ``report`` placed right after the last opening tag.
+    """
+    search_end = len(content)
+    while True:
+        idx = content.rfind("<current_message", 0, search_end)
+        if idx == -1:
+            return f"{report}\n{content}"
+        tag_end = content.find(">", idx)
+        if tag_end != -1:
+            if tag_end + 1 < len(content) and content[tag_end + 1] == "\n":
+                insert_pos = tag_end + 2
+                return f"{content[:insert_pos]}{report}\n{content[insert_pos:]}"
+            insert_pos = tag_end + 1
+            return f"{content[:insert_pos]}\n{report}\n{content[insert_pos:]}"
+        search_end = idx
+
+
 def prepare_history_for_llm(
     history: list[Message],
     max_historical_tool_chars: int = 500,
@@ -243,7 +310,8 @@ def prepare_history_for_llm(
     # 2. Clean each turn logically based on its completion status.
     # The very last turn in the list is the active turn, which is kept in full detail.
     # All prior turns are completed turns, which are cleaned.
-    cleaned_turns = []
+    cleaned_turns: list[list[Message]] = []
+    turn_delivery_reports: list[str] = []
     num_turns = len(turns)
     for idx, turn in enumerate(turns):
         is_latest = idx == num_turns - 1
@@ -253,7 +321,9 @@ def prepare_history_for_llm(
         if is_latest:
             # Keep all thoughts and details in the latest/active turn
             cleaned_turns.append(turn)
+            turn_delivery_reports.append("")
         else:
+            turn_delivery_reports.append(failed_deferred_report(turn))
             # Completed turn: strip thoughts, signatures, truncate tool results, and clean historical user attachments
             clean_turn = []
             for m in turn:
@@ -369,16 +439,24 @@ def prepare_history_for_llm(
                 clean_turn.append(m)
             cleaned_turns.append(clean_turn)
 
-    # 3. Flatten turns and add user headers.
+    # 3. Flatten turns and add user headers (plus previous-turn deferred delivery reports on the first USER message).
     final_history = []
-    for turn in cleaned_turns:
+    for turn_idx, turn in enumerate(cleaned_turns):
+        pending_report = turn_delivery_reports[turn_idx - 1] if turn_idx > 0 else ""
+        report_injected = False
         for m in turn:
             if m.role == MessageRole.USER:
                 # Don't add header to the custom scaffold message
                 if "[Note: This conversation uses custom turn-based" in m.content:
                     final_history.append(m)
                 elif "<current_message" in m.content:
-                    final_history.append(m)
+                    if pending_report and not report_injected:
+                        m_copy = m.model_copy()
+                        m_copy.content = _insert_delivery_report_into_current_message(m_copy.content, pending_report)
+                        final_history.append(m_copy)
+                        report_injected = True
+                    else:
+                        final_history.append(m)
                 else:
                     m_copy = m.model_copy()
                     msg_time = datetime.datetime.fromtimestamp(m_copy.timestamp).astimezone()
@@ -391,9 +469,13 @@ def prepare_history_for_llm(
                     except Exception:
                         tz_name = msg_time.tzname() or "UTC"
 
+                    report_prefix = ""
+                    if pending_report and not report_injected:
+                        report_prefix = f"{pending_report}\n"
+                        report_injected = True
                     m_copy.content = (
                         f'<history_message from="{sender_name}" time="{time_str}" timezone="{tz_name}">\n'
-                        f"{m_copy.content}\n"
+                        f"{report_prefix}{m_copy.content}\n"
                         "</history_message>"
                     )
                     final_history.append(m_copy)
