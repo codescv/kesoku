@@ -447,7 +447,7 @@ class RequestHandlers:
         await self.app.emit_session_event(
             session_id, "session.updated", {"session_id": session_id, "title": title, "updated_at": now}
         )
-        return {"session_id": session_id, "title": title, "updated_at": now}
+        return {"ok": True, "session_id": session_id, "title": title, "updated_at": now}
 
     async def handle_session_delete(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`session.delete{session_id}`: only sessions owned by the app channel may be deleted."""
@@ -459,7 +459,7 @@ class RequestHandlers:
         await self.app.gateway.delete_session(session_id)
         self.app.forget_session(session_id)
         await self.app.broadcast("session.deleted", {"session_id": session_id})
-        return {"session_id": session_id, "deleted": True}
+        return {"ok": True, "session_id": session_id, "deleted": True}
 
     def _session_notes_target(self, session: Any) -> tuple[str, str]:
         """Resolve and jail `(staging_dir, notes_path)` for `session` inside `sessions_dir`."""
@@ -682,7 +682,7 @@ class RequestHandlers:
         if agent is not None:
             await agent.stop_session_worker(session_id, immediate=False)
         self.app._active_turns.pop(session_id, None)
-        return {"session_id": session_id, "stopped": True}
+        return {"ok": True, "session_id": session_id, "stopped": True}
 
     # ------------------------------------------------------------------ modes & prefs
     async def handle_mode_start(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
@@ -697,7 +697,7 @@ class RequestHandlers:
             raise ProtocolError("BAD_REQUEST", "prefs must be an object")
         defer = bool(payload.get("defer", False))
         ack = await self.app.start_mode(session_id, mode_id, ctx.device_id, prefs or None, defer=defer)
-        return {"session_id": session_id, "mode_id": mode_id, **(ack or {})}
+        return {"ok": True, "session_id": session_id, "mode_id": mode_id, **(ack or {})}
 
     async def handle_mode_stop(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`mode.stop{session_id, instance_id?, defer?}`: inject the configured stop prompt (or defer)."""
@@ -707,7 +707,7 @@ class RequestHandlers:
         ack = await self.app.stop_mode(
             session_id, ctx.device_id, optional_str(payload, "instance_id", max_len=64), defer=defer
         )
-        return {"session_id": session_id, **(ack or {})}
+        return {"ok": True, "session_id": session_id, **(ack or {})}
 
     async def handle_mode_prefs_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`mode.prefs.set{session_id, prefs}`: persist opaque per-session prefs (≤ 4 KiB, zero LLM turns)."""
@@ -717,7 +717,7 @@ class RequestHandlers:
             raise ProtocolError("BAD_REQUEST", "prefs must be an object")
         await self._get_session(session_id)
         merged = await self.apply_mode_prefs(session_id, prefs)
-        return {"session_id": session_id, "prefs": merged}
+        return {"ok": True, "session_id": session_id, "prefs": merged}
 
     async def handle_mode_defaults_get(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`mode.defaults.get{mode_id?}` -> `{defaults: {mode_id: {...}}}` persisted in SQLite `app_meta`."""
@@ -924,7 +924,7 @@ class RequestHandlers:
             if override is None:
                 raise ProtocolError("BAD_REQUEST", "llm_override is invalid or not in allowed_models")
         await asyncio.to_thread(self.db.upsert_app_session_prefs, session_id, llm_override=override)
-        return {"session_id": session_id, "llm_override": override}
+        return {"ok": True, "session_id": session_id, "llm_override": override}
 
     async def handle_role_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`role.set{session_id, role}`: rebind the session persona in place (stops the current worker)."""
@@ -936,7 +936,7 @@ class RequestHandlers:
         await self.app.emit_session_event(
             session_id, "session.updated", {"session_id": session_id, "role": role, "updated_at": now}
         )
-        return {"session_id": session_id, "role": role}
+        return {"ok": True, "session_id": session_id, "role": role}
 
     # ------------------------------------------------------------------ memory files
     def _memory_target(self, role: str, rel_path: Any) -> tuple[str, str, str]:
@@ -1063,7 +1063,7 @@ class RequestHandlers:
         if err:
             raise ProtocolError("BAD_REQUEST", err)
         size = await self._write_memory(role, mem_dir, abs_path, content)
-        return {"role": role, "rel_path": rel, "bytes": size}
+        return {"ok": True, "role": role, "rel_path": rel, "bytes": size}
 
     async def handle_memory_pin(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`memory.pin{role, rel_path, pinned}`: toggle frontmatter `visibility: PINNED`."""
@@ -1079,7 +1079,7 @@ class RequestHandlers:
         if err:
             raise ProtocolError("BAD_REQUEST", err)
         await self._write_memory(role, mem_dir, abs_path, updated)
-        return {"role": role, "rel_path": rel, "pinned": pinned}
+        return {"ok": True, "role": role, "rel_path": rel, "pinned": pinned}
 
     # ------------------------------------------------------------------ devices
     async def handle_device_list(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1108,7 +1108,7 @@ class RequestHandlers:
         if row is None:
             raise ProtocolError("NOT_FOUND", "device not found")
         revoked = await self.app.pairing.revoke(device_id)
-        return {"device_id": device_id, "revoked": True, "changed": revoked}
+        return {"ok": True, "device_id": device_id, "revoked": True, "changed": revoked}
 
     # ------------------------------------------------------------------ media
     def _hydrate_roots(self) -> list[str]:

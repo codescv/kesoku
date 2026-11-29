@@ -223,6 +223,7 @@ async def test_session_create_open_list_rename_and_reply_routing(env) -> None:
 
     renamed = await rpc(env, "session.rename", {"session_id": sid, "title": "Renamed"})
     assert renamed["type"] == "session.rename.result"
+    assert renamed["payload"]["ok"] is True
     assert (await env["gw"].db.get_session(sid)).title == "Renamed"
 
     missing = await rpc(env, "session.open", {"session_id": "deadbeef"})
@@ -3168,3 +3169,69 @@ def test_set_app_mode_defaults_preserves_begin_immediate_error(tmp_path) -> None
     db.connection_provider = _Provider()  # type: ignore[assignment]
     with pytest.raises(sqlite3.OperationalError, match="database is locked"):
         db.set_app_mode_defaults_for("quiz", {"level": "hard"})
+
+
+async def test_ok_flag_on_mutation_replies_and_protocol_error_warning(env, caplog, monkeypatch) -> None:
+    sid = await create_session(env, title="Initial")
+
+    renamed = await rpc(env, "session.rename", {"session_id": sid, "title": "Updated"})
+    assert renamed["type"] == "session.rename.result"
+    assert renamed["payload"]["ok"] is True
+    assert renamed["payload"]["session_id"] == sid
+    assert renamed["payload"]["title"] == "Updated"
+
+    stopped = await rpc(env, "turn.stop", {"session_id": sid})
+    assert stopped["type"] == "turn.stop.result"
+    assert stopped["payload"]["ok"] is True
+
+    started = await rpc(env, "mode.start", {"session_id": sid, "mode_id": "quiz", "defer": True})
+    assert started["type"] == "mode.start.result"
+    assert started["payload"]["ok"] is True
+
+    mode_stopped = await rpc(env, "mode.stop", {"session_id": sid, "defer": True})
+    assert mode_stopped["type"] == "mode.stop.result"
+    assert mode_stopped["payload"]["ok"] is True
+
+    prefs = await rpc(env, "mode.prefs.set", {"session_id": sid, "prefs": {"level": "hard"}})
+    assert prefs["type"] == "mode.prefs.set.result"
+    assert prefs["payload"]["ok"] is True
+
+    model = await rpc(env, "model.set", {"session_id": sid, "llm_override": {"model_name": "model-a"}})
+    assert model["type"] == "model.set.result"
+    assert model["payload"]["ok"] is True
+
+    role = await rpc(env, "role.set", {"session_id": sid, "role": "other_role"})
+    assert role["type"] == "role.set.result"
+    assert role["payload"]["ok"] is True
+
+    mem_put = await rpc(env, "memory.put", {"role": "helper", "rel_path": "user/profile.md", "content": "- tea\n"})
+    assert mem_put["type"] == "memory.put.result"
+    assert mem_put["payload"]["ok"] is True
+
+    mem_pin = await rpc(env, "memory.pin", {"role": "helper", "rel_path": "user/profile.md", "pinned": True})
+    assert mem_pin["type"] == "memory.pin.result"
+    assert mem_pin["payload"]["ok"] is True
+
+    await rpc(env, "device.list", {}, device="dev-temp")
+    revoked = await rpc(env, "device.revoke", {"device_id": "dev-temp"}, device="dev-1")
+    assert revoked["type"] == "device.revoke.result"
+    assert revoked["payload"]["ok"] is True
+
+    deleted = await rpc(env, "session.delete", {"session_id": sid})
+    assert deleted["type"] == "session.delete.result"
+    assert deleted["payload"]["ok"] is True
+    assert deleted["payload"]["deleted"] is True
+
+    # ProtocolError in dispatch_request logs a WARNING record.
+    adapter_logger = logging.getLogger("kesoku.gateway.chatbot.app.adapter")
+    monkeypatch.setattr(adapter_logger, "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="kesoku.gateway.chatbot.app.adapter"):
+        err = await rpc(env, "session.rename", {"session_id": "deadbeef", "title": "Nope"})
+    assert err["type"] == "error" and err["payload"]["code"] == "NOT_FOUND"
+    assert any(
+        rec.levelno == logging.WARNING
+        and "session.rename" in rec.getMessage()
+        and "NOT_FOUND" in rec.getMessage()
+        and "session not found" in rec.getMessage()
+        for rec in caplog.records
+    )

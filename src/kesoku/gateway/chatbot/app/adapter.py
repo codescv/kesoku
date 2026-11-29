@@ -470,6 +470,7 @@ class AppChatbot(Chatbot):
         try:
             result = await handler(ctx, payload)
         except ProtocolError as e:
+            logger.warning("App request '%s' rejected (%s): %s", event_type, e.code, e.message)
             await self.send_raw(make_error(e.code, e.message, reply_to=req_id, device_id=device_id))
             return
         except TimeoutError as e:
