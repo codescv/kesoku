@@ -58,6 +58,8 @@ APP_CHANNEL_PREFIX = "app:"
 MAINTENANCE_INTERVAL_SECONDS = 600.0
 PAIRING_POLL_SECONDS = 1.0
 TURN_EVENT_BODY_MAX_CHARS = 4000
+ACTIVE_TURN_EVENTS_MAX = 30
+ACTIVE_TURN_EVENT_BODY_MAX_CHARS = 500
 FINALIZED_TURNS_MAX = 2048
 CLIENT_MSG_CACHE_MAX = 4096
 ENGINE_CONTROL_TYPES = frozenset(
@@ -241,11 +243,23 @@ class AppChatbot(Chatbot):
         await self.emit_session_event(session_id, "state.sync", payload)
 
     def active_turn_snapshot(self, session_id: str) -> dict[str, Any] | None:
-        """Return `{turn_id, round_id, preview_text}` of the session's in-flight streamed turn, if any."""
+        """Return a snapshot of the session's in-flight turn (timing, preview text, events), if any."""
         turn = self._active_turns.get(session_id)
         if not turn:
             return None
-        return {"turn_id": turn["turn_id"], "round_id": turn["round_id"], "preview_text": turn["text"]}
+        elapsed_ms = max(0, int((time.monotonic() - float(turn["started_mono"])) * 1000))
+        snap: dict[str, Any] = {
+            "turn_id": turn["turn_id"],
+            "round_id": turn["round_id"],
+            "preview_text": turn["text"],
+            "started_at": float(turn["started_at"]),
+            "elapsed_ms": elapsed_ms,
+        }
+        if turn.get("thinking_ms") is not None:
+            snap["thinking_ms"] = int(turn["thinking_ms"])
+        if turn.get("events"):
+            snap["events"] = [dict(e) for e in turn["events"]]
+        return snap
 
     def forget_session(self, session_id: str) -> None:
         """Drop in-memory state of a deleted session."""
@@ -649,7 +663,7 @@ class AppChatbot(Chatbot):
             msg.metadata["app_seq"] = seq
             # Register the turn as in-flight right away so every device (and snapshots / resumes) can show a
             # typing indicator before the first token arrives (also when streaming is disabled).
-            self._active_turns[session_id] = {"turn_id": msg.id, "round_id": 0, "text": ""}
+            self._active_turns[session_id] = self._make_active_turn(msg.id, started_at=float(msg.timestamp))
             await self.send_raw(
                 make_envelope("stream.clear", {"turn_id": msg.id, "round_id": 0}, session_id=session_id)
             )
@@ -917,9 +931,40 @@ class AppChatbot(Chatbot):
         # Always clear: a self-healing retry finalizes under a different turn id than the one registered.
         self._active_turns.pop(session_id, None)
 
+    @staticmethod
+    def _make_active_turn(turn_id: str, *, started_at: float | None = None) -> dict[str, Any]:
+        return {
+            "turn_id": turn_id,
+            "round_id": 0,
+            "text": "",
+            "started_at": float(started_at) if started_at is not None else time.time(),
+            "started_mono": time.monotonic(),
+            "thinking_ms": None,
+            "events": [],
+        }
+
+    def _record_active_turn_event(self, session_id: str, turn_id: str, payload: dict[str, Any]) -> None:
+        active = self._active_turns.get(session_id)
+        if active is None or active.get("turn_id") != turn_id:
+            return
+        events: list[dict[str, Any]] = active.setdefault("events", [])
+        entry = dict(payload)
+        if isinstance(entry.get("body"), str) and len(entry["body"]) > ACTIVE_TURN_EVENT_BODY_MAX_CHARS:
+            entry["body"] = entry["body"][:ACTIVE_TURN_EVENT_BODY_MAX_CHARS]
+        msg_id = entry.get("message_id")
+        kind = entry.get("kind")
+        if msg_id:
+            for i, existing in enumerate(events):
+                if existing.get("message_id") == msg_id and existing.get("kind") == kind:
+                    events[i] = entry
+                    return
+        events.append(entry)
+        if len(events) > ACTIVE_TURN_EVENTS_MAX:
+            del events[:-ACTIVE_TURN_EVENTS_MAX]
+
     def _ensure_active_turn(self, session_id: str, turn_id: str) -> None:
         if not self._turn_finalized(turn_id) and session_id not in self._active_turns:
-            self._active_turns[session_id] = {"turn_id": turn_id, "round_id": 0, "text": ""}
+            self._active_turns[session_id] = self._make_active_turn(turn_id)
 
     async def _on_stream(self, channel_id: str, session_id: str, turn_id: str, text: str | None) -> None:
         """Convert cumulative preview updates into `stream.delta` / `stream.clear` (unsequenced)."""
@@ -927,7 +972,7 @@ class AppChatbot(Chatbot):
             return
         active = self._active_turns.get(session_id)
         if active is None or active["turn_id"] != turn_id:
-            active = {"turn_id": turn_id, "round_id": 0, "text": ""}
+            active = self._make_active_turn(turn_id)
             self._active_turns[session_id] = active
         if text is None:
             await self.send_raw(
@@ -937,6 +982,7 @@ class AppChatbot(Chatbot):
             )
             active["round_id"] += 1
             active["text"] = ""
+            active["thinking_ms"] = None
             return
         prev = active["text"]
         if text.startswith(prev):
@@ -944,16 +990,20 @@ class AppChatbot(Chatbot):
         else:
             offset, delta = 0, text
         active["text"] = text
+        if text.strip() and active.get("thinking_ms") is None:
+            active["thinking_ms"] = max(0, int((time.monotonic() - float(active["started_mono"])) * 1000))
         if not delta and offset:
             return
-        await self.send_raw(
-            make_envelope(
-                "stream.delta",
-                {"turn_id": turn_id, "round_id": active["round_id"], "offset": offset, "delta": delta,
-                 "phase": "text"},
-                session_id=session_id,
-            )
-        )
+        payload: dict[str, Any] = {
+            "turn_id": turn_id,
+            "round_id": active["round_id"],
+            "offset": offset,
+            "delta": delta,
+            "phase": "text",
+        }
+        if active.get("thinking_ms") is not None:
+            payload["thinking_ms"] = int(active["thinking_ms"])
+        await self.send_raw(make_envelope("stream.delta", payload, session_id=session_id))
 
     # ------------------------------------------------------------------ outbound messages
     def supports_intermediate_messages(self) -> bool:
@@ -1037,15 +1087,21 @@ class AppChatbot(Chatbot):
             kind, title, status = "system", (body.strip().splitlines() or [""])[0][:80], None
         turn_id = self._turn_id_of(message)
         self._ensure_active_turn(message.session_id, turn_id)
+        if message.type == MessageType.TOOL_CALL:
+            active = self._active_turns.get(message.session_id)
+            if active is not None and active.get("turn_id") == turn_id:
+                active["thinking_ms"] = None
         payload: dict[str, Any] = {
             "turn_id": turn_id,
             "kind": kind,
             "message_id": message.id,
             "title": title,
             "body": body[:TURN_EVENT_BODY_MAX_CHARS],
+            "ts": float(message.timestamp),
         }
         if status:
             payload["status"] = status
+        self._record_active_turn_event(message.session_id, turn_id, payload)
         await self.emit_session_event(message.session_id, "turn.event", payload)
 
     async def _emit_tool_result(self, message: Message) -> None:
@@ -1061,9 +1117,11 @@ class AppChatbot(Chatbot):
             "title": str(meta.get("tool_name") or info.get("title") or message.sender or "tool"),
             "body": (message.content or "")[:TURN_EVENT_BODY_MAX_CHARS],
             "status": "error" if meta.get("tool_error") else "ok",
+            "ts": float(message.timestamp),
         }
         if info.get("started") is not None:
             payload["elapsed_ms"] = int((time.monotonic() - float(info["started"])) * 1000)
+        self._record_active_turn_event(message.session_id, turn_id, payload)
         await self.emit_session_event(message.session_id, "turn.event", payload)
 
     async def _deliver_final(self, message: Message) -> None:
@@ -1077,7 +1135,7 @@ class AppChatbot(Chatbot):
             display_name = await self._role_display_name(role_id)
             if display_name:
                 sender["display_name"] = display_name
-        payload = {
+        payload: dict[str, Any] = {
             "message_id": message.id,
             "turn_id": turn_id,
             "segments": wire,
@@ -1086,6 +1144,15 @@ class AppChatbot(Chatbot):
             "sender": sender,
         }
         await self._preflight_self_healing(message, jobs)
+        if message.sender != "Notification":
+            active = self._active_turns.get(message.session_id)
+            if active is not None and (
+                active.get("turn_id") == turn_id or await self._is_self_healing_retry(message)
+            ):
+                thinking_ms = active.get("thinking_ms")
+                if thinking_ms is None:
+                    thinking_ms = max(0, int((time.monotonic() - float(active["started_mono"])) * 1000))
+                payload["thinking_ms"] = int(thinking_ms)
         await self.emit_session_event(message.session_id, "message.final", payload)
         final_ts = max(float(session.updated_at) if session else 0.0, float(message.timestamp))
         await self.gateway.db.update_session_updated_at(message.session_id, final_ts)

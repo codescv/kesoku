@@ -433,7 +433,14 @@ async def test_stream_delta_clear_offsets_and_late_frames_dropped(env) -> None:
     assert [d["payload"]["offset"] for d in deltas] == [0, 3]
     assert deltas[1]["payload"]["delta"] == "lo 世界"
     assert "seq" not in deltas[0]
-    assert bot.active_turn_snapshot(sid) == {"turn_id": "turn-1", "round_id": 0, "preview_text": "Hello 世界"}
+    snap = bot.active_turn_snapshot(sid)
+    assert snap is not None
+    assert snap["turn_id"] == "turn-1"
+    assert snap["round_id"] == 0
+    assert snap["preview_text"] == "Hello 世界"
+    assert isinstance(snap["started_at"], float)
+    assert isinstance(snap["elapsed_ms"], int) and snap["elapsed_ms"] >= 0
+    assert isinstance(snap["thinking_ms"], int) and snap["thinking_ms"] >= 0
     await bot._on_stream("app:x", sid, "turn-1", None)
     clear = link.of_type("stream.clear")[-1]["payload"]
     assert clear == {"turn_id": "turn-1", "round_id": 0}
@@ -1973,7 +1980,14 @@ async def test_v038_turn_active_immediately_after_ingest_and_cleared_on_final(tr
     sid = await create_session(translator_env)
     mid = await _send(translator_env, sid, "t1")
     # Active before any token: snapshot / resume can show the typing indicator, and devices got a stream.clear.
-    assert bot.active_turn_snapshot(sid) == {"turn_id": mid, "round_id": 0, "preview_text": ""}
+    active_snap = bot.active_turn_snapshot(sid)
+    assert active_snap is not None
+    assert active_snap["turn_id"] == mid
+    assert active_snap["round_id"] == 0
+    assert active_snap["preview_text"] == ""
+    assert isinstance(active_snap["started_at"], float)
+    assert isinstance(active_snap["elapsed_ms"], int) and active_snap["elapsed_ms"] >= 0
+    assert "thinking_ms" not in active_snap
     clear = [e for e in link.of_type("stream.clear") if e["session_id"] == sid][-1]
     assert clear["payload"] == {"turn_id": mid, "round_id": 0}
     assert "seq" not in clear
@@ -3235,3 +3249,312 @@ async def test_ok_flag_on_mutation_replies_and_protocol_error_warning(env, caplo
         and "session not found" in rec.getMessage()
         for rec in caplog.records
     )
+
+
+# ---------------------------------------------------------------------------------------------- thinking timer
+
+
+async def test_active_turn_snapshot_timing_and_events_with_dedupe_and_cap(env) -> None:
+    bot, link, gw = env["bot"], env["link"], env["gw"]
+    sid = await create_session(env)
+    ack = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-1", "text": "hi"})
+    turn_id = ack["payload"]["message_id"]
+    user_msg = await gw.db.get_message(turn_id)
+    assert user_msg is not None
+
+    # Simulate 2.4s of thinking elapsed since turn start.
+    bot._active_turns[sid]["started_mono"] -= 2.4
+
+    thought = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.THOUGHT,
+        content="first thought",
+        parent_id=turn_id,
+        timestamp=user_msg.timestamp + 0.5,
+        status=MessageStatus.PENDING,
+    )
+    await bot._emit_turn_event(thought)
+
+    # Same (message_id, kind) updates in-place instead of duplicating.
+    thought_upd = Message(
+        id=thought.id,
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.THOUGHT,
+        content="updated thought",
+        parent_id=turn_id,
+        timestamp=user_msg.timestamp + 0.8,
+        status=MessageStatus.PENDING,
+    )
+    await bot._emit_turn_event(thought_upd)
+
+    tc = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.TOOL,
+        type=MessageType.TOOL_CALL,
+        content="call",
+        parent_id=turn_id,
+        timestamp=user_msg.timestamp + 1.0,
+        metadata={"tool_name": "web_search"},
+        status=MessageStatus.RESPONDED,
+    )
+    await bot._emit_turn_event(tc)
+
+    tr = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="web_search",
+        role=MessageRole.TOOL,
+        type=MessageType.TOOL_RESULT,
+        content="search ok",
+        parent_id=tc.id,
+        timestamp=user_msg.timestamp + 1.6,
+        status=MessageStatus.PENDING,
+    )
+    await bot._emit_tool_result(tr)
+
+    snap = bot.active_turn_snapshot(sid)
+    assert snap is not None
+    assert snap["turn_id"] == turn_id
+    assert snap["started_at"] == pytest.approx(float(user_msg.timestamp))
+    assert snap["elapsed_ms"] >= 2350
+    assert "thinking_ms" not in snap
+    assert len(snap["events"]) == 3
+    assert [e["kind"] for e in snap["events"]] == ["thought", "tool_call", "tool_result"]
+    assert snap["events"][0]["body"] == "updated thought"
+    assert snap["events"][0]["ts"] == pytest.approx(user_msg.timestamp + 0.8)
+    assert snap["events"][1]["ts"] == pytest.approx(user_msg.timestamp + 1.0)
+    assert snap["events"][2]["ts"] == pytest.approx(user_msg.timestamp + 1.6)
+
+    # Wire turn.event envelopes also include ts.
+    wire_events = [e["payload"] for e in link.of_type("turn.event") if e["session_id"] == sid]
+    assert all("ts" in ev and isinstance(ev["ts"], float) for ev in wire_events)
+
+    # Snapshot events are capped at the last 30 entries, bodies clipped to 500 chars (while live wire events keep
+    # full bodies), returned as copies, and total UTF-8 JSON size stays well under 64 KiB even for 4000-char CJK.
+    long_cjk = "测" * 4000
+    for i in range(35):
+        ev = Message(
+            session_id=sid,
+            chatbot_id="app",
+            channel_id=f"app:{sid}",
+            sender="Kesoku",
+            role=MessageRole.ASSISTANT,
+            type=MessageType.THOUGHT,
+            content=f"step {i}:{long_cjk}",
+            parent_id=turn_id,
+            timestamp=user_msg.timestamp + 2.0 + i * 0.01,
+            status=MessageStatus.PENDING,
+        )
+        await bot._emit_turn_event(ev)
+    latest_wire = [e["payload"] for e in link.of_type("turn.event") if e["session_id"] == sid][-1]
+    assert len(latest_wire["body"]) == 4000
+    capped = bot.active_turn_snapshot(sid)
+    assert capped is not None
+    assert len(capped["events"]) == 30
+    assert capped["events"][-1]["body"].startswith("step 34:")
+    assert len(capped["events"][-1]["body"]) == 500
+    assert len(json.dumps(capped, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) < 64 * 1024
+    capped["events"][-1]["body"] = "mutated"
+    assert bot.active_turn_snapshot(sid)["events"][-1]["body"].startswith("step 34:")
+
+
+async def test_stream_thinking_ms_freeze_clear_tool_reset_and_final(env) -> None:
+    bot, link, gw = env["bot"], env["link"], env["gw"]
+    sid = await create_session(env)
+    ack = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-2", "text": "explain"})
+    turn_id = ack["payload"]["message_id"]
+
+    # Whitespace-only stream chunks must NOT freeze thinking_ms.
+    bot._active_turns[sid]["started_mono"] -= 1.5
+    await bot._on_stream(f"app:{sid}", sid, turn_id, "   \n\t ")
+    ws_delta = link.of_type("stream.delta")[-1]["payload"]
+    assert "thinking_ms" not in ws_delta
+    assert "thinking_ms" not in bot.active_turn_snapshot(sid)
+
+    # First non-whitespace chunk freezes thinking_ms in stream.delta and snapshot.
+    bot._active_turns[sid]["started_mono"] -= 1.0  # ~2.5s elapsed
+    await bot._on_stream(f"app:{sid}", sid, turn_id, "   \n\t Hello")
+    d1 = link.of_type("stream.delta")[-1]["payload"]
+    assert "thinking_ms" in d1 and d1["thinking_ms"] >= 2450
+    frozen_r0 = d1["thinking_ms"]
+    snap_r0 = bot.active_turn_snapshot(sid)
+    assert snap_r0["thinking_ms"] == frozen_r0
+
+    # Subsequent chunks keep the exact same frozen thinking_ms even as elapsed_ms grows.
+    bot._active_turns[sid]["started_mono"] -= 3.0  # ~5.5s elapsed
+    await bot._on_stream(f"app:{sid}", sid, turn_id, "   \n\t Hello world")
+    d2 = link.of_type("stream.delta")[-1]["payload"]
+    assert d2["thinking_ms"] == frozen_r0
+    snap_after = bot.active_turn_snapshot(sid)
+    assert snap_after["thinking_ms"] == frozen_r0
+    assert snap_after["elapsed_ms"] >= 5450
+
+    # stream.clear (text=None) resets thinking_ms back to None for the next round.
+    await bot._on_stream(f"app:{sid}", sid, turn_id, None)
+    snap_cleared = bot.active_turn_snapshot(sid)
+    assert snap_cleared["round_id"] == 1
+    assert snap_cleared["preview_text"] == ""
+    assert "thinking_ms" not in snap_cleared
+
+    # Freeze again in round 1, then a TOOL_CALL resets thinking_ms back to None.
+    await bot._on_stream(f"app:{sid}", sid, turn_id, "Drafting...")
+    frozen_r1 = link.of_type("stream.delta")[-1]["payload"]["thinking_ms"]
+    assert frozen_r1 >= 5450
+    assert bot.active_turn_snapshot(sid)["thinking_ms"] == frozen_r1
+
+    tc = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.TOOL,
+        type=MessageType.TOOL_CALL,
+        content="call",
+        parent_id=turn_id,
+        metadata={"tool_name": "lookup"},
+        status=MessageStatus.RESPONDED,
+    )
+    await bot._emit_turn_event(tc)
+    assert "thinking_ms" not in bot.active_turn_snapshot(sid)
+
+    # Freeze final round output and verify message.final carries the frozen thinking_ms.
+    bot._active_turns[sid]["started_mono"] -= 2.0  # ~7.5s elapsed
+    await bot._on_stream(f"app:{sid}", sid, turn_id, "Final answer")
+    frozen_final = link.of_type("stream.delta")[-1]["payload"]["thinking_ms"]
+    assert frozen_final >= 7450
+
+    # Additional time before final delivery must not alter the frozen thinking_ms.
+    bot._active_turns[sid]["started_mono"] -= 4.0
+    final = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="Final answer",
+        parent_id=turn_id,
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(final)
+    await bot.render_outgoing_message(final)
+    fin = [e for e in link.of_type("message.final") if e["session_id"] == sid][-1]
+    assert fin["payload"]["thinking_ms"] == frozen_final
+    assert bot.active_turn_snapshot(sid) is None
+
+
+async def test_message_final_thinking_ms_fallback_for_non_streaming_and_notification(env) -> None:
+    bot, link, gw = env["bot"], env["link"], env["gw"]
+    sid = await create_session(env)
+    ack = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-3", "text": "non-stream"})
+    turn_id = ack["payload"]["message_id"]
+
+    bot._active_turns[sid]["started_mono"] -= 1.8
+
+    # Notification final must not attach thinking_ms or clear the active turn.
+    note = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Notification",
+        role=MessageRole.ASSISTANT,
+        content="Heads up",
+        parent_id=turn_id,
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(note)
+    await bot.render_outgoing_message(note)
+    note_fin = [e for e in link.of_type("message.final") if e["session_id"] == sid][-1]
+    assert "thinking_ms" not in note_fin["payload"]
+    assert bot.active_turn_snapshot(sid) is not None
+
+    # Non-streaming final falls back to total monotonic elapsed ms.
+    final = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="Done without streaming",
+        parent_id=turn_id,
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(final)
+    await bot.render_outgoing_message(final)
+    fin = [e for e in link.of_type("message.final") if e["session_id"] == sid][-1]
+    assert isinstance(fin["payload"]["thinking_ms"], int)
+    assert fin["payload"]["thinking_ms"] >= 1750
+    assert bot.active_turn_snapshot(sid) is None
+
+
+async def test_deliver_final_thinking_ms_turn_id_mismatch_and_self_healing_retry(env) -> None:
+    bot, link, gw = env["bot"], env["link"], env["gw"]
+    sid = await create_session(env)
+    ack_a = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-a", "text": "turn A"})
+    turn_a = ack_a["payload"]["message_id"]
+    ack_b = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-b", "text": "turn B"})
+    turn_b = ack_b["payload"]["message_id"]
+    assert bot.active_turn_snapshot(sid)["turn_id"] == turn_b
+
+    # A late final for turn A while turn B is active must NOT be stamped with turn B's elapsed time.
+    bot._active_turns[sid]["started_mono"] -= 0.2
+    late_a = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="Late reply for A",
+        parent_id=turn_a,
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(late_a)
+    await bot.render_outgoing_message(late_a)
+    fin_a = [e for e in link.of_type("message.final") if e["session_id"] == sid][-1]
+    assert fin_a["payload"]["turn_id"] == turn_a
+    assert "thinking_ms" not in fin_a["payload"]
+
+    # Self-healing retry finalizes under a different turn_id (system retry message) and DOES inherit thinking_ms.
+    ack_c = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "tm-c", "text": "turn C"})
+    turn_c = ack_c["payload"]["message_id"]
+    assert bot.active_turn_snapshot(sid)["turn_id"] == turn_c
+    bot._active_turns[sid]["started_mono"] -= 2.2
+    healing_msg = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="System",
+        role=MessageRole.SYSTEM,
+        type=MessageType.TEXT,
+        content="Retry attachment",
+        status=MessageStatus.PROCESSED,
+        metadata={"is_self_healing_retry": True},
+    )
+    await gw.db.save_message(healing_msg)
+    healed = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="Healed reply",
+        parent_id=healing_msg.id,
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(healed)
+    await bot.render_outgoing_message(healed)
+    fin_healed = [e for e in link.of_type("message.final") if e["session_id"] == sid][-1]
+    assert fin_healed["payload"]["turn_id"] == healing_msg.id
+    assert isinstance(fin_healed["payload"]["thinking_ms"], int)
+    assert fin_healed["payload"]["thinking_ms"] >= 2150
