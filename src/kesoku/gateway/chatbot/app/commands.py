@@ -128,6 +128,7 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _FRONTMATTER_BLOCK_RE = re.compile(r"\A---\r?\n(?P<body>.*?)\r?\n---[ \t]*(?:\r?\n|\Z)", re.DOTALL)
 _VISIBILITY_LINE_RE = re.compile(r"^visibility\s*:.*$", re.MULTILINE)
 CROSS_CHANNEL_IGNORE_GLOBS = ["game-*"]
+_CLIENT_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
 
 
 def _encode_cursor(updated_at: float, session_id: str) -> str:
@@ -279,6 +280,45 @@ class RequestHandlers:
         name = (summary or {}).get("display_name")
         return role_id, name if isinstance(name, str) and name.strip() else None
 
+    def default_llm_config(self) -> dict[str, Any]:
+        """Return the engine's active default LLM config in wire `LlmOverride` shape."""
+        cfg = self.app.kconfig
+        provider = (cfg.agent.llm or "gemini").strip().lower()
+        if provider == "claude":
+            llm_provider = "claude"
+            model_name = cfg.claude.model_name
+            thinking_level = cfg.claude.thinking_level
+            stream = cfg.claude.stream
+        else:
+            llm_provider = "gemini"
+            model_name = cfg.gemini.model_name
+            thinking_level = cfg.gemini.thinking_level
+            stream = cfg.gemini.stream
+        out: dict[str, Any] = {
+            "llm": llm_provider,
+            "model_name": str(model_name)[:80],
+            "stream": bool(stream),
+        }
+        if isinstance(thinking_level, str) and thinking_level in _CLIENT_THINKING_LEVELS:
+            out["thinking_level"] = thinking_level
+        return out
+
+    def mode_default_llms(self) -> dict[str, dict[str, Any]]:
+        """Return per-mode configured LLM overrides sanitized for client `LlmOverrideSchema`."""
+        out: dict[str, dict[str, Any]] = {}
+        for mode in self.app.app_config.modes:
+            if mode.llm_override is None:
+                continue
+            entry = mode.llm_override.model_dump(exclude_none=True)
+            if isinstance(entry.get("model_name"), str):
+                entry["model_name"] = entry["model_name"][:80]
+            tl = entry.get("thinking_level")
+            if tl is not None and (not isinstance(tl, str) or tl not in _CLIENT_THINKING_LEVELS):
+                entry.pop("thinking_level", None)
+            if entry:
+                out[mode.id] = entry
+        return out
+
     async def build_snapshot(self, session_id: str) -> dict[str, Any]:
         """Return the `session.snapshot` payload for `session_id`."""
         summary = await self.summary_for(session_id)
@@ -314,6 +354,8 @@ class RequestHandlers:
             "head_seq": summary["head_seq"],
             "origin_channel": summary["origin_channel"],
             "llm_override": llm_override,
+            "default_llm": self.default_llm_config(),
+            "mode_default_llms": self.mode_default_llms(),
             "mode_prefs": mode_prefs or {},
             "pending_proposals": pending_proposals,
             "prefs": {
@@ -383,7 +425,7 @@ class RequestHandlers:
         return out
 
     async def handle_session_create(self, ctx: RequestContext, payload: dict[str, Any]) -> Reply:
-        """`session.create{role?, title?, mode?, prefs?}` -> `session.snapshot` (optionally starting a mode)."""
+        """`session.create{role?, title?, mode?, prefs?, llm_override?}` -> `session.snapshot`."""
         role_raw = payload.get("role")
         role = self._validate_role(role_raw) if role_raw else self.app.app_config.default_role
         raw_title = optional_str(payload, "title", max_len=TITLE_MAX_CHARS)
@@ -398,6 +440,12 @@ class RequestHandlers:
             raise ProtocolError("BAD_REQUEST", "prefs must be an object")
         if prefs:
             self._merge_prefs("", {}, prefs, mode_id=mode_id)  # validate before creating anything
+        raw_llm_override = payload.get("llm_override")
+        explicit_override: dict[str, Any] | None = None
+        if raw_llm_override is not None:
+            explicit_override = validate_llm_override(raw_llm_override, self.app.app_config.allowed_models)
+            if explicit_override is None:
+                raise ProtocolError("BAD_REQUEST", "llm_override is invalid or not in allowed_models")
         session_id = uuid.uuid4().hex[:8]
         channel_id = self.app.channel_for(session_id)
         await self.app.gateway.db.set_channel_role(self.app.chatbot_id, channel_id, role)
@@ -425,11 +473,19 @@ class RequestHandlers:
             if payload.get("defer_mode", True):
                 await self.app.prepare_mode(session_id, mode_id, prefs or None)
             else:
-                await self.app.start_mode(session_id, mode_id, ctx.device_id, prefs or None)
+                await self.app.start_mode(
+                    session_id,
+                    mode_id,
+                    ctx.device_id,
+                    prefs or None,
+                    llm_override=explicit_override,
+                )
         else:
             seed_prefs = await self.resolve_mode_seed_prefs(session_id, mode_id or "chat", prefs or None)
             if seed_prefs:
                 await self.apply_mode_prefs(session_id, seed_prefs)
+        if explicit_override is not None:
+            await asyncio.to_thread(self.db.upsert_app_session_prefs, session_id, llm_override=explicit_override)
         return Reply("session.snapshot", await self.build_snapshot(session_id), session_id=session_id)
 
     async def handle_session_open(self, ctx: RequestContext, payload: dict[str, Any]) -> Reply:
@@ -720,17 +776,23 @@ class RequestHandlers:
         return {"ok": True, "session_id": session_id, "prefs": merged}
 
     async def handle_mode_defaults_get(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`mode.defaults.get{mode_id?}` -> `{defaults: {mode_id: {...}}}` persisted in SQLite `app_meta`."""
+        """`mode.defaults.get{mode_id?}` -> `{defaults, default_llm, mode_default_llms}`."""
         mode_id = optional_str(payload, "mode_id", max_len=40)
         if mode_id is not None:
             mode_id = mode_id.strip()
             if not mode_id or "\x00" in mode_id or not MODE_ID_RE.fullmatch(mode_id):
                 raise ProtocolError("BAD_REQUEST", "invalid mode_id")
         all_defaults = await asyncio.to_thread(self.db.get_app_mode_defaults)
-        if mode_id is not None:
-            filtered = {mode_id: all_defaults[mode_id]} if mode_id in all_defaults else {}
-            return {"defaults": filtered}
-        return {"defaults": all_defaults}
+        defaults = (
+            ({mode_id: all_defaults[mode_id]} if mode_id in all_defaults else {})
+            if mode_id is not None
+            else all_defaults
+        )
+        return {
+            "defaults": defaults,
+            "default_llm": self.default_llm_config(),
+            "mode_default_llms": self.mode_default_llms(),
+        }
 
     async def handle_mode_defaults_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`mode.defaults.set{mode_id, prefs}` -> validate, merge & persist per-mode default prefs."""

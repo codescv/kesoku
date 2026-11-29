@@ -2802,12 +2802,16 @@ async def test_mode_defaults_crud_and_autoseed(env, monkeypatch) -> None:
         )
     )
 
-    # Empty initially.
+    # Empty initially (plus engine default LLM metadata).
     init_all = await rpc(env, "mode.defaults.get", {})
     assert init_all["type"] == "mode.defaults.get.result"
-    assert init_all["payload"] == {"defaults": {}}
+    assert init_all["payload"]["defaults"] == {}
+    assert "default_llm" in init_all["payload"]
+    assert "mode_default_llms" in init_all["payload"]
     init_one = await rpc(env, "mode.defaults.get", {"mode_id": "theater"})
-    assert init_one["payload"] == {"defaults": {}}
+    assert init_one["payload"]["defaults"] == {}
+    assert "default_llm" in init_one["payload"]
+    assert "mode_default_llms" in init_one["payload"]
 
     # Validation errors on set / get.
     assert (await rpc(env, "mode.defaults.set", {"mode_id": "unknown", "prefs": {"tone": "light"}}))["payload"][
@@ -3558,3 +3562,138 @@ async def test_deliver_final_thinking_ms_turn_id_mismatch_and_self_healing_retry
     assert fin_healed["payload"]["turn_id"] == healing_msg.id
     assert isinstance(fin_healed["payload"]["thinking_ms"], int)
     assert fin_healed["payload"]["thinking_ms"] >= 2150
+
+
+async def test_default_llm_and_mode_default_llms_in_snapshot_and_mode_defaults(env) -> None:
+    cfg = env["cfg"]
+    bot = env["bot"]
+
+    # Configure Gemini default + translator mode + a mode with xhigh thinking_level (must be sanitized out).
+    cfg.agent.llm = "gemini"
+    cfg.gemini.model_name = "gemini-4-neon"
+    cfg.gemini.thinking_level = "low"
+    cfg.gemini.stream = True
+    bot.app_config.modes.append(
+        AppModeConfig(
+            id="translator",
+            title="Translator",
+            launch_prompt="start translator",
+            llm_override={"llm": "gemini", "model_name": "model-a", "thinking_level": "minimal", "stream": True},
+        )
+    )
+    bot.app_config.modes.append(
+        AppModeConfig(
+            id="deep",
+            title="Deep",
+            llm_override={"llm": "claude", "model_name": "model-b", "thinking_level": "xhigh", "stream": False},
+        )
+    )
+
+    expected_gemini = {"llm": "gemini", "model_name": "gemini-4-neon", "thinking_level": "low", "stream": True}
+    expected_mode_llms = {
+        "quiz": {"llm": "gemini", "model_name": "model-b", "thinking_level": "low", "stream": True},
+        "translator": {"llm": "gemini", "model_name": "model-a", "thinking_level": "minimal", "stream": True},
+        "deep": {"llm": "claude", "model_name": "model-b", "stream": False},
+    }
+
+    created = await rpc(env, "session.create", {"title": "Default check"})
+    assert created["type"] == "session.snapshot"
+    sid = created["payload"]["session_id"]
+    assert created["payload"]["llm_override"] is None
+    assert created["payload"]["default_llm"] == expected_gemini
+    assert created["payload"]["mode_default_llms"] == expected_mode_llms
+
+    opened = await rpc(env, "session.open", {"session_id": sid})
+    assert opened["payload"]["default_llm"] == expected_gemini
+    assert opened["payload"]["mode_default_llms"] == expected_mode_llms
+
+    mdefs_all = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert mdefs_all["default_llm"] == expected_gemini
+    assert mdefs_all["mode_default_llms"] == expected_mode_llms
+
+    mdefs_one = (await rpc(env, "mode.defaults.get", {"mode_id": "translator"}))["payload"]
+    assert mdefs_one["default_llm"] == expected_gemini
+    assert mdefs_one["mode_default_llms"] == expected_mode_llms
+
+    # Gemini with thinking_level="xhigh" or None omits thinking_level to keep client schema strict.
+    cfg.gemini.thinking_level = "xhigh"
+    mdefs_xhigh = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert mdefs_xhigh["default_llm"] == {"llm": "gemini", "model_name": "gemini-4-neon", "stream": True}
+
+    cfg.gemini.thinking_level = None
+    mdefs_none = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert mdefs_none["default_llm"] == {"llm": "gemini", "model_name": "gemini-4-neon", "stream": True}
+
+    # Switch active default provider to Claude.
+    cfg.agent.llm = "claude"
+    cfg.claude.model_name = "claude-opus-4-6"
+    cfg.claude.thinking_level = "medium"
+    cfg.claude.stream = False
+    expected_claude = {"llm": "claude", "model_name": "claude-opus-4-6", "thinking_level": "medium", "stream": False}
+    snap_claude = (await rpc(env, "session.open", {"session_id": sid}))["payload"]
+    assert snap_claude["default_llm"] == expected_claude
+    mdefs_claude = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert mdefs_claude["default_llm"] == expected_claude
+
+    cfg.claude.thinking_level = "max"
+    mdefs_claude_max = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert mdefs_claude_max["default_llm"] == {"llm": "claude", "model_name": "claude-opus-4-6", "stream": False}
+
+
+async def test_session_create_with_llm_override_and_validation(env) -> None:
+    bot, gw = env["bot"], env["gw"]
+    override = {"llm": "gemini", "model_name": "model-a", "thinking_level": "medium", "stream": True}
+
+    # 1. Plain session.create with valid llm_override persists to app_session_prefs and snapshot.
+    plain = await rpc(env, "session.create", {"title": "Picked", "llm_override": override})
+    assert plain["type"] == "session.snapshot", plain
+    sid_plain = plain["payload"]["session_id"]
+    assert plain["payload"]["llm_override"] == override
+    assert plain["payload"]["prefs"]["llm_override"] == override
+    assert bot.sync_db.get_app_session_prefs(sid_plain)["llm_override"] == override
+
+    # 2. Deferred mode session.create: explicit Launchpad override wins over mode.llm_override ("model-b").
+    deferred = await rpc(
+        env,
+        "session.create",
+        {"mode": "quiz", "defer_mode": True, "llm_override": override},
+    )
+    assert deferred["type"] == "session.snapshot", deferred
+    sid_deferred = deferred["payload"]["session_id"]
+    assert deferred["payload"]["llm_override"] == override
+    prefs_deferred = bot.sync_db.get_app_session_prefs(sid_deferred)
+    assert prefs_deferred["pending_mode"] == "quiz"
+    assert prefs_deferred["llm_override"] == override
+
+    # 3. Non-deferred mode session.create: explicit override applies to launch message and snapshot.
+    posted: list[Message] = []
+    orig_post = gw.post
+
+    async def capture(msg: Message) -> Message:
+        posted.append(msg)
+        return await orig_post(msg)
+
+    gw.post = capture
+    immediate = await rpc(
+        env,
+        "session.create",
+        {"mode": "quiz", "defer_mode": False, "llm_override": override},
+    )
+    assert immediate["type"] == "session.snapshot", immediate
+    assert immediate["payload"]["llm_override"] == override
+    assert posted and posted[-1].metadata["llm_override"] == override
+    gw.post = orig_post
+
+    # 4. Invalid / disallowed llm_override rejects with BAD_REQUEST without creating stray sessions.
+    before_ids = {s["session_id"] for s in (await rpc(env, "session.list", {"limit": 50}))["payload"]["sessions"]}
+    for bad_override in (
+        {"model_name": "disallowed-model"},
+        {"llm": "openai", "model_name": "model-a"},
+        {"model_name": "model-a", "unknown_key": 1},
+        {},
+        "not-a-dict",
+    ):
+        err = await rpc(env, "session.create", {"title": "ShouldFail", "llm_override": bad_override})
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_override
+    after_ids = {s["session_id"] for s in (await rpc(env, "session.list", {"limit": 50}))["payload"]["sessions"]}
+    assert after_ids == before_ids

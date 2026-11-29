@@ -762,6 +762,7 @@ class AppChatbot(Chatbot):
         prefs: dict[str, Any] | None = None,
         *,
         defer: bool = False,
+        llm_override: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Inject the configured mode launch prompt as a user message (or defer until the first user message).
 
@@ -771,6 +772,7 @@ class AppChatbot(Chatbot):
             device_id: Requesting device.
             prefs: Optional `mode.start{prefs}` merged (validated) into the stored session `mode_prefs` first.
             defer: When True, record `pending_mode` without sending a standalone message turn.
+            llm_override: Optional caller-supplied LLM override that takes precedence over `mode.llm_override`.
         """
         mode = self.app_config.get_mode(mode_id)
         if mode is None:
@@ -796,7 +798,11 @@ class AppChatbot(Chatbot):
             return None
         if current != mode_id:
             await self._notify_mode_exit(session_id, current)
-        override = mode.llm_override.model_dump(exclude_none=True) if mode.llm_override else None
+        override = (
+            llm_override
+            if llm_override is not None
+            else (mode.llm_override.model_dump(exclude_none=True) if mode.llm_override else None)
+        )
         stored = await asyncio.to_thread(self.sync_db.get_app_session_prefs, session_id) or {}
         fields: dict[str, Any] = {}
         if stored.get("pending_mode"):
