@@ -1592,6 +1592,7 @@ class RequestHandlers:
         size = await asyncio.to_thread(os.path.getsize, path)
         if size > LIMITS["MESSAGE_MEDIA_MAX_BYTES"]:
             raise ProtocolError("BAD_REQUEST", "media too large")
+        rev_before = await asyncio.to_thread(media_file_rev, path)
         uploaded = await self._hydrate_upload(path, session_id)
         kind = "voice" if str(uploaded.get("mime") or "").startswith("audio/") else "file"
         out: dict[str, Any] = {
@@ -1604,10 +1605,10 @@ class RequestHandlers:
             "bytes": uploaded.get("bytes"),
             "expires_at": uploaded.get("expires_at"),
         }
-        if kind != "voice":
-            rev = await asyncio.to_thread(media_file_rev, path)
-            if rev:
-                out["rev"] = rev
+        if kind != "voice" and rev_before:
+            rev_after = await asyncio.to_thread(media_file_rev, path)
+            if rev_after == rev_before:
+                out["rev"] = rev_before
         if placeholder_id:
             out["placeholder_id"] = placeholder_id
         if session_id:

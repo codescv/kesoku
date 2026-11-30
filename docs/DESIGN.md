@@ -143,15 +143,18 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    stays `list[str]` (canonical `value`, else `name（subtitle）`, else `name`) so every platform is unaffected; metadata
    lives in `UiQuestion.option_items` and is only emitted on rich (`rich_blocks=True`) question segments.
 4. **Character picker cards (`gateway/chatbot/app/segments.py`)**: wire `question` segments (live `message.final` and
-   history) gain `layout: "cards"` + `choice_items: [{value, name, subtitle?, avatar?}]` for explicit cards/avatars, or
+   history) gain `layout: "cards"` + `choice_items: [{value, name, subtitle?, avatar?, avatar_rev?}]` for explicit cards/avatars, or
    when options are auto-detected as character candidates from the generic `$AWD/characters/*/characters.json`
    registry (mtime-cached; `name` + CJK aliases; first folder alphabetically wins duplicate keys; non-draftable
    entries are excluded from auto-detection). Detection requires each option to *start* with a registered name
    followed by a delimiter/end (short pre-parenthesis prefix), ≥ 2 avatar matches (1 for a single option) covering
    ≥ 50% of non-reroll options, so free-form action sentences never become cards.
-5. **`media.hydrate` upload reuse (`gateway/chatbot/app/commands.py`)**: `AppChatbot.hydrate_upload_cache` (LRU, 512
-   entries, 24 h TTL < the bucket's 7-day lifecycle) maps `(realpath, st_mtime_ns, st_size)` to the uploaded object, so
-   repeatedly hydrated shared files (e.g. avatars) are re-signed instead of re-uploaded, across sessions.
+5. **`media.hydrate` upload reuse & stat fingerprints (`gateway/chatbot/app/commands.py`, `segments.py`, `adapter.py`)**:
+   `AppChatbot.hydrate_upload_cache` (LRU, 512 entries, 24 h TTL < the bucket's 7-day lifecycle) maps
+   `(realpath, st_mtime_ns, st_size)` to the uploaded object, so repeatedly hydrated shared files (e.g. avatars) are
+   re-signed instead of re-uploaded, across sessions. Non-audio `file` segments and `media.ready` payloads attach an
+   optional 12-char hex `rev?` stat fingerprint (`st_mtime_ns:st_size`), and `character.list` / `choice_items` attach
+   `avatar_rev?` so clients invalidate replaced media without polling.
 
 ---
 

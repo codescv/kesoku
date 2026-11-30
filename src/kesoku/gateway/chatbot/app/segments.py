@@ -71,15 +71,29 @@ def media_file_rev(path: str | None) -> str | None:
     return hashlib.blake2b(f"{st.st_mtime_ns}:{st.st_size}".encode(), digest_size=6).hexdigest()
 
 
+def _has_pending_marker(root: str, candidate: str, real: str) -> bool:
+    """Return True if a jailed `.pending.json` sidecar exists for either the realpath or lexical candidate."""
+    if os.path.exists(f"{real}.pending.json"):
+        return True
+    if candidate != real:
+        cand_marker = f"{candidate}.pending.json"
+        if realpath_within(root, cand_marker) and os.path.exists(cand_marker):
+            return True
+    return False
+
+
 def _resolve_segment_file(
     ref: str,
     workspace_dir: str | None,
     staging_dir: str | None = None,
+    *,
+    skip_pending: bool = False,
 ) -> str | None:
     """Resolve `ref` to an existing regular file jailed inside allowed media roots.
 
     Allowed roots are `staging_dir` (when provided), `<workspace_dir>/{roles,characters,user,games}`,
-    and `<workspace_dir>/games/pokemon_assistant/data/art` for `pkmn/<file>` refs.
+    and `<workspace_dir>/games/pokemon_assistant/data/art` for `pkmn/<file>` refs. When `skip_pending`
+    is True, files with a jailed `.pending.json` sidecar on either the candidate or realpath return None.
     """
     if not isinstance(ref, str):
         return None
@@ -88,6 +102,16 @@ def _resolve_segment_file(
         return None
     if staging_dir:
         raw = raw.replace("$STAGING_DIR", staging_dir).replace("${STAGING_DIR}", staging_dir)
+
+    def _accept(root: str, cand: str) -> tuple[bool, str | None]:
+        if not realpath_within(root, cand):
+            return False, None
+        real = os.path.realpath(cand)
+        if not os.path.isfile(real):
+            return False, None
+        if skip_pending and _has_pending_marker(root, cand, real):
+            return True, None
+        return True, real
 
     allowed_roots: list[str] = []
     if staging_dir and os.path.isdir(staging_dir):
@@ -101,10 +125,9 @@ def _resolve_segment_file(
 
     if os.path.isabs(raw):
         for root in allowed_roots:
-            if realpath_within(root, raw):
-                real = os.path.realpath(raw)
-                if os.path.isfile(real):
-                    return real
+            matched, real = _accept(root, raw)
+            if matched:
+                return real
         return None
 
     if ".." in raw.replace("\\", "/").split("/"):
@@ -115,11 +138,9 @@ def _resolve_segment_file(
         return None
 
     if staging_dir and os.path.isdir(staging_dir):
-        cand = os.path.join(staging_dir, norm)
-        if realpath_within(staging_dir, cand):
-            real = os.path.realpath(cand)
-            if os.path.isfile(real):
-                return real
+        matched, real = _accept(staging_dir, os.path.join(staging_dir, norm))
+        if matched:
+            return real
 
     if not ws or not os.path.isdir(ws):
         return None
@@ -127,20 +148,16 @@ def _resolve_segment_file(
     if parts[0] == "pkmn" and len(parts) >= 2:
         art_root = os.path.join(ws, _PKMN_ART_REL)
         if os.path.isdir(art_root) and realpath_within(ws, art_root):
-            cand = os.path.join(art_root, os.path.basename(norm))
-            if realpath_within(art_root, cand):
-                real = os.path.realpath(cand)
-                if os.path.isfile(real):
-                    return real
+            matched, real = _accept(art_root, os.path.join(art_root, os.path.basename(norm)))
+            if matched:
+                return real
 
     if parts[0] in _WORKSPACE_MEDIA_ROOTS:
         root = os.path.join(ws, parts[0])
         if os.path.isdir(root) and realpath_within(ws, root):
-            cand = os.path.join(ws, norm)
-            if realpath_within(root, cand):
-                real = os.path.realpath(cand)
-                if os.path.isfile(real):
-                    return real
+            matched, real = _accept(root, os.path.join(ws, norm))
+            if matched:
+                return real
 
     return None
 
@@ -541,8 +558,8 @@ def to_wire_segments(
             if mime:
                 item["mime"] = mime
             if stype == "file" and not (mime and mime.startswith("audio/")):
-                resolved = _resolve_segment_file(ref, workspace_dir, staging_dir)
-                if resolved and not os.path.exists(f"{resolved}.pending.json"):
+                resolved = _resolve_segment_file(ref, workspace_dir, staging_dir, skip_pending=True)
+                if resolved:
                     rev = media_file_rev(resolved)
                     if rev:
                         item["rev"] = rev

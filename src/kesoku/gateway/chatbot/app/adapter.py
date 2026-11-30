@@ -1280,6 +1280,7 @@ class AppChatbot(Chatbot):
     async def _upload_and_announce(
         self, message: Message, file_path: str, kind: str, placeholder_id: str, ref: str | None
     ) -> None:
+        rev_before = await asyncio.to_thread(self._jailed_media_rev, file_path) if kind != "voice" else None
         uploaded = await self.media.upload_file(file_path, purpose="message", session_id=message.session_id)
         payload: dict[str, Any] = {
             "placeholder_id": placeholder_id,
@@ -1298,10 +1299,10 @@ class AppChatbot(Chatbot):
             duration_ms = await asyncio.to_thread(probe_audio_duration_ms, file_path)
             if duration_ms is not None:
                 payload["duration_ms"] = duration_ms
-        elif not str(uploaded.get("mime") or "").startswith("audio/"):
-            rev = await asyncio.to_thread(self._jailed_media_rev, file_path)
-            if rev:
-                payload["rev"] = rev
+        elif rev_before and not str(uploaded.get("mime") or "").startswith("audio/"):
+            rev_after = await asyncio.to_thread(self._jailed_media_rev, file_path)
+            if rev_after == rev_before:
+                payload["rev"] = rev_before
         await self.emit_session_event(message.session_id, "media.ready", payload)
 
     async def send_file_segment(self, channel_id: str, file_path: str, message: Message) -> None:

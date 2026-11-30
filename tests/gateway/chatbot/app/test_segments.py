@@ -359,6 +359,16 @@ def test_to_wire_segments_emits_rev_for_jailed_files_and_skips_voice_pending_and
     pending_img.write_bytes(b"\x89PNG-old")
     (staging / "pending.png.pending.json").write_text('{"job_id":"j1"}', encoding="utf-8")
 
+    # Symlink alias inside staging with `.pending.json` on the unresolved alias candidate.
+    out_dir = staging / "out"
+    out_dir.mkdir(parents=True)
+    real_target = out_dir / "real.png"
+    real_target.write_bytes(b"\x89PNG-real")
+    alias_link = staging / "alias.png"
+    os.symlink(real_target, alias_link)
+    alias_marker = staging / "alias.png.pending.json"
+    alias_marker.write_text('{"job_id":"j2"}', encoding="utf-8")
+
     wav = staging / "line.wav"
     wav.write_bytes(b"RIFF....WAVE")
 
@@ -374,6 +384,9 @@ def test_to_wire_segments_emits_rev_for_jailed_files_and_skips_voice_pending_and
         {"type": "file", "path": "pkmn/0025.webp"},
         {"type": "file", "path": "scene.png"},
         {"type": "file", "path": "pending.png"},
+        {"type": "file", "path": "alias.png"},
+        {"type": "file", "path": "$STAGING_DIR/alias.png"},
+        {"type": "file", "path": str(alias_link)},
         {"type": "file", "path": "missing.png"},
         {"type": "file", "path": "line.wav"},
         {"type": "voice", "path": "line.wav"},
@@ -390,6 +403,9 @@ def test_to_wire_segments_emits_rev_for_jailed_files_and_skips_voice_pending_and
         assert by_ref[("file", "scene.png")]["rev"] == media_file_rev(str(scene))
         for omitted in (
             ("file", "pending.png"),
+            ("file", "alias.png"),
+            ("file", "$STAGING_DIR/alias.png"),
+            ("file", str(alias_link)),
             ("file", "missing.png"),
             ("file", "line.wav"),
             ("voice", "line.wav"),
@@ -399,6 +415,17 @@ def test_to_wire_segments_emits_rev_for_jailed_files_and_skips_voice_pending_and
             ("file", "roles/helper/escape.png"),
         ):
             assert "rev" not in by_ref[omitted], (live, omitted)
+
+    # Once the candidate pending marker is removed, the symlink alias emits rev normally.
+    alias_marker.unlink()
+    wire_ready, _ = to_wire_segments(
+        [{"type": "file", "path": "alias.png"}],
+        message_id="m2",
+        live=False,
+        workspace_dir=str(ws),
+        staging_dir=str(staging),
+    )
+    assert wire_ready[0]["rev"] == media_file_rev(str(real_target))
 
     # Replacing sticker in place immediately changes rev in `message_to_record`.
     old_rev = media_file_rev(str(sticker))

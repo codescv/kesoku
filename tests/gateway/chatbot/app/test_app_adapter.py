@@ -3812,3 +3812,72 @@ async def test_media_rev_in_live_history_hydrate_and_character_list(env) -> None
     assert list2[0]["avatar_rev"] == media_file_rev(str(av)) and list2[0]["avatar_rev"] != list1[0]["avatar_rev"]
     hyd_cast2 = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "Cast Lead"})
     assert hyd_cast2["type"] == "media.ready" and hyd_cast2["payload"]["rev"] == list2[0]["avatar_rev"]
+
+
+async def test_media_hydrate_avatar_ref_re_emits_and_refreshes_rev(env) -> None:
+    """`AVATAR_REF_RE` refs (`roles/<id>/avatar.webp`, `user/avatar.webp`) emit `rev` and refresh on replace."""
+    tmp = env["tmp"]
+    role_av = tmp / "roles" / "helper" / "avatar.webp"
+    role_av.write_bytes(b"WEBP-role-v1")
+    user_av = tmp / "user" / "avatar.webp"
+    user_av.parent.mkdir(parents=True, exist_ok=True)
+    user_av.write_bytes(b"WEBP-user-v1")
+
+    for ref, path in (("roles/helper/avatar.webp", role_av), ("user/avatar.webp", user_av)):
+        r1 = await rpc(env, "media.hydrate", {"ref": ref})
+        rev1 = media_file_rev(str(path))
+        assert r1["type"] == "media.ready" and r1["payload"]["rev"] == rev1
+
+        st = path.stat()
+        path.write_bytes(b"WEBP-replaced-in-place")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        rev2 = media_file_rev(str(path))
+        assert rev2 and rev2 != rev1
+
+        r2 = await rpc(env, "media.hydrate", {"ref": ref})
+        assert r2["type"] == "media.ready" and r2["payload"]["rev"] == rev2
+
+
+async def test_media_rev_omitted_when_file_mutated_mid_upload(env, monkeypatch) -> None:
+    """If a file is replaced while uploading, `media.ready` omits `rev` so stale bytes are never pinned to new rev."""
+    bot, link, tmp = env["bot"], env["link"], env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+
+    f_hyd = staging / "race_hydrate.png"
+    f_hyd.write_bytes(b"\x89PNG-old-hyd")
+    f_live = staging / "race_live.png"
+    f_live.write_bytes(b"\x89PNG-old-live")
+
+    real_upload = bot.media.upload_file
+
+    async def mutating_upload(path: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        uploaded = await real_upload(path, *args, **kwargs)
+        st = os.stat(path)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG-new-after-upload-bytes")
+        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+        return uploaded
+
+    monkeypatch.setattr(bot.media, "upload_file", mutating_upload)
+
+    # 1. media.hydrate path
+    hyd = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "race_hydrate.png"})
+    assert hyd["type"] == "media.ready"
+    assert "rev" not in hyd["payload"]
+    assert hyd["payload"].get("rev") != media_file_rev(str(f_hyd))
+
+    # 2. live _upload_and_announce path
+    msg = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="[file: race_live.png]",
+    )
+    await bot._upload_and_announce(msg, str(f_live), "file", "ph_race", "race_live.png")
+    ready = [e for e in link.of_type("media.ready") if e["payload"].get("placeholder_id") == "ph_race"][-1]
+    assert "rev" not in ready["payload"]
+    assert ready["payload"].get("rev") != media_file_rev(str(f_live))
