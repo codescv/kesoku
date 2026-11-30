@@ -31,6 +31,7 @@ from typing import Any
 import yaml
 
 from kesoku.logger import setup_logger
+from kesoku.utils.text import normalize_html_br
 
 logger = setup_logger(__name__)
 
@@ -610,13 +611,14 @@ def parse_bilingual_block_body(body: str) -> dict[str, Any] | None:
             html_chunks.append(base)
 
     zh = data.get("zh")
+    zh_text = normalize_html_br(zh).replace("\r\n", "\n").strip() if isinstance(zh, str) else ""
     segment: dict[str, Any] = {
         "type": "bilingual",
         "ja": ja_raw,
         "ja_plain": ja_plain,
         "ja_html": "".join(html_chunks),
         "ruby_parts": parts,
-        "zh": zh.strip() if isinstance(zh, str) else "",
+        "zh": zh_text,
     }
     if ruby is not None and isinstance(ruby, (str, list, dict)):
         segment["ruby"] = ruby
@@ -749,8 +751,9 @@ _ZH_SPEAKER_RE = re.compile(
 
 
 def _normalize_lines(text: str) -> str:
-    """Strip every line, drop blank lines and keep line breaks between the remaining ones."""
-    return "\n".join(line.strip() for line in text.replace("\r\n", "\n").split("\n") if line.strip())
+    """Normalize HTML `<br>` tags to newlines, strip every line, and drop blank lines."""
+    normalized = normalize_html_br(text)
+    return "\n".join(line.strip() for line in normalized.replace("\r\n", "\n").split("\n") if line.strip())
 
 
 def parse_inline_bilingual_match(match: re.Match[str]) -> dict[str, Any] | None:

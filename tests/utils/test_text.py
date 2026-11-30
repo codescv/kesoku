@@ -1,6 +1,14 @@
 """Unit tests for the text and markdown processing utility functions."""
 
-from kesoku.utils.text import extract_grep_snippet, format_text, split_text_into_chunks, truncate_middle
+from kesoku.utils.text import (
+    extract_grep_snippet,
+    format_text,
+    normalize_html_br,
+    normalize_spoiler_html_br,
+    render_spoilers,
+    split_text_into_chunks,
+    truncate_middle,
+)
 
 
 def test_format_text_headers_shifting() -> None:
@@ -221,8 +229,22 @@ def test_parse_search_keywords() -> None:
 
 
 
-# --- <spoiler> hidden-text markup -------------------------------------------------------------
-from kesoku.utils.text import render_spoilers  # noqa: E402
+# --- <spoiler> hidden-text markup & HTML <br> normalization -----------------------------------
+
+LESSON_23_SPOILER_RAW = (
+    "<spoiler>\n"
+    "吉田：日本的生活怎么样？<br>\n"
+    "李：泡了温泉，还看了歌舞伎，（过得）非常愉快。<br>\n"
+    "吉田：你告诉你父母什么时候回去了吗？<br>\n"
+    "李：嗯，昨天用电子邮件告诉我母亲了。\n"
+    "</spoiler>"
+)
+LESSON_23_SPOILER_CLEAN_LINES = (
+    "吉田：日本的生活怎么样？\n"
+    "李：泡了温泉，还看了歌舞伎，（过得）非常愉快。\n"
+    "吉田：你告诉你父母什么时候回去了吗？\n"
+    "李：嗯，昨天用电子邮件告诉我母亲了。"
+)
 
 
 def test_render_spoilers_default_strips_tags_and_keeps_content() -> None:
@@ -246,6 +268,178 @@ def test_render_spoilers_leaves_unmatched_tags_and_plain_text_alone() -> None:
 
 def test_render_spoilers_drops_empty_spoiler() -> None:
     assert render_spoilers("x <spoiler>  </spoiler> y", "||", "||") == "x  y"
+
+
+def test_normalize_html_br_variants_and_whitespace() -> None:
+    assert normalize_html_br("A<br>B") == "A\nB"
+    assert normalize_html_br("A<br/>B<br />C<BR>D<Br   />E") == "A\nB\nC\nD\nE"
+    assert normalize_html_br("line1<br>\nline2<br/>\r\nline3") == "line1\nline2\nline3"
+    assert normalize_html_br("A <br> B") == "A\nB"
+    assert normalize_html_br("A<br>\n  B") == "A\n  B"
+    assert normalize_html_br("A<br><br>B") == "A\n\nB"
+    assert normalize_html_br("A<br>\n\nB") == "A\n\nB"
+    assert normalize_html_br("A\n<br>\nB") == "A\n\nB"
+
+
+def test_normalize_html_br_preserves_inline_and_fenced_code() -> None:
+    text = (
+        "Before<br>\n"
+        "Use `<br>` or `` `<br/>` `` in prose.<br>\n"
+        "```html\n"
+        "<div>A<br>B</div>\n"
+        "```\n"
+        "~~~\n"
+        "C<br>D\n"
+        "~~~\n"
+        "Unmatched ` backtick<br>still normalizes."
+    )
+    expected = (
+        "Before\n"
+        "Use `<br>` or `` `<br/>` `` in prose.\n"
+        "```html\n"
+        "<div>A<br>B</div>\n"
+        "```\n"
+        "~~~\n"
+        "C<br>D\n"
+        "~~~\n"
+        "Unmatched ` backtick\nstill normalizes."
+    )
+    assert normalize_html_br(text) == expected
+
+
+def test_normalize_spoiler_html_br_lesson_23_and_variants() -> None:
+    out = normalize_spoiler_html_br(LESSON_23_SPOILER_RAW)
+    assert out == f"<spoiler>\n{LESSON_23_SPOILER_CLEAN_LINES}\n</spoiler>"
+    assert "<br" not in out.lower()
+    assert "\n\n" not in out
+
+    assert normalize_spoiler_html_br("<spoiler>A<br>B</spoiler>") == "<spoiler>A\nB</spoiler>"
+    assert normalize_spoiler_html_br("<spoiler>A<br/>B<br />C<BR>D</spoiler>") == "<spoiler>A\nB\nC\nD</spoiler>"
+    assert normalize_spoiler_html_br("<spoiler><br>A<br></spoiler>") == "<spoiler>A</spoiler>"
+    assert normalize_spoiler_html_br("<spoiler>\n<br>\nA<br>\nB<br>\n</spoiler>") == "<spoiler>\nA\nB\n</spoiler>"
+    assert (
+        normalize_spoiler_html_br("<spoiler>\nA<br>\nB<br>\n<br>\n</spoiler>")
+        == "<spoiler>\nA\nB\n</spoiler>"
+    )
+    assert normalize_spoiler_html_br("<spoiler>A<br><br>B</spoiler>") == "<spoiler>A\n\nB</spoiler>"
+    assert normalize_spoiler_html_br("<spoiler>\nA<br>\n\nB\n</spoiler>") == "<spoiler>\nA\n\nB\n</spoiler>"
+    assert normalize_spoiler_html_br("<spoiler><br></spoiler>") == "<spoiler></spoiler>"
+    assert normalize_spoiler_html_br("<spoiler>\n<br>\n</spoiler>") == "<spoiler></spoiler>"
+
+
+def test_normalize_spoiler_html_br_preserves_tables_and_code() -> None:
+    md = (
+        "| Col1 | Col2 |\n"
+        "| --- | --- |\n"
+        "| A<br>B | C |\n\n"
+        "Inline `<br>` outside and `<spoiler>X<br>Y</spoiler>` in code.\n\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n\n"
+        "<spoiler>\n"
+        "<br>\n"
+        "Literal `<br>` kept<br>\n"
+        "```html\n"
+        "keep<br>here\n"
+        "```\n"
+        "Next<br>\n"
+        "</spoiler>"
+    )
+    expected = (
+        "| Col1 | Col2 |\n"
+        "| --- | --- |\n"
+        "| A<br>B | C |\n\n"
+        "Inline `<br>` outside and `<spoiler>X<br>Y</spoiler>` in code.\n\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n\n"
+        "<spoiler>\n"
+        "Literal `<br>` kept\n"
+        "```html\n"
+        "keep<br>here\n"
+        "```\n"
+        "Next\n"
+        "</spoiler>"
+    )
+    assert normalize_spoiler_html_br(md) == expected
+
+
+def test_render_spoilers_normalizes_br_and_preserves_code_and_tables() -> None:
+    discord_out = render_spoilers(LESSON_23_SPOILER_RAW, "||", "||")
+    assert discord_out == f"||{LESSON_23_SPOILER_CLEAN_LINES}||"
+    assert "<br" not in discord_out.lower()
+    assert "\n\n" not in discord_out
+
+    plain_out = render_spoilers(LESSON_23_SPOILER_RAW)
+    assert plain_out == LESSON_23_SPOILER_CLEAN_LINES
+
+    assert render_spoilers("<spoiler><br>A<br/>B<br />C<BR>D<br></spoiler>", "||", "||") == "||A\nB\nC\nD||"
+    assert render_spoilers("<spoiler>A<br><br>B</spoiler>", "||", "||") == "||A\n\nB||"
+    assert render_spoilers("<spoiler><br></spoiler>", "||", "||") == ""
+    assert render_spoilers("<spoiler>use `<br>`<br>next</spoiler>", "||", "||") == "||use `<br>`\nnext||"
+
+    preserved = (
+        "| A<br>B | C |\n"
+        "`<spoiler>X<br>Y</spoiler>`\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n"
+        "<spoiler>One<br>\nTwo<br></spoiler>"
+    )
+    assert render_spoilers(preserved, "||", "||") == (
+        "| A<br>B | C |\n"
+        "`<spoiler>X<br>Y</spoiler>`\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n"
+        "||One\nTwo||"
+    )
+
+
+def test_normalize_spoiler_html_br_does_not_split_inline_enclosing_markdown_blocks() -> None:
+    """Mid-line `<br>` inside inline spoilers embedded in lists/quotes/headings/tables/paragraphs stays single-line."""
+    cases = [
+        "- 答案：<spoiler>A<br>B</spoiler>",
+        "1. <spoiler>A<br>B</spoiler>",
+        "> Q <spoiler>A<br>B</spoiler>",
+        "## <spoiler>A<br>B</spoiler>",
+        "| <spoiler>A<br>B</spoiler> | C |",
+        "<spoiler>A<br>B</spoiler> 尾巴",
+        "<spoiler>A<br>B</spoiler> <spoiler>C<br>D</spoiler>",
+    ]
+    for case in cases:
+        assert normalize_spoiler_html_br(case) == case
+
+    # Boundary `<br>` and `<br>\n` inside inline spoilers are still cleaned without inserting new lines.
+    assert normalize_spoiler_html_br("- 答案：<spoiler><br>A<br>B<br></spoiler>") == "- 答案：<spoiler>A<br>B</spoiler>"
+    assert (
+        normalize_spoiler_html_br("- 答案：<spoiler>\nA<br>\nB<br>\n</spoiler>")
+        == "- 答案：<spoiler>\nA\nB\n</spoiler>"
+    )
+    # `render_spoilers` (Discord/plain) still turns inline spoiler `<br>` into `\n`.
+    assert render_spoilers("- 答案：<spoiler>A<br>B</spoiler>", "||", "||") == "- 答案：||A\nB||"
+
+
+def test_code_span_does_not_cross_blank_lines_and_linear_time_on_adversarial_inputs() -> None:
+    """Unmatched backticks across blank lines never swallow spoilers, and adversarial inputs stay fast."""
+    import time
+
+    cross_para = "Use `a\n\n<spoiler>\nX<br>\nY\n</spoiler>\n\nb`"
+    assert normalize_spoiler_html_br(cross_para) == "Use `a\n\n<spoiler>\nX\nY\n</spoiler>\n\nb`"
+
+    # Adversarial trailing whitespace inside spoiler (previously quadratic).
+    ws_payload = "<spoiler>a<br>" + " \n" * 40000 + "b</spoiler>"
+    t0 = time.monotonic()
+    ws_out = normalize_spoiler_html_br(ws_payload)
+    assert time.monotonic() - t0 < 1.0
+    assert ws_out.startswith("<spoiler>a\n") and ws_out.endswith("b</spoiler>")
+
+    # Adversarial unmatched backtick runs of distinct lengths (~80KB).
+    bt_payload = " ".join("`" * i for i in range(1, 400)) + "\n\n<spoiler>\nA<br>\nB\n</spoiler>"
+    t1 = time.monotonic()
+    bt_out = normalize_spoiler_html_br(bt_payload)
+    assert time.monotonic() - t1 < 1.0
+    assert bt_out.endswith("<spoiler>\nA\nB\n</spoiler>")
 
 
 def test_truncate_middle_head_snaps_to_last_newline() -> None:

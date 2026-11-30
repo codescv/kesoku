@@ -18,6 +18,7 @@ from kesoku.db.models import Message
 from kesoku.gateway.chatbot.app.host import realpath_within
 from kesoku.gateway.chatbot.base import parse_message_content
 from kesoku.logger import setup_logger
+from kesoku.utils.text import normalize_spoiler_html_br
 from kesoku.utils.ui_markup import card_media_refs
 
 logger = setup_logger(__name__)
@@ -531,7 +532,7 @@ def to_wire_segments(
     for seg in segments:
         stype = seg.get("type")
         if stype == "text":
-            text = str(seg.get("content") or "")
+            text = normalize_spoiler_html_br(str(seg.get("content") or ""))
             if text.strip():
                 wire.append({"type": "text", "markdown": text})
         elif stype == "question":
@@ -547,7 +548,11 @@ def to_wire_segments(
             wire.append(question)
         elif stype == "details":
             wire.append(
-                {"type": "details", "title": str(seg.get("title") or ""), "body_markdown": str(seg.get("body") or "")}
+                {
+                    "type": "details",
+                    "title": str(seg.get("title") or ""),
+                    "body_markdown": normalize_spoiler_html_br(str(seg.get("body") or "")),
+                }
             )
         elif stype in ("file", "voice"):
             ref = str(seg.get("path") or "").strip()

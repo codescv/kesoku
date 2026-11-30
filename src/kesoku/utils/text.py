@@ -104,6 +104,305 @@ def format_text(text: str) -> str:
 
 
 SPOILER_PATTERN = re.compile(r"<spoiler>(.*?)</spoiler>", re.DOTALL | re.IGNORECASE)
+HTML_BR_PATTERN = re.compile(r"[ \t]*<br\s*/?>[ \t]*(?:\r?\n)?", re.IGNORECASE)
+_HTML_BR_EOL_PATTERN = re.compile(r"[ \t]*<br\s*/?>[ \t]*\r?\n", re.IGNORECASE)
+_SPOILER_TAG_RE = re.compile(r"</?spoiler>", re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"[ \t]*(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)")
+_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+_BACKTICK_RUN_RE = re.compile(r"`+")
+_LEAD_NL_RE = re.compile(r"[ \t]*\r?\n")
+_AFTER_LEAD_BR_LINES_RE = re.compile(r"(?:[ \t]*\r?\n)+")
+_BR_START_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+_BR_FULL_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+
+def _scan_inline_code_in_plain(text: str, start: int, end: int) -> list[tuple[bool, int, int]]:
+    """Split a non-fenced slice `text[start:end]` into `(is_code, s, e)` spans in O(N) time.
+
+    Matches CommonMark inline code spans (equal-length backtick runs) within each paragraph
+    without crossing blank lines; unmatched backticks remain plain text.
+    """
+    if "`" not in text[start:end]:
+        return [(False, start, end)] if end > start else []
+
+    spans: list[tuple[bool, int, int]] = []
+    plain_start = start
+
+    def _flush_plain(pos: int) -> None:
+        nonlocal plain_start
+        if pos > plain_start:
+            spans.append((False, plain_start, pos))
+
+    # Process each paragraph separately so unmatched backticks never swallow blocks across blank lines.
+    para_bounds: list[tuple[int, int]] = []
+    p_cursor = start
+    for bm in _BLANK_LINE_RE.finditer(text, start, end):
+        para_bounds.append((p_cursor, bm.start()))
+        p_cursor = bm.end()
+    para_bounds.append((p_cursor, end))
+
+    for p_start, p_end in para_bounds:
+        if p_end <= p_start or "`" not in text[p_start:p_end]:
+            continue
+        runs = [(m.start(), m.end(), m.end() - m.start()) for m in _BACKTICK_RUN_RE.finditer(text, p_start, p_end)]
+        if len(runs) < 2:
+            continue
+
+        buckets: dict[int, list[int]] = {}
+        for idx, (_, _, k) in enumerate(runs):
+            buckets.setdefault(k, []).append(idx)
+        cursors: dict[int, int] = {k: 0 for k in buckets}
+
+        idx = 0
+        total_runs = len(runs)
+        while idx < total_runs:
+            r_start, _, k = runs[idx]
+            bucket = buckets[k]
+            cur = cursors[k]
+            while cur < len(bucket) and bucket[cur] <= idx:
+                cur += 1
+            cursors[k] = cur
+            if cur < len(bucket):
+                close_idx = bucket[cur]
+                cursors[k] = cur + 1
+                close_end = runs[close_idx][1]
+                _flush_plain(r_start)
+                spans.append((True, r_start, close_end))
+                plain_start = close_end
+                idx = close_idx + 1
+            else:
+                idx += 1
+
+    _flush_plain(end)
+    return spans
+
+
+def _iter_markdown_code_segments(text: str) -> list[tuple[bool, int, int]]:
+    """Split `text` into contiguous `(is_code, start, end)` spans in O(N) time.
+
+    Fenced code blocks (` ``` ` or `~~~` at line start; backtick info strings cannot contain
+    backticks) and CommonMark inline code spans (matching runs of N backticks within a paragraph)
+    are emitted with `is_code=True`. Unmatched backticks stay plain text (`is_code=False`).
+    """
+    n = len(text)
+    if not n:
+        return []
+
+    spans: list[tuple[bool, int, int]] = []
+    plain_start = 0
+    pos = 0
+
+    while pos < n:
+        fence_match = _FENCE_OPEN_RE.match(text, pos)
+        if fence_match:
+            fence = fence_match.group(1)
+            info = fence_match.group(2)
+            if fence[0] == "~" or "`" not in info:
+                if pos > plain_start:
+                    spans.extend(_scan_inline_code_in_plain(text, plain_start, pos))
+                fence_start = pos
+                scan = fence_match.end()
+                close_re = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*(?:\r?\n|$)")
+                while scan < n:
+                    close_match = close_re.match(text, scan)
+                    if close_match:
+                        scan = close_match.end()
+                        break
+                    nl = text.find("\n", scan)
+                    if nl == -1:
+                        scan = n
+                        break
+                    scan = nl + 1
+                spans.append((True, fence_start, scan))
+                pos = scan
+                plain_start = pos
+                continue
+
+        nl = text.find("\n", pos)
+        if nl == -1:
+            break
+        pos = nl + 1
+
+    if plain_start < n:
+        spans.extend(_scan_inline_code_in_plain(text, plain_start, n))
+    return spans
+
+
+def normalize_html_br(text: str) -> str:
+    r"""Replace HTML `<br>` / `<br/>` / `<br />` tags with `\n`, preserving code blocks and inline code.
+
+    Collapses optional horizontal whitespace around `<br>` and a single immediately following newline
+    (`[ \t]*<br\s*/?>[ \t]*(?:\r?\n)?`, case-insensitive) into a single `\n` so `line1<br>\nline2`
+    does not create doubled blank lines while `A<br><br>B` and `A<br>\n\nB` preserve blank lines.
+
+    Args:
+        text: Input string possibly containing HTML line-break tags.
+
+    Returns:
+        Text with HTML `<br>` tags outside code spans normalized to `\n`.
+    """
+    if not text or "<br" not in text.lower():
+        return text
+
+    parts: list[str] = []
+    for is_code, start, end in _iter_markdown_code_segments(text):
+        chunk = text[start:end]
+        parts.append(chunk if is_code else HTML_BR_PATTERN.sub("\n", chunk))
+    return "".join(parts)
+
+
+def _iter_spoiler_matches(text: str) -> list[tuple[int, int, int, int]]:
+    """Find non-overlapping `<spoiler>...</spoiler>` spans whose tags lie outside code blocks/spans."""
+    matches: list[tuple[int, int, int, int]] = []
+    open_span: tuple[int, int] | None = None
+    for is_code, start, end in _iter_markdown_code_segments(text):
+        if is_code:
+            continue
+        chunk = text[start:end]
+        lower = chunk.lower()
+        if "<spoiler" not in lower and "</spoiler" not in lower:
+            continue
+        for m in _SPOILER_TAG_RE.finditer(chunk):
+            abs_start = start + m.start()
+            abs_end = start + m.end()
+            if m.group(0).lower() == "<spoiler>":
+                if open_span is None:
+                    open_span = (abs_start, abs_end)
+            elif open_span is not None:
+                matches.append((open_span[0], open_span[1], abs_start, abs_end))
+                open_span = None
+    return matches
+
+
+def _is_standalone_spoiler(text: str, open_start: int, close_end: int) -> bool:
+    """Return True when `<spoiler>` starts its line and `</spoiler>` ends its line (ignoring spaces/tabs)."""
+    line_start = text.rfind("\n", 0, open_start) + 1
+    if text[line_start:open_start].strip(" \t"):
+        return False
+    line_end = text.find("\n", close_end)
+    if line_end == -1:
+        line_end = len(text)
+    return not text[close_end:line_end].strip(" \t\r")
+
+
+def _strip_leading_spoiler_br(chunk: str) -> str:
+    """Strip stray leading `<br>` tags at the start of a spoiler in O(N) time, preserving a leading newline."""
+    if "<br" not in chunk.lower():
+        return chunk
+    n = len(chunk)
+    lead_match = _LEAD_NL_RE.match(chunk)
+    lead_nl = lead_match.group(0) if lead_match else ""
+    pos = 0
+    matched = False
+    while pos < n:
+        ws = pos
+        while ws < n and chunk[ws] in " \t\r\n":
+            ws += 1
+        br_match = _BR_START_RE.match(chunk, ws)
+        if not br_match:
+            break
+        matched = True
+        pos = br_match.end()
+    if not matched:
+        return chunk
+    after_lines = _AFTER_LEAD_BR_LINES_RE.match(chunk, pos)
+    if after_lines:
+        pos = after_lines.end()
+    else:
+        while pos < n and chunk[pos] in " \t":
+            pos += 1
+    return lead_nl + chunk[pos:]
+
+
+def _strip_trailing_spoiler_br(chunk: str) -> str:
+    """Strip stray trailing `<br>` tags at the end of a spoiler in O(N) time, preserving a trailing newline."""
+    if "<br" not in chunk.lower():
+        return chunk
+    trimmed_end = len(chunk.rstrip(" \t\r\n"))
+    trailing_ws = chunk[trimmed_end:]
+    if "\r\n" in trailing_ws:
+        trail_nl = "\r\n"
+    elif "\n" in trailing_ws:
+        trail_nl = "\n"
+    else:
+        trail_nl = ""
+
+    pos = trimmed_end
+    matched = False
+    while pos > 0 and chunk[pos - 1] == ">":
+        lt = chunk.rfind("<", 0, pos)
+        if lt == -1 or not _BR_FULL_RE.fullmatch(chunk, lt, pos):
+            break
+        matched = True
+        pos = lt
+        while pos > 0 and chunk[pos - 1] in " \t\r\n":
+            pos -= 1
+    if not matched:
+        return chunk
+    return chunk[:pos] + trail_nl
+
+
+def _normalize_spoiler_inner(inner: str, *, allow_inline_break: bool = True) -> str:
+    """Normalize `<br>` inside a spoiler body, preserving code spans and paragraph breaks.
+
+    Strips stray leading/trailing `<br>` tags right against `<spoiler>` / `</spoiler>` boundaries
+    (outside code spans) while preserving block-spoiler opening/closing newlines. When
+    `allow_inline_break` is False (inline spoilers embedded inside a Markdown line such as a list
+    item, table cell, heading, blockquote, or paragraph), only `<br>` tags already followed by a
+    newline are collapsed so no new line breaks are introduced to split the enclosing block.
+    """
+    if not inner or "<br" not in inner.lower():
+        return inner
+
+    raw_segments = [(is_code, inner[start:end]) for is_code, start, end in _iter_markdown_code_segments(inner)]
+    if not raw_segments:
+        return inner
+
+    if not raw_segments[0][0]:
+        raw_segments[0] = (False, _strip_leading_spoiler_br(raw_segments[0][1]))
+
+    if not raw_segments[-1][0]:
+        raw_segments[-1] = (False, _strip_trailing_spoiler_br(raw_segments[-1][1]))
+
+    br_pattern = HTML_BR_PATTERN if allow_inline_break else _HTML_BR_EOL_PATTERN
+    parts = [chunk if is_code else br_pattern.sub("\n", chunk) for is_code, chunk in raw_segments]
+    if not any(is_code or part.strip() for (is_code, _), part in zip(raw_segments, parts)):
+        return ""
+    return "".join(parts)
+
+
+def normalize_spoiler_html_br(text: str) -> str:
+    """Normalize HTML `<br>` tags ONLY inside `<spoiler>...</spoiler>` blocks.
+
+    Markdown outside spoilers (such as GFM table cells like `| a<br>b | c |`) and fenced/inline code
+    (both outside and inside spoilers) are left untouched. For inline spoilers embedded inside a
+    Markdown line (list items, headings, blockquotes, table cells, paragraphs with surrounding text),
+    mid-line `<br>` tags without an existing newline are left intact so the enclosing Markdown block
+    is never split.
+
+    Args:
+        text: Markdown text possibly containing `<spoiler>` blocks with HTML `<br>` tags.
+
+    Returns:
+        Text with `<br>` tags inside `<spoiler>...</spoiler>` normalized to plain newlines.
+    """
+    if not text or "<spoiler" not in text.lower() or "<br" not in text.lower():
+        return text
+
+    matches = _iter_spoiler_matches(text)
+    if not matches:
+        return text
+
+    out: list[str] = []
+    cursor = 0
+    for open_start, open_end, close_start, close_end in matches:
+        out.append(text[cursor:open_end])
+        standalone = _is_standalone_spoiler(text, open_start, close_end)
+        out.append(_normalize_spoiler_inner(text[open_end:close_start], allow_inline_break=standalone))
+        out.append(text[close_start:close_end])
+        cursor = close_end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def render_spoilers(text: str, open_tag: str = "", close_tag: str = "") -> str:
@@ -111,7 +410,9 @@ def render_spoilers(text: str, open_tag: str = "", close_tag: str = "") -> str:
 
     Platforms with native hidden text pass their own delimiters (Discord: `||`). Platforms
     without support call this with the default empty delimiters so the tags are stripped and
-    the content stays visible. Nested or unmatched tags are left untouched.
+    the content stays visible. HTML `<br>` tags inside spoilers are normalized to newlines
+    (preserving code spans), while tags inside code blocks/spans or unmatched tags are left
+    untouched.
 
     Args:
         text: Text possibly containing `<spoiler>` markup.
@@ -124,11 +425,20 @@ def render_spoilers(text: str, open_tag: str = "", close_tag: str = "") -> str:
     if not text or "<spoiler" not in text.lower():
         return text
 
-    def _replace(match: re.Match[str]) -> str:
-        inner = match.group(1).strip()
-        return f"{open_tag}{inner}{close_tag}" if inner else ""
+    matches = _iter_spoiler_matches(text)
+    if not matches:
+        return text
 
-    return SPOILER_PATTERN.sub(_replace, text)
+    out: list[str] = []
+    cursor = 0
+    for open_start, open_end, close_start, close_end in matches:
+        out.append(text[cursor:open_start])
+        inner = _normalize_spoiler_inner(text[open_end:close_start], allow_inline_break=True).strip()
+        if inner:
+            out.append(f"{open_tag}{inner}{close_tag}")
+        cursor = close_end
+    out.append(text[cursor:])
+    return "".join(out)
 
 
 def _close_chunk(chunk: str) -> str:

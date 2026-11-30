@@ -42,9 +42,10 @@ place these syntax blocks at the most contextually relevant place in your final 
 - **Collapsible Section**: `<details><summary>Title</summary>Body</details>`
   *Rule*: Use for long explanations or optional detail the user can expand. Platforms without
   collapsing show the title in bold followed by the body.
-- **Hidden Text**: `<spoiler>text to hide</spoiler>` (inline; the user clicks to reveal)
-  *Rule*: Use for answers, translations, or twists the user should opt in to see. Platforms without
-  hidden-text support show the content as plain text.
+- **Hidden Text**: `<spoiler>text to hide</spoiler>` (inline or multi-line; the user clicks to reveal)
+  *Rule*: Use for answers, translations, or twists the user should opt in to see. For multi-line
+  spoilers, use plain newlines and do not use `<br>` tags. Platforms without hidden-text support
+  show the content as plain text.
 """
 
 REPLY_CHANNEL_INSTRUCTIONS_TEMPLATE = """

@@ -494,3 +494,59 @@ def test_choice_avatar_rev_updates_on_inplace_replacement_without_editing_regist
         assert "avatar_rev" not in wire_evil["choice_items"][0]
     finally:
         outside.unlink(missing_ok=True)
+
+
+def test_to_wire_segments_and_history_normalize_spoiler_html_br_without_breaking_tables_or_code() -> None:
+    """Both live `to_wire_segments` and historical `message_to_record` normalize `<br>` inside spoilers only."""
+    lesson_23 = (
+        "| 日语 | 中文 |\n"
+        "| --- | --- |\n"
+        "| 温泉<br>歌舞伎 | 温泉<br>歌舞伎 |\n\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n\n"
+        "<spoiler>\n"
+        "吉田：日本的生活怎么样？<br>\n"
+        "李：泡了温泉，还看了歌舞伎，（过得）非常愉快。<br>\n"
+        "吉田：你告诉你父母什么时候回去了吗？<br>\n"
+        "李：嗯，昨天用电子邮件告诉我母亲了。\n"
+        "</spoiler>\n\n"
+        "<spoiler>保留 `<br>` 标签<br>下一行<br/></spoiler>\n\n"
+        "<details><summary>参考译文</summary><spoiler>甲<br>\n乙<br></spoiler></details>"
+    )
+    expected_markdown = (
+        "| 日语 | 中文 |\n"
+        "| --- | --- |\n"
+        "| 温泉<br>歌舞伎 | 温泉<br>歌舞伎 |\n\n"
+        "```html\n"
+        "<spoiler>A<br>B</spoiler>\n"
+        "```\n\n"
+        "<spoiler>\n"
+        "吉田：日本的生活怎么样？\n"
+        "李：泡了温泉，还看了歌舞伎，（过得）非常愉快。\n"
+        "吉田：你告诉你父母什么时候回去了吗？\n"
+        "李：嗯，昨天用电子邮件告诉我母亲了。\n"
+        "</spoiler>\n\n"
+        "<spoiler>保留 `<br>` 标签\n下一行</spoiler>\n\n"
+    )
+
+    live_wire, _ = to_wire_segments(
+        parse_message_content(lesson_23, rich_blocks=True),
+        message_id="m_live",
+        live=True,
+    )
+    msg = Message(
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="app:s1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content=lesson_23,
+    )
+    hist_rec = message_to_record(msg, "app")
+
+    for segments in (live_wire, hist_rec["segments"]):
+        text_seg = next(s for s in segments if s["type"] == "text")
+        details_seg = next(s for s in segments if s["type"] == "details")
+        assert text_seg["markdown"] == expected_markdown
+        assert details_seg["body_markdown"] == "<spoiler>甲\n乙</spoiler>"

@@ -363,3 +363,30 @@ def test_parse_structured_options_with_colon_in_prompt() -> None:
         {"value": "Fast（Quick）", "name": "Fast", "subtitle": "Quick", "group": "g1"},
         {"value": "Heavy", "name": "Heavy", "group": "g1"},
     )
+
+
+def test_inline_bilingual_normalizes_html_br_in_zh() -> None:
+    """`parse_inline_bilingual_match` normalizes `<br>` / `<br/>` / `<br />` / `<BR>` in `zh`."""
+    from kesoku.utils.ui_markup import INLINE_BILINGUAL_RE, parse_inline_bilingual_match
+
+    raw = (
+        "> 吉田：日本(にほん)の生活(せいかつ)はどうですか。\n"
+        "> 李：温泉(おんせん)に入(はい)って、とても楽(たの)しかったです。\n"
+        "<spoiler>\n"
+        "吉田：日本的生活怎么样？<br>\n"
+        "李：泡了温泉，非常愉快。<br/>\n"
+        "</spoiler>"
+    )
+    m = INLINE_BILINGUAL_RE.search(raw)
+    assert m is not None
+    seg = parse_inline_bilingual_match(m)
+    assert seg is not None
+    assert seg["zh"] == "吉田：日本的生活怎么样？\n李：泡了温泉，非常愉快。"
+    assert "<br" not in seg["zh"].lower()
+
+    single = "> 今日(きょう)は雨(あめ)です。\n<spoiler><br>今天下雨。<br />带伞吧。<BR>路上小心。<br></spoiler>"
+    m_single = INLINE_BILINGUAL_RE.search(single)
+    assert m_single is not None
+    seg_single = parse_inline_bilingual_match(m_single)
+    assert seg_single is not None
+    assert seg_single["zh"] == "今天下雨。\n带伞吧。\n路上小心。"

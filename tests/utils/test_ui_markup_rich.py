@@ -528,3 +528,16 @@ def test_card_unquoted_media_tag_is_kept() -> None:
 def test_bilingual_unquoted_voice_tag_is_kept() -> None:
     seg = parse_bilingual_block_body("ja: はい\nvoice: [voice: /tmp/a.ogg]\n")
     assert seg is not None and seg.get("voice") == {"ref": "/tmp/a.ogg"}
+
+
+def test_bilingual_block_normalizes_html_br_in_zh() -> None:
+    """`parse_bilingual_block_body` normalizes `<br>` variants in `zh` while preserving inline code."""
+    body = "ja: こんにちは\nzh: |\n  第一行<br>\n  第二行<br/>\n  第三行 <br /> 第四行<BR>第五行<br>\n"
+    seg = parse_bilingual_block_body(body)
+    assert seg is not None
+    assert seg["zh"] == "第一行\n第二行\n第三行\n第四行\n第五行"
+    assert "<br" not in seg["zh"].lower()
+
+    inline = parse_bilingual_block_body("ja: はい\nzh: '<br>甲：你好<br>乙：请用 `<br>` 标签<br>'\n")
+    assert inline is not None
+    assert inline["zh"] == "甲：你好\n乙：请用 `<br>` 标签"
