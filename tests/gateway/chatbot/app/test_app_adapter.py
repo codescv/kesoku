@@ -29,7 +29,13 @@ from kesoku.gateway.chatbot.app.protocol import (
     parse_envelope,
     reply_type_for,
 )
-from kesoku.gateway.chatbot.app.segments import MediaJob, message_to_record, user_attachments, user_display_text
+from kesoku.gateway.chatbot.app.segments import (
+    MediaJob,
+    media_file_rev,
+    message_to_record,
+    user_attachments,
+    user_display_text,
+)
 from kesoku.gateway.chatbot.app.state_watcher import MAX_STATE_FILES, NOTES_TEXT_MAX_BYTES
 from kesoku.gateway.chatbot.base import DeliveryAbortedError
 from kesoku.gateway.gateway import Gateway
@@ -2940,9 +2946,12 @@ async def test_character_list_and_roster_update(env) -> None:
         "aliases": ["Alpha", "主角A"],
         "group": "A-Team",
         "avatar": "characters/group_a/alpha_av.jpg",
+        "avatar_rev": media_file_rev(str(g_a / "alpha_av.jpg")),
     }
-    assert chars[1]["avatar"] == "" and chars[1]["group"] == "custom_group" and chars[1]["ref"] == "NoAssetRef"
+    assert chars[1]["avatar"] == "" and "avatar_rev" not in chars[1]
+    assert chars[1]["group"] == "custom_group" and chars[1]["ref"] == "NoAssetRef"
     assert chars[2]["avatar"] == "characters/group_b/beta_img.png" and chars[2]["group"] == "group_b"
+    assert chars[2]["avatar_rev"] == media_file_rev(str(g_b / "beta_img.png"))
 
     # 2. roster.update on base & transformed members + 60-roster.md sync + state.sync.
     sid = await create_session(env)
@@ -3697,3 +3706,109 @@ async def test_session_create_with_llm_override_and_validation(env) -> None:
         assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_override
     after_ids = {s["session_id"] for s in (await rpc(env, "session.list", {"limit": 50}))["payload"]["sessions"]}
     assert after_ids == before_ids
+
+
+async def test_media_rev_in_live_history_hydrate_and_character_list(env) -> None:
+    """Live finals, history, `media.ready`, `media.hydrate` and `character.list` emit and refresh `rev`/`avatar_rev`."""
+    bot, link, gw, tmp = env["bot"], env["link"], env["gw"], env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+
+    sticker = tmp / "roles" / "helper" / "stickers" / "01_wave.gif"
+    sticker.parent.mkdir(parents=True, exist_ok=True)
+    sticker.write_bytes(b"GIF89a-v1")
+
+    scene = staging / "scene.png"
+    scene.write_bytes(b"\x89PNG-scene-v1")
+
+    wav = staging / "voice.wav"
+    _write_test_wav(wav, 0.25)
+
+    # 1. Live delivery emits matching `rev` on message.final file segments and media.ready (never on voice).
+    msg = Message(
+        session_id=sid,
+        chatbot_id="app",
+        channel_id=f"app:{sid}",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="[file: roles/helper/stickers/01_wave.gif]\n[file: scene.png]\n[voice: voice.wav]",
+        status=MessageStatus.PENDING,
+    )
+    await gw.db.save_message(msg)
+    await bot.render_outgoing_message(msg)
+
+    fin = [e for e in link.of_type("message.final") if e["payload"]["message_id"] == msg.id][-1]
+    wire_by_ref = {(s["type"], s["ref"]): s for s in fin["payload"]["segments"]}
+    sticker_rev_v1 = media_file_rev(str(sticker))
+    scene_rev_v1 = media_file_rev(str(scene))
+    assert sticker_rev_v1 and scene_rev_v1
+    assert wire_by_ref[("file", "roles/helper/stickers/01_wave.gif")]["rev"] == sticker_rev_v1
+    assert wire_by_ref[("file", "scene.png")]["rev"] == scene_rev_v1
+    assert "rev" not in wire_by_ref[("voice", "voice.wav")]
+
+    ready_by_ref = {
+        e["payload"].get("ref"): e["payload"]
+        for e in link.of_type("media.ready")
+        if e["payload"].get("message_id") == msg.id
+    }
+    assert ready_by_ref["roles/helper/stickers/01_wave.gif"]["rev"] == sticker_rev_v1
+    assert ready_by_ref["scene.png"]["rev"] == scene_rev_v1
+    assert "rev" not in ready_by_ref["voice.wav"]
+
+    # 2. Replace sticker in-place -> session.open, history.page, and media.hydrate all return the new rev.
+    st = sticker.stat()
+    sticker.write_bytes(b"GIF89a-v2-replaced")
+    os.utime(sticker, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    sticker_rev_v2 = media_file_rev(str(sticker))
+    assert sticker_rev_v2 and sticker_rev_v2 != sticker_rev_v1
+
+    snap = (await rpc(env, "session.open", {"session_id": sid}))["payload"]
+    snap_msg = next(m for m in snap["last_messages"] if m["message_id"] == msg.id)
+    snap_by_ref = {(s["type"], s["ref"]): s for s in snap_msg["segments"]}
+    assert snap_by_ref[("file", "roles/helper/stickers/01_wave.gif")]["rev"] == sticker_rev_v2
+    assert snap_by_ref[("file", "scene.png")]["rev"] == scene_rev_v1
+    assert "rev" not in snap_by_ref[("voice", "voice.wav")]
+
+    hist = (await rpc(env, "history.page", {"session_id": sid, "limit": 10}))["payload"]
+    hist_msg = next(m for m in hist["messages"] if m["message_id"] == msg.id)
+    hist_by_ref = {(s["type"], s["ref"]): s for s in hist_msg["segments"]}
+    assert hist_by_ref[("file", "roles/helper/stickers/01_wave.gif")]["rev"] == sticker_rev_v2
+    assert hist_by_ref[("file", "scene.png")]["rev"] == scene_rev_v1
+    assert "rev" not in hist_by_ref[("voice", "voice.wav")]
+
+    hyd_sticker = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "roles/helper/stickers/01_wave.gif"})
+    assert hyd_sticker["type"] == "media.ready" and hyd_sticker["payload"]["rev"] == sticker_rev_v2
+    hyd_voice = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "voice.wav"})
+    assert hyd_voice["type"] == "media.ready" and "rev" not in hyd_voice["payload"]
+
+    # Path traversal is rejected by media.hydrate.
+    outside = tmp.parent / f"outside_{tmp.name}.png"
+    outside.write_bytes(b"OUTSIDE")
+    try:
+        err_trav = await rpc(env, "media.hydrate", {"session_id": sid, "ref": f"../../{outside.name}"})
+        assert err_trav["type"] == "error" and err_trav["payload"]["code"] == "NOT_FOUND"
+    finally:
+        outside.unlink(missing_ok=True)
+
+    # 3. character.list & character-name media.hydrate refresh avatar_rev / rev when avatar is replaced in-place.
+    cdir = tmp / "characters" / "cast"
+    cdir.mkdir(parents=True, exist_ok=True)
+    av = cdir / "lead.webp"
+    av.write_bytes(b"WEBP-cast-v1")
+    (cdir / "characters.json").write_text(
+        json.dumps([{"name": "Cast Lead", "avatar": "characters/cast/lead.webp"}]),
+        encoding="utf-8",
+    )
+    list1 = (await rpc(env, "character.list", {}))["payload"]["characters"]
+    assert list1[0]["avatar_rev"] == media_file_rev(str(av))
+    hyd_cast1 = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "Cast Lead"})
+    assert hyd_cast1["type"] == "media.ready" and hyd_cast1["payload"]["rev"] == list1[0]["avatar_rev"]
+
+    st_av = av.stat()
+    av.write_bytes(b"WEBP-cast-v2-replaced")
+    os.utime(av, ns=(st_av.st_atime_ns, st_av.st_mtime_ns + 5_000_000))
+    list2 = (await rpc(env, "character.list", {}))["payload"]["characters"]
+    assert list2[0]["avatar_rev"] == media_file_rev(str(av)) and list2[0]["avatar_rev"] != list1[0]["avatar_rev"]
+    hyd_cast2 = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "Cast Lead"})
+    assert hyd_cast2["type"] == "media.ready" and hyd_cast2["payload"]["rev"] == list2[0]["avatar_rev"]

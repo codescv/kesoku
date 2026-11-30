@@ -55,7 +55,7 @@ from kesoku.gateway.chatbot.app.protocol import (
     require_session_id,
     require_str,
 )
-from kesoku.gateway.chatbot.app.segments import message_to_record
+from kesoku.gateway.chatbot.app.segments import media_file_rev, message_to_record
 from kesoku.logger import setup_logger
 from kesoku.utils.ui_markup import format_multi_selection
 
@@ -324,6 +324,9 @@ class RequestHandlers:
         summary = await self.summary_for(session_id)
         msgs = await asyncio.to_thread(self.db.get_messages_page, session_id, None, 50, True)
         role_id, role_name = await self._session_persona(session_id)
+        staging_dir = await self.app._staging_dir_for(session_id)
+        if staging_dir and not realpath_within(self.app.sessions_dir, staging_dir):
+            staging_dir = None
         records = [
             message_to_record(
                 m,
@@ -331,6 +334,7 @@ class RequestHandlers:
                 role_id=role_id,
                 role_display_name=role_name,
                 workspace_dir=str(self.app.awd),
+                staging_dir=staging_dir,
             )
             for m in msgs
         ]
@@ -654,13 +658,15 @@ class RequestHandlers:
     async def handle_history_page(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`history.page{session_id, before_ts, limit}`."""
         session_id = require_session_id(payload)
-        await self._get_session(session_id)
+        session = await self._get_session(session_id)
         before = payload.get("before_ts")
         if before is not None and (isinstance(before, bool) or not isinstance(before, (int, float))):
             raise ProtocolError("BAD_REQUEST", "before_ts must be a number")
         limit = bounded_int(payload, "limit", 50, 1, LIMITS["HISTORY_PAGE_MAX"])
         msgs = await asyncio.to_thread(self.db.get_messages_page, session_id, before, limit, True)
         role_id, role_name = await self._session_persona(session_id)
+        staging_cand = os.path.join(self.app.sessions_dir, session.workspace_name)
+        staging_dir = staging_cand if realpath_within(self.app.sessions_dir, staging_cand) else None
         return {
             "session_id": session_id,
             "messages": [
@@ -670,6 +676,7 @@ class RequestHandlers:
                     role_id=role_id,
                     role_display_name=role_name,
                     workspace_dir=str(self.app.awd),
+                    staging_dir=staging_dir,
                 )
                 for m in msgs
             ],
@@ -1334,18 +1341,21 @@ class RequestHandlers:
                 )
                 group = str(entry.get("group") or sub).strip()
                 avatar = ""
+                avatar_rev: str | None = None
                 jailed = self._resolve_character_asset(chars_root, sub, entry)
                 if jailed and realpath_within(self.app.awd, jailed):
                     avatar = os.path.relpath(jailed, awd_real).replace(os.sep, "/")
-                out.append(
-                    {
-                        "name": name,
-                        "ref": ref,
-                        "aliases": aliases,
-                        "group": group,
-                        "avatar": avatar,
-                    }
-                )
+                    avatar_rev = media_file_rev(jailed)
+                item: dict[str, Any] = {
+                    "name": name,
+                    "ref": ref,
+                    "aliases": aliases,
+                    "group": group,
+                    "avatar": avatar,
+                }
+                if avatar_rev:
+                    item["avatar_rev"] = avatar_rev
+                out.append(item)
             out.sort(key=lambda c: (c["group"].lower(), c["name"].lower(), c["ref"].lower()))
             return out
 
@@ -1594,6 +1604,10 @@ class RequestHandlers:
             "bytes": uploaded.get("bytes"),
             "expires_at": uploaded.get("expires_at"),
         }
+        if kind != "voice":
+            rev = await asyncio.to_thread(media_file_rev, path)
+            if rev:
+                out["rev"] = rev
         if placeholder_id:
             out["placeholder_id"] = placeholder_id
         if session_id:

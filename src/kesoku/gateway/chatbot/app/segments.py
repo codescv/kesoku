@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import os
 import re
+import stat
 import threading
 import uuid
 from dataclasses import dataclass
@@ -13,11 +15,15 @@ from typing import Any
 
 from kesoku.constants import MessageRole
 from kesoku.db.models import Message
+from kesoku.gateway.chatbot.app.host import realpath_within
 from kesoku.gateway.chatbot.base import parse_message_content
 from kesoku.logger import setup_logger
 from kesoku.utils.ui_markup import card_media_refs
 
 logger = setup_logger(__name__)
+
+_PKMN_ART_REL = os.path.join("games", "pokemon_assistant", "data", "art")
+_WORKSPACE_MEDIA_ROOTS = ("roles", "characters", "user", "games")
 
 _ATTACHMENTS_SUFFIX_RE = re.compile(r"\n*\s*Attachments:\n(?:\[Attachment: [^\n]*\]\n?)+\s*$")
 # One `[Attachment: <filename> (<mime>) saved at <path>[ — note]]` line of the injected listing.
@@ -46,6 +52,97 @@ def _mime_for(ref: str) -> str | None:
     if mime:
         return mime
     return {".webp": "image/webp", ".opus": "audio/ogg"}.get(os.path.splitext(ref)[1].lower())
+
+
+def media_file_rev(path: str | None) -> str | None:
+    """Return a deterministic 12-char lowercase hex stat fingerprint for a regular file, or None.
+
+    Uses `os.stat(path)` only (never reads file bytes). Callers must only pass paths already
+    verified/jailed inside an allowed workspace, staging, or roles root (`realpath_within`).
+    """
+    if not path or not isinstance(path, str) or "\x00" in path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return hashlib.blake2b(f"{st.st_mtime_ns}:{st.st_size}".encode(), digest_size=6).hexdigest()
+
+
+def _resolve_segment_file(
+    ref: str,
+    workspace_dir: str | None,
+    staging_dir: str | None = None,
+) -> str | None:
+    """Resolve `ref` to an existing regular file jailed inside allowed media roots.
+
+    Allowed roots are `staging_dir` (when provided), `<workspace_dir>/{roles,characters,user,games}`,
+    and `<workspace_dir>/games/pokemon_assistant/data/art` for `pkmn/<file>` refs.
+    """
+    if not isinstance(ref, str):
+        return None
+    raw = ref.strip()
+    if not raw or "\x00" in raw:
+        return None
+    if staging_dir:
+        raw = raw.replace("$STAGING_DIR", staging_dir).replace("${STAGING_DIR}", staging_dir)
+
+    allowed_roots: list[str] = []
+    if staging_dir and os.path.isdir(staging_dir):
+        allowed_roots.append(staging_dir)
+    ws = workspace_dir
+    if ws and os.path.isdir(ws):
+        for name in _WORKSPACE_MEDIA_ROOTS:
+            root = os.path.join(ws, name)
+            if os.path.isdir(root) and realpath_within(ws, root):
+                allowed_roots.append(root)
+
+    if os.path.isabs(raw):
+        for root in allowed_roots:
+            if realpath_within(root, raw):
+                real = os.path.realpath(raw)
+                if os.path.isfile(real):
+                    return real
+        return None
+
+    if ".." in raw.replace("\\", "/").split("/"):
+        return None
+    norm = os.path.normpath(raw.replace("/", os.sep))
+    parts = norm.split(os.sep)
+    if ".." in parts or norm in (".", ""):
+        return None
+
+    if staging_dir and os.path.isdir(staging_dir):
+        cand = os.path.join(staging_dir, norm)
+        if realpath_within(staging_dir, cand):
+            real = os.path.realpath(cand)
+            if os.path.isfile(real):
+                return real
+
+    if not ws or not os.path.isdir(ws):
+        return None
+
+    if parts[0] == "pkmn" and len(parts) >= 2:
+        art_root = os.path.join(ws, _PKMN_ART_REL)
+        if os.path.isdir(art_root) and realpath_within(ws, art_root):
+            cand = os.path.join(art_root, os.path.basename(norm))
+            if realpath_within(art_root, cand):
+                real = os.path.realpath(cand)
+                if os.path.isfile(real):
+                    return real
+
+    if parts[0] in _WORKSPACE_MEDIA_ROOTS:
+        root = os.path.join(ws, parts[0])
+        if os.path.isdir(root) and realpath_within(ws, root):
+            cand = os.path.join(ws, norm)
+            if realpath_within(root, cand):
+                real = os.path.realpath(cand)
+                if os.path.isfile(real):
+                    return real
+
+    return None
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -313,7 +410,30 @@ def _auto_choice_items(
     return [{"value": c, **matches[c]} if c in matches else {"value": c, "name": c} for c in choices]
 
 
-def enrich_question_segment(item: dict[str, Any], seg: dict[str, Any], workspace_dir: str | None) -> None:
+def _attach_choice_avatar_revs(
+    choice_items: list[dict[str, Any]],
+    workspace_dir: str | None,
+    staging_dir: str | None = None,
+) -> None:
+    """Attach `avatar_rev` to choice items whose `avatar` resolves to an existing jailed file."""
+    eff_ws = workspace_dir or os.getcwd()
+    for entry in choice_items:
+        avatar = entry.get("avatar")
+        if not isinstance(avatar, str) or not avatar.strip():
+            continue
+        resolved = _resolve_segment_file(avatar, eff_ws, staging_dir)
+        if resolved:
+            rev = media_file_rev(resolved)
+            if rev:
+                entry["avatar_rev"] = rev
+
+
+def enrich_question_segment(
+    item: dict[str, Any],
+    seg: dict[str, Any],
+    workspace_dir: str | None,
+    staging_dir: str | None = None,
+) -> None:
     """Add `layout` / `choice_items` to a wire question `item` built from internal segment `seg` (in place).
 
     Cards are emitted for explicit `layout: cards` / explicit option avatars, or when the plain options are
@@ -344,11 +464,14 @@ def enrich_question_segment(item: dict[str, Any], seg: dict[str, Any], workspace
         keys, refs = [], {}
     if explicit_cards:
         item["layout"] = "cards"
-        item["choice_items"] = _explicit_choice_items(choices, option_items, keys, refs)
+        choice_items = _explicit_choice_items(choices, option_items, keys, refs)
+        _attach_choice_avatar_revs(choice_items, workspace_dir, staging_dir)
+        item["choice_items"] = choice_items
         return
     if refs and not has_group:
         auto = _auto_choice_items(choices, keys, refs)
         if auto is not None:
+            _attach_choice_avatar_revs(auto, workspace_dir, staging_dir)
             item["layout"] = "cards"
             item["choice_items"] = auto
             return
@@ -362,6 +485,7 @@ def to_wire_segments(
     message_id: str,
     live: bool,
     workspace_dir: str | None = None,
+    staging_dir: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[MediaJob]]:
     """Convert internal `parse_message_content(..., rich_blocks=True)` segments to wire segments.
 
@@ -369,8 +493,9 @@ def to_wire_segments(
         segments: Internal segments.
         message_id: Source assistant message id (used for questions).
         live: When True, every media reference gets a `placeholder_id` and a `MediaJob` is returned for it.
-        workspace_dir: Agent working directory holding the `characters/` registry used to enrich question
-            options with avatar cards (defaults to the current working directory).
+        workspace_dir: Agent working directory holding the `characters/` registry and media roots (defaults to
+            the current working directory for question enrichment).
+        staging_dir: Optional session staging directory used to fingerprint session-local file refs.
 
     Returns:
         `(wire_segments, media_jobs)`.
@@ -401,7 +526,7 @@ def to_wire_segments(
                 "max": int(seg.get("max", 1) or 1),
                 "question_message_id": message_id,
             }
-            enrich_question_segment(question, seg, workspace_dir)
+            enrich_question_segment(question, seg, workspace_dir, staging_dir)
             wire.append(question)
         elif stype == "details":
             wire.append(
@@ -415,6 +540,12 @@ def to_wire_segments(
             mime = _mime_for(ref)
             if mime:
                 item["mime"] = mime
+            if stype == "file" and not (mime and mime.startswith("audio/")):
+                resolved = _resolve_segment_file(ref, workspace_dir, staging_dir)
+                if resolved and not os.path.exists(f"{resolved}.pending.json"):
+                    rev = media_file_rev(resolved)
+                    if rev:
+                        item["rev"] = rev
             wire.append(item)
         elif stype == "bilingual":
             item = {k: v for k, v in seg.items() if k != "voice"}
@@ -493,12 +624,13 @@ def message_to_record(
     role_id: str | None = None,
     role_display_name: str | None = None,
     workspace_dir: str | None = None,
+    staging_dir: str | None = None,
 ) -> dict[str, Any]:
     """Convert a stored user / assistant text message to a `MessageRecord` (media as refs only).
 
     `role_id` / `role_display_name` (the session persona) are attached to assistant senders, except
-    notifications, so clients can show the persona name instead of the bot name. `workspace_dir` locates the
-    character registry used to enrich question options (see `to_wire_segments`).
+    notifications, so clients can show the persona name instead of the bot name. `workspace_dir` /
+    `staging_dir` locate the character registry and media roots (see `to_wire_segments`).
     """
     meta = msg.metadata or {}
     if msg.role == MessageRole.USER:
@@ -527,6 +659,7 @@ def message_to_record(
         message_id=msg.id,
         live=False,
         workspace_dir=workspace_dir,
+        staging_dir=staging_dir,
     )
     record = {
         "message_id": msg.id,

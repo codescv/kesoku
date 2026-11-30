@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from kesoku.gateway.chatbot.app import segments as seg_mod
 from kesoku.gateway.chatbot.app.segments import (
     load_character_registry,
     match_character_option,
+    media_file_rev,
     message_to_record,
     to_wire_segments,
 )
@@ -136,6 +138,7 @@ def test_auto_cards_for_character_candidates(workspace: Path) -> None:
         "name": "星野凛",
         "subtitle": "主唱",
         "avatar": "characters/a_solo/images/rin_solo.jpg",
+        "avatar_rev": media_file_rev(str(workspace / "characters/a_solo/images/rin_solo.jpg")),
     }
     assert item["choice_items"][3] == {"value": "🎲 再帮我想 8 个不同的候选", "name": "🎲 再帮我想 8 个不同的候选"}
 
@@ -174,7 +177,13 @@ def test_explicit_cards_layout_and_avatars(workspace: Path) -> None:
     item = _wire(q, workspace)
     assert item["layout"] == "cards"
     assert item["choice_items"] == [
-        {"value": "玩家一号（自己）", "name": "玩家一号", "subtitle": "自己", "avatar": "characters/player/p.jpg"},
+        {
+            "value": "玩家一号（自己）",
+            "name": "玩家一号",
+            "subtitle": "自己",
+            "avatar": "characters/player/p.jpg",
+            "avatar_rev": media_file_rev(str(workspace / "characters/player/p.jpg")),
+        },
         {"value": "Custom Hero", "name": "Custom Hero", "avatar": "art/hero.png"},
         {"value": "随便", "name": "随便"},
     ]
@@ -298,3 +307,163 @@ def test_grouped_character_options_skip_auto_cards_to_preserve_mutex(workspace: 
         {"value": "星野凛（主唱）", "name": "星野凛", "subtitle": "主唱", "group": "Slot 1"},
         {"value": "青木芽衣（吉他）", "name": "青木芽衣", "subtitle": "吉他", "group": "Slot 1"},
     ]
+
+
+def test_media_file_rev_changes_on_size_or_mtime_and_rejects_invalid(tmp_path: Path) -> None:
+    """`media_file_rev` returns a deterministic 12-char hex digest that changes on mtime_ns or size updates."""
+    f = tmp_path / "sticker.gif"
+    f.write_bytes(b"GIF89a_v1")
+    rev1 = media_file_rev(str(f))
+    assert rev1 is not None and re.fullmatch(r"[0-9a-f]{12}", rev1)
+    assert media_file_rev(str(f)) == rev1
+
+    # Same size, updated mtime_ns -> different fingerprint.
+    st = f.stat()
+    f.write_bytes(b"GIF89a_v2")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    rev2 = media_file_rev(str(f))
+    assert rev2 is not None and re.fullmatch(r"[0-9a-f]{12}", rev2) and rev2 != rev1
+
+    # Same mtime_ns, different size -> different fingerprint.
+    st2 = f.stat()
+    f.write_bytes(b"GIF89a_v3_longer")
+    os.utime(f, ns=(st2.st_atime_ns, st2.st_mtime_ns))
+    rev3 = media_file_rev(str(f))
+    assert rev3 is not None and rev3 != rev2 and rev3 != rev1
+
+    # Invalid / non-regular / missing paths return None.
+    assert media_file_rev("") is None
+    assert media_file_rev(None) is None
+    assert media_file_rev(str(tmp_path / "missing.gif")) is None
+    assert media_file_rev(str(tmp_path)) is None
+    assert media_file_rev(f"{f}\x00bad") is None
+
+
+def test_to_wire_segments_emits_rev_for_jailed_files_and_skips_voice_pending_and_traversal(tmp_path: Path) -> None:
+    """Live and history file segments emit `rev` for jailed media files and omit it for voice, pending, or escapes."""
+    ws = tmp_path / "ws"
+    staging = tmp_path / "sessions" / "s1"
+    sticker = ws / "roles" / "helper" / "stickers" / "01_wave.gif"
+    sticker.parent.mkdir(parents=True)
+    sticker.write_bytes(b"GIF89a-first")
+
+    pkmn_art = ws / "games" / "pokemon_assistant" / "data" / "art" / "0025.webp"
+    pkmn_art.parent.mkdir(parents=True)
+    pkmn_art.write_bytes(b"WEBP-art")
+
+    staging.mkdir(parents=True)
+    scene = staging / "scene.png"
+    scene.write_bytes(b"\x89PNG-scene")
+
+    pending_img = staging / "pending.png"
+    pending_img.write_bytes(b"\x89PNG-old")
+    (staging / "pending.png.pending.json").write_text('{"job_id":"j1"}', encoding="utf-8")
+
+    wav = staging / "line.wav"
+    wav.write_bytes(b"RIFF....WAVE")
+
+    # Outside files + escaping symlink + dotfile at workspace root must never be fingerprinted.
+    outside = tmp_path / "secret.png"
+    outside.write_bytes(b"TOPSECRET")
+    (ws / ".env").write_text("SECRET=1", encoding="utf-8")
+    escape_link = ws / "roles" / "helper" / "escape.png"
+    os.symlink(outside, escape_link)
+
+    segs = [
+        {"type": "file", "path": "roles/helper/stickers/01_wave.gif"},
+        {"type": "file", "path": "pkmn/0025.webp"},
+        {"type": "file", "path": "scene.png"},
+        {"type": "file", "path": "pending.png"},
+        {"type": "file", "path": "missing.png"},
+        {"type": "file", "path": "line.wav"},
+        {"type": "voice", "path": "line.wav"},
+        {"type": "file", "path": "../secret.png"},
+        {"type": "file", "path": str(outside)},
+        {"type": "file", "path": ".env"},
+        {"type": "file", "path": "roles/helper/escape.png"},
+    ]
+    for live in (True, False):
+        wire, _ = to_wire_segments(segs, message_id="m1", live=live, workspace_dir=str(ws), staging_dir=str(staging))
+        by_ref = {(w["type"], w["ref"]): w for w in wire}
+        assert by_ref[("file", "roles/helper/stickers/01_wave.gif")]["rev"] == media_file_rev(str(sticker))
+        assert by_ref[("file", "pkmn/0025.webp")]["rev"] == media_file_rev(str(pkmn_art))
+        assert by_ref[("file", "scene.png")]["rev"] == media_file_rev(str(scene))
+        for omitted in (
+            ("file", "pending.png"),
+            ("file", "missing.png"),
+            ("file", "line.wav"),
+            ("voice", "line.wav"),
+            ("file", "../secret.png"),
+            ("file", str(outside)),
+            ("file", ".env"),
+            ("file", "roles/helper/escape.png"),
+        ):
+            assert "rev" not in by_ref[omitted], (live, omitted)
+
+    # Replacing sticker in place immediately changes rev in `message_to_record`.
+    old_rev = media_file_rev(str(sticker))
+    st = sticker.stat()
+    sticker.write_bytes(b"GIF89a-replaced-version")
+    os.utime(sticker, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000))
+    new_rev = media_file_rev(str(sticker))
+    assert new_rev != old_rev
+
+    msg = Message(
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="app:s1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="[file: roles/helper/stickers/01_wave.gif]\n[file: scene.png]",
+    )
+    rec = message_to_record(msg, "app", workspace_dir=str(ws), staging_dir=str(staging))
+    files = [s for s in rec["segments"] if s["type"] == "file"]
+    assert files[0]["rev"] == new_rev
+    assert files[1]["rev"] == media_file_rev(str(scene))
+
+
+def test_choice_avatar_rev_updates_on_inplace_replacement_without_editing_registry(tmp_path: Path) -> None:
+    """Replacing an avatar `.webp` in place updates `avatar_rev` immediately even while `_registry_cache` hits."""
+    _write_registry(
+        tmp_path,
+        "cast",
+        [
+            {"name": "Hero A", "aliases": ["角色甲"], "avatar": "characters/cast/hero_a.webp"},
+            {"name": "Hero B", "aliases": ["角色乙"], "avatar": "characters/cast/hero_b.webp"},
+        ],
+        ["characters/cast/hero_a.webp", "characters/cast/hero_b.webp"],
+    )
+    seg_mod._registry_cache.clear()
+    avatar_a = tmp_path / "characters" / "cast" / "hero_a.webp"
+    avatar_a.write_bytes(b"WEBP-v1")
+
+    q = _question(["角色甲（先锋）", "角色乙（辅助）"])
+    wire1 = _wire(q, tmp_path)
+    rev1 = wire1["choice_items"][0]["avatar_rev"]
+    assert rev1 == media_file_rev(str(avatar_a))
+
+    # Replace avatar_a in place WITHOUT touching characters.json (registry cache must stay hit).
+    _, refs_before = load_character_registry(str(tmp_path))
+    st = avatar_a.stat()
+    avatar_a.write_bytes(b"WEBP-v2-updated-bytes")
+    os.utime(avatar_a, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000))
+    _, refs_after = load_character_registry(str(tmp_path))
+    assert refs_after is refs_before
+
+    wire2 = _wire(q, tmp_path)
+    rev2 = wire2["choice_items"][0]["avatar_rev"]
+    assert rev2 == media_file_rev(str(avatar_a)) and rev2 != rev1
+
+    # Explicit option with path-traversal avatar never receives `avatar_rev`.
+    outside = tmp_path.parent / f"escape_{tmp_path.name}.png"
+    outside.write_bytes(b"SECRET")
+    try:
+        explicit_q = _question(
+            ["Evil"],
+            layout="cards",
+            option_items=[{"value": "Evil", "name": "Evil", "avatar": f"../{outside.name}"}],
+        )
+        wire_evil = _wire(explicit_q, tmp_path)
+        assert "avatar_rev" not in wire_evil["choice_items"][0]
+    finally:
+        outside.unlink(missing_ok=True)

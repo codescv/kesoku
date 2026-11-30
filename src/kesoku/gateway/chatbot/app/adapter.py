@@ -24,7 +24,7 @@ from kesoku.db import Message
 from kesoku.db.manager import DatabaseManager
 from kesoku.gateway.attachment_manager import AttachmentManager
 from kesoku.gateway.chatbot.app.commands import CROSS_CHANNEL_IGNORE_GLOBS, RequestHandlers
-from kesoku.gateway.chatbot.app.host import Reply, RequestContext
+from kesoku.gateway.chatbot.app.host import Reply, RequestContext, realpath_within
 from kesoku.gateway.chatbot.app.link import EngineLink
 from kesoku.gateway.chatbot.app.media import MediaManager, probe_audio_duration_ms
 from kesoku.gateway.chatbot.app.memory_policy import MemoryPolicyService
@@ -40,7 +40,7 @@ from kesoku.gateway.chatbot.app.protocol import (
     make_error,
     reply_type_for,
 )
-from kesoku.gateway.chatbot.app.segments import MediaJob, new_placeholder_id, to_wire_segments
+from kesoku.gateway.chatbot.app.segments import MediaJob, media_file_rev, new_placeholder_id, to_wire_segments
 from kesoku.gateway.chatbot.app.state_watcher import StateWatcher
 from kesoku.gateway.chatbot.base import (
     Chatbot,
@@ -1132,9 +1132,20 @@ class AppChatbot(Chatbot):
 
     async def _deliver_final(self, message: Message) -> None:
         segments = parse_message_content(message.content or "", rich_blocks=True)
-        wire, jobs = to_wire_segments(segments, message_id=message.id, live=True, workspace_dir=str(self.awd))
-        turn_id = str(message.parent_id or message.id)
         session = await self.gateway.db.get_session(message.session_id)
+        staging_dir: str | None = None
+        if session is not None and session.workspace_name:
+            cand = os.path.join(self.sessions_dir, session.workspace_name)
+            if realpath_within(self.sessions_dir, cand):
+                staging_dir = cand
+        wire, jobs = to_wire_segments(
+            segments,
+            message_id=message.id,
+            live=True,
+            workspace_dir=str(self.awd),
+            staging_dir=staging_dir,
+        )
+        turn_id = str(message.parent_id or message.id)
         role_id = (session.role_name if session else None) or self.app_config.default_role
         sender: dict[str, Any] = {"kind": "assistant", "name": message.sender, "role_id": role_id}
         if message.sender != "Notification":
@@ -1260,6 +1271,12 @@ class AppChatbot(Chatbot):
             },
         )
 
+    def _jailed_media_rev(self, path: str) -> str | None:
+        """Compute `media_file_rev` only when `path` is jailed inside `awd`, `sessions_dir`, or `roles_dir`."""
+        if any(os.path.isdir(r) and realpath_within(r, path) for r in (self.awd, self.sessions_dir, self.roles_dir)):
+            return media_file_rev(os.path.realpath(path))
+        return None
+
     async def _upload_and_announce(
         self, message: Message, file_path: str, kind: str, placeholder_id: str, ref: str | None
     ) -> None:
@@ -1281,6 +1298,10 @@ class AppChatbot(Chatbot):
             duration_ms = await asyncio.to_thread(probe_audio_duration_ms, file_path)
             if duration_ms is not None:
                 payload["duration_ms"] = duration_ms
+        elif not str(uploaded.get("mime") or "").startswith("audio/"):
+            rev = await asyncio.to_thread(self._jailed_media_rev, file_path)
+            if rev:
+                payload["rev"] = rev
         await self.emit_session_event(message.session_id, "media.ready", payload)
 
     async def send_file_segment(self, channel_id: str, file_path: str, message: Message) -> None:
