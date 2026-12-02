@@ -1047,16 +1047,32 @@ def _summarize_gemini_parts(parts: Sequence[Any] | None, limit: int = 16) -> lis
 class GeminiLLM(BaseLLM):
     """Google GenAI (Gemini) implementation of BaseLLM supporting API Key and Vertex AI."""
 
-    def __init__(self, config: GeminiConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: GeminiConfig | None = None,
+        *,
+        thinking_budget: int | None = None,
+        temperature: float | None = None,
+        response_mime_type: str | None = None,
+        include_thoughts: bool = True,
+    ) -> None:
         """Initialize the Gemini LLM client.
 
         Args:
             config: Configuration structure for Gemini backend.
+            thinking_budget: Optional explicit thinking token budget (e.g. `0` to disable thinking).
+            temperature: Optional sampling temperature override.
+            response_mime_type: Optional response MIME type override (e.g. `"application/json"`).
+            include_thoughts: Whether to request thought parts when `thinking_level` is set.
         """
         if config is None:
             config = get_config().gemini
         self.config = config
         self.model_name = config.model_name
+        self._thinking_budget = thinking_budget
+        self._temperature = temperature
+        self._response_mime_type = response_mime_type
+        self._include_thoughts = include_thoughts
         self.context_window_limit = 1048576  # 1M tokens context limit for Gemini Flash
         logger.info(f"Using GeminiLLM backend ({self.model_name}).")
         _ensure_genai_utf8_streaming()
@@ -1148,14 +1164,22 @@ class GeminiLLM(BaseLLM):
             if tools:
                 config.tools = tools  # type: ignore
                 config.automatic_function_calling = types.AutomaticFunctionCallingConfig(disable=True)
-        if self.config.thinking_level is not None:
+        if self._thinking_budget is not None:
+            config.thinking_config = types.ThinkingConfig(
+                thinking_budget=self._thinking_budget,
+            )
+        elif self.config.thinking_level is not None:
             resolved_level = _resolve_gemini_thinking_level(self.config.thinking_level)
             with warnings.catch_warnings():
                 warnings.filterwarnings("ignore", message=r".*is not a valid ThinkingLevel.*", category=UserWarning)
                 config.thinking_config = types.ThinkingConfig(
                     thinking_level=resolved_level,
-                    include_thoughts=True,
+                    include_thoughts=self._include_thoughts,
                 )
+        if self._temperature is not None:
+            config.temperature = self._temperature
+        if self._response_mime_type is not None:
+            config.response_mime_type = self._response_mime_type
         if self.config.safety_threshold is not None:
             threshold = self.config.safety_threshold.upper()
             categories = list(CONFIGURABLE_HARM_CATEGORIES)

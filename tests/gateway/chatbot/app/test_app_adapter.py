@@ -128,6 +128,7 @@ async def env(tmp_path, monkeypatch):
     app_cfg = AppConfig(
         enabled=True,
         default_role="helper",
+        lexical_prewarm=False,
         allowed_models=["model-a", "model-b"],
         modes=[
             AppModeConfig(id="chat", title="Chat"),
@@ -1479,9 +1480,11 @@ async def test_lexical_explain_analyzes_whole_sentence_once(env, monkeypatch) ->
     body = first["payload"]
     assert body["token"]["surface"] == "今日" and body["token"]["reading"] == "きょう"
     assert [t["surface"] for t in body["tokens"]] == ["こんにちは", "今日", "よろしくね"]
-    assert "<sentence>こんにちは！今日もよろしくね。</sentence>" in llm.prompts[0]
-    assert "所有核心词汇与意群" in llm.prompts[0]
+    assert "こんにちは！今日もよろしくね。" in llm.prompts[0]
+    assert "自然意群" in llm.prompts[0]
+    assert "JSON" in llm.prompts[0]
     assert "**今日**" in body["explanation_markdown"]
+    assert body["cached"] is False
 
     # Another word of the same sentence: served from the sentence cache, zero extra LLM calls.
     second = await rpc(env, "lexical.explain", {"session_id": sid, "text": text, "token": "よろしくね"})
@@ -1624,6 +1627,7 @@ async def translator_env(tmp_path, monkeypatch):
     app_cfg = AppConfig(
         enabled=True,
         default_role="helper",
+        lexical_prewarm=False,
         allowed_models=["model-a"],
         modes=[
             AppModeConfig(id="chat", title="Chat"),

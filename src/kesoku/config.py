@@ -428,6 +428,10 @@ class GeminiConfig(BaseModel):
         default=None,
         description="Fast/lightweight Gemini model override for web_search grounding (e.g., gemini-3.5-flash-lite)",
     )
+    lexical_model_name: str | None = Field(
+        default="gemini-3.5-flash-lite",
+        description="Fast Gemini model override for Japanese lexical analysis (e.g., gemini-3.5-flash-lite)",
+    )
     auth_mode: Literal["api_key", "vertex"] = Field(default="vertex", description="Authentication mode")
     api_key: str | None = Field(default=None, description="API key (if auth_mode='api_key')")
     project_id: str | None = Field(
@@ -764,6 +768,13 @@ class AppConfig(BaseModel):
     )
     outbox_max_per_session: int = Field(default=5000, description="Per-session outbox retention (events)")
     outbox_retention_days: int = Field(default=30, description="Outbox retention in days")
+    lexical_prewarm: bool = Field(
+        default=True,
+        description=(
+            "Proactively pre-warm Japanese lexical analysis on finalized messages "
+            "(active when using the dedicated fast Gemini lexical model)"
+        ),
+    )
     modes: list[AppModeConfig] = Field(
         default_factory=lambda: [AppModeConfig(id=DEFAULT_APP_CHAT_MODE_ID, title="Chat")],
         description="Launchable modes exposed to app clients",

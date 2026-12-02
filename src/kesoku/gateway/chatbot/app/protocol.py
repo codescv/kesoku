@@ -59,6 +59,7 @@ ERROR_CODES = frozenset(
         "FORBIDDEN_EMAIL",
         "ENGINE_OFFLINE",
         "RATE_LIMITED",
+        "BUSY",
         "BAD_REQUEST",
         "NOT_FOUND",
         "TURN_BUSY",

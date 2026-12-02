@@ -25,6 +25,7 @@ from kesoku.db.manager import DatabaseManager
 from kesoku.gateway.attachment_manager import AttachmentManager
 from kesoku.gateway.chatbot.app.commands import CROSS_CHANNEL_IGNORE_GLOBS, RequestHandlers
 from kesoku.gateway.chatbot.app.host import Reply, RequestContext, realpath_within
+from kesoku.gateway.chatbot.app.lexical import extract_japanese_sentences_from_segments
 from kesoku.gateway.chatbot.app.link import EngineLink
 from kesoku.gateway.chatbot.app.media import MediaManager, probe_audio_duration_ms
 from kesoku.gateway.chatbot.app.memory_policy import MemoryPolicyService
@@ -293,6 +294,10 @@ class AppChatbot(Chatbot):
     async def _on_link_disconnected(self) -> None:
         logger.warning(f"App channel '{self.chatbot_id}' lost its relay connection; reconnecting")
 
+    def _should_prewarm_lexical(self) -> bool:
+        """Return True when proactive lexical pre-warming should run on `message.final`."""
+        return not self._stopping and bool(self.app_config.lexical_prewarm) and self.requests._can_prewarm_lexical()
+
     def _spawn(self, coro: Awaitable[Any], name: str) -> asyncio.Task[Any]:
         task = asyncio.ensure_future(coro)
         task.set_name(name)
@@ -335,6 +340,7 @@ class AppChatbot(Chatbot):
                 await self.link.stop()
             except Exception as e:
                 logger.debug(f"Relay link stop failed: {e}")
+        self.requests.cancel_prewarm()
         for task in list(self._tasks):
             task.cancel()
         Chatbot.stop(self)
@@ -1171,6 +1177,13 @@ class AppChatbot(Chatbot):
                     thinking_ms = max(0, int((time.monotonic() - float(active["started_mono"])) * 1000))
                 payload["thinking_ms"] = int(thinking_ms)
         await self.emit_session_event(message.session_id, "message.final", payload)
+        if message.sender != "Notification" and self._should_prewarm_lexical():
+            jp_sentences = extract_japanese_sentences_from_segments(wire)
+            if jp_sentences:
+                self._spawn(
+                    self.requests.prewarm_lexical_sentences(jp_sentences),
+                    f"app-{self.chatbot_id}-lex-prewarm",
+                )
         final_ts = max(float(session.updated_at) if session else 0.0, float(message.timestamp))
         await self.gateway.db.update_session_updated_at(message.session_id, final_ts)
         if message.sender != "Notification":
