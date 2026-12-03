@@ -160,3 +160,53 @@ async def test_cli_renders_ui_block_and_details_as_text(gateway: MagicMock) -> N
     assert "More" in out and "Hidden body" in out
     assert "```ui" not in out and "<details>" not in out
     assert bot.final_response_event.is_set()
+
+
+_STRUCTURED_UI = (
+    "```ui\ntype: select\nprompt: How?\noptions:\n"
+    "  - {name: Taxi, subtitle: 'cost: $40', value: Taxi}\n"
+    "  - {name: Bus, value: bus-1}\n```"
+)
+
+
+@pytest.mark.asyncio
+async def test_text_only_adapter_sends_structured_labels(gateway: MagicMock) -> None:
+    """`question_text_only` adapters print `name — subtitle` labels instead of the bare values."""
+    bot = _RecordingChatbot(gateway)
+    bot.question_text_only = True
+    bot.send_question_segment = AsyncMock()  # type: ignore[method-assign]
+    await bot.handle_message(_assistant_msg(_STRUCTURED_UI))
+    bot.send_question_segment.assert_not_awaited()
+    joined = "\n".join(bot.sent)
+    assert "1. Taxi — cost: $40" in joined and "2. Bus" in joined
+    assert "bus-1" not in joined
+
+
+@pytest.mark.asyncio
+async def test_text_only_adapter_plain_question_still_uses_segment(gateway: MagicMock) -> None:
+    """Plain questions (no labels) keep going through `send_question_segment` on text-only adapters."""
+    bot = _RecordingChatbot(gateway)
+    bot.question_text_only = True
+    bot.send_question_segment = AsyncMock()  # type: ignore[method-assign]
+    await bot.handle_message(_assistant_msg("```ui\ntype: select\nprompt: P\noptions: [a, b]\n```"))
+    bot.send_question_segment.assert_awaited_once()
+    assert bot.send_question_segment.call_args.args[1:3] == ("P", ["a", "b"])
+
+
+@pytest.mark.asyncio
+async def test_interactive_adapter_still_receives_values(gateway: MagicMock) -> None:
+    """Interactive adapters (default `question_text_only=False`) receive the canonical values."""
+    bot = _RecordingChatbot(gateway)
+    assert bot.question_text_only is False
+    bot.send_question_segment = AsyncMock()  # type: ignore[method-assign]
+    await bot.handle_message(_assistant_msg(_STRUCTURED_UI))
+    bot.send_question_segment.assert_awaited_once()
+    assert bot.send_question_segment.call_args.args[1:3] == ("How?", ["Taxi", "bus-1"])
+
+
+def test_wechat_adapter_is_text_only_for_questions() -> None:
+    """WeChat has no native choice UI and opts into label-based text questions."""
+    from kesoku.gateway.chatbot.wechat.adapter import WechatChatbot
+
+    assert WechatChatbot.question_text_only is True
+    assert DiscordChatbot.question_text_only is False

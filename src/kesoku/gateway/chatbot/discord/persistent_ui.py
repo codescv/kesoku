@@ -34,6 +34,7 @@ MAX_INLINE_BUTTONS = 10
 MAX_SELECT_OPTIONS = 25
 MAX_SELECT_LABEL_LEN = 100
 MAX_EMBED_TITLE_LEN = 256
+MAX_EMBED_DESCRIPTION_LEN = 4096
 SHORT_LABEL_THRESHOLD = 15
 EMBED_COLOR_ANSWERED = discord.Color.dark_grey()
 # Button cards join the texts of every clicked option in the stored `answered` / embed footer.
@@ -125,7 +126,31 @@ def build_question_spec(
             spec["groups"] = groups
             if aligned and has_dup_group_conflict:
                 spec["option_groups"] = per_index
+        if aligned:
+            # Display metadata: the button/select label is the item's `name` and the subtitle is shown in the embed
+            # (or the select description); the posted answer stays `options[idx]` (the canonical value).
+            labels = [str(option_items[i].get("name") or "").strip() or options[i] for i in range(len(options))]
+            subtitles = [str(option_items[i].get("subtitle") or "").strip() for i in range(len(options))]
+            if labels != options or any(subtitles):
+                spec["labels"] = labels
+                spec["subtitles"] = subtitles
     return spec
+
+
+def _spec_labels(spec: dict[str, Any], options: list[str]) -> list[str]:
+    """Return display labels aligned with `options` (stored specs without `labels` fall back to `options`)."""
+    raw = spec.get("labels")
+    if isinstance(raw, list) and len(raw) == len(options):
+        return [str(label).strip() or opt if label is not None else opt for label, opt in zip(raw, options)]
+    return list(options)
+
+
+def _spec_subtitles(spec: dict[str, Any], options: list[str]) -> list[str]:
+    """Return subtitles aligned with `options` (empty strings when the stored spec has none)."""
+    raw = spec.get("subtitles")
+    if isinstance(raw, list) and len(raw) == len(options):
+        return [str(sub).strip() if sub is not None else "" for sub in raw]
+    return [""] * len(options)
 
 
 def _spec_groups(spec: dict[str, Any]) -> dict[str, str]:
@@ -161,8 +186,9 @@ def uses_select(spec: dict[str, Any]) -> bool:
 
 
 def uses_short_labels(spec: dict[str, Any]) -> bool:
-    """Buttons show letters (A, B, ...) and the embed lists the full options when any option is long."""
-    return not uses_select(spec) and any(len(o) > SHORT_LABEL_THRESHOLD for o in spec.get("options", []))
+    """Buttons show letters (A, B, ...) and the embed lists the full options when any option label is long."""
+    options = list(spec.get("options", []))
+    return not uses_select(spec) and any(len(label) > SHORT_LABEL_THRESHOLD for label in _spec_labels(spec, options))
 
 
 def is_reroll_option(text: str) -> bool:
@@ -194,9 +220,16 @@ def build_question_embed(spec: dict[str, Any]) -> discord.Embed:
         # Grey only once the card is closed; a partially answered button card stays blurple (still clickable).
         color=EMBED_COLOR_ANSWERED if is_closed(spec) else discord.Color.blurple(),
     )
-    options = spec.get("options", [])
-    if uses_short_labels(spec) or (uses_select(spec) and any(len(o) > MAX_SELECT_LABEL_LEN for o in options)):
-        embed.description = "\n".join(f"**{chr(ord('A') + idx)}.** {opt}" for idx, opt in enumerate(options))
+    options = list(spec.get("options", []))
+    labels = _spec_labels(spec, options)
+    subtitles = _spec_subtitles(spec, options)
+    lettered = uses_short_labels(spec) or (uses_select(spec) and any(len(lb) > MAX_SELECT_LABEL_LEN for lb in labels))
+    if lettered or any(subtitles):
+        lines: list[str] = []
+        for idx, (label, sub) in enumerate(zip(labels, subtitles)):
+            head = f"**{chr(ord('A') + idx)}.** {label}" if lettered else f"**{label}**"
+            lines.append(f"{head} — {sub}" if sub else head)
+        embed.description = _truncate("\n".join(lines), MAX_EMBED_DESCRIPTION_LEN)
     if answered:
         embed.set_footer(text=_truncate(f"✓ {answered}", 2048))
     return embed
@@ -261,8 +294,14 @@ class QuestionSelect(
         disabled: bool = False,
         chosen: list[int] | None = None,
         groups: dict[str, str] | list[str | None] | None = None,
+        labels: list[str] | None = None,
+        subtitles: list[str] | None = None,
     ) -> None:
-        """Create the select menu (row 1, after any buttons on row 0)."""
+        """Create the select menu (row 1, after any buttons on row 0).
+
+        `labels` (display names, default: the options) become the option labels and `group · subtitle` the
+        description; the selected value is always the option index.
+        """
         chosen_set = set(chosen or [])
         opts_list = list(options or [])
 
@@ -273,12 +312,22 @@ class QuestionSelect(
                 return groups.get(opt)
             return None
 
+        def _label_at(idx: int, opt: str) -> str:
+            if labels and idx < len(labels) and str(labels[idx] or "").strip():
+                return str(labels[idx]).strip()
+            return opt
+
+        def _description_at(idx: int, opt: str) -> str | None:
+            sub = str(subtitles[idx] or "").strip() if subtitles and idx < len(subtitles) else ""
+            text = " · ".join(x for x in (_group_at(idx, opt) or "", sub) if x)
+            return _truncate(text, MAX_SELECT_LABEL_LEN) if text else None
+
         select_options = [
             discord.SelectOption(
-                label=_truncate(f"{chr(ord('A') + idx)}. {opt}" if len(opt) > MAX_SELECT_LABEL_LEN else opt,
-                                MAX_SELECT_LABEL_LEN),
+                label=_truncate(f"{chr(ord('A') + idx)}. {lb}" if len(lb := _label_at(idx, opt)) > MAX_SELECT_LABEL_LEN
+                                else lb, MAX_SELECT_LABEL_LEN),
                 value=str(idx),
-                description=_truncate(grp, MAX_SELECT_LABEL_LEN) if (grp := _group_at(idx, opt)) else None,
+                description=_description_at(idx, opt),
                 default=idx in chosen_set,
             )
             for idx, opt in enumerate(opts_list)
@@ -339,8 +388,10 @@ def build_question_view(
     disabled = is_closed(spec)
     options: list[str] = list(spec.get("options", []))
     chosen_list = list(chosen if chosen is not None else spec.get("chosen", []))
+    labels = _spec_labels(spec, options)
     if uses_select(spec):
         opt_groups = _spec_option_groups(spec, options)
+        subtitles = _spec_subtitles(spec, options)
         view.add_item(
             QuestionSelect(
                 session_id,
@@ -351,12 +402,14 @@ def build_question_view(
                 disabled=disabled,
                 chosen=chosen_list,
                 groups=opt_groups if any(opt_groups) else None,
+                labels=labels if labels != options else None,
+                subtitles=subtitles if any(subtitles) else None,
             )
         )
         return view
     short = uses_short_labels(spec)
-    for idx, opt in enumerate(options):
-        label = chr(ord("A") + idx) if short else opt
+    for idx, label_text in enumerate(labels):
+        label = chr(ord("A") + idx) if short else label_text
         picked = idx in chosen_list
         view.add_item(
             QuestionButton(session_id, message_id, idx, label=label, disabled=disabled or picked, chosen=picked)

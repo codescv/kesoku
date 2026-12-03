@@ -1086,3 +1086,60 @@ def test_google_chat_card_builder_truncation() -> None:
     # We keep first 3 + 1 placeholder + last 8 = 12 widgets
     assert len(widgets) == 12
     assert "intermediate tools and thoughts hidden" in widgets[3]["textParagraph"]["text"]
+
+
+@pytest.mark.asyncio
+@patch("google.auth.default")
+@patch("google.cloud.pubsub_v1.SubscriberClient")
+@patch("kesoku.gateway.chatbot.google_chat.adapter.build")
+async def test_handle_outgoing_structured_questions_show_labels(
+    mock_build: MagicMock,
+    mock_subscriber: MagicMock,
+    mock_auth_default: MagicMock,
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """Structured options print `name — subtitle` labels (multiselect text list and single-select card)."""
+    mock_auth_default.return_value = (MagicMock(), "test-project")
+    mock_chat_client = MagicMock()
+    mock_build.return_value = mock_chat_client
+    mock_messages = MagicMock()
+    mock_chat_client.spaces.return_value.messages.return_value = mock_messages
+    mock_messages.create.return_value.execute = MagicMock(return_value={"name": "spaces/AAA/messages/111"})
+
+    def _msg(msg_id: str, content: str) -> Message:
+        return Message(
+            id=msg_id,
+            session_id="sess123",
+            chatbot_id="gchat_test",
+            channel_id="spaces/AAA/threads/BBB",
+            sender="Kesoku",
+            role=MessageRole.ASSISTANT,
+            type=MessageType.TEXT,
+            content=content,
+            timestamp=time.time(),
+        )
+
+    with patch("kesoku.gateway.chatbot.google_chat.adapter.get_config", return_value=mock_config):
+        bot = GoogleChatChatbot(chatbot_id="gchat_test", gateway=mock_gateway)
+        multi = (
+            "```ui\ntype: multiselect\nprompt: Plan?\noptions:\n"
+            "  - {name: Early, subtitle: 'risk: fatigue', value: 'Alice: Early'}\n"
+            "  - {name: Late, value: 'Alice: Late'}\n```"
+        )
+        await bot.handle_message(_msg("m1", multi))
+        body = mock_messages.create.call_args[1]["body"]
+        text = body["cardsV2"][0]["card"]["sections"][0]["widgets"][0]["textParagraph"]["text"]
+        assert "1. Early — risk: fatigue" in text and "2. Late" in text
+        assert "Alice: Late" not in text
+
+        single = (
+            "```ui\ntype: select\nprompt: How?\noptions:\n"
+            "  - {name: Taxi, subtitle: 'cost: $40', value: taxi-1}\n"
+            "  - {name: Bus, value: bus-1}\n```"
+        )
+        await bot.handle_message(_msg("m2", single))
+        body = mock_messages.create.call_args[1]["body"]
+        card_text = body["cardsV2"][-1]["card"]["sections"][0]["widgets"][0]["textParagraph"]["text"]
+        assert "How?" in card_text and "- Taxi — cost: $40" in card_text and "- Bus" in card_text
+        assert "taxi-1" not in card_text

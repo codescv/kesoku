@@ -550,3 +550,30 @@ def test_to_wire_segments_and_history_normalize_spoiler_html_br_without_breaking
         details_seg = next(s for s in segments if s["type"] == "details")
         assert text_seg["markdown"] == expected_markdown
         assert details_seg["body_markdown"] == "<spoiler>甲\n乙</spoiler>"
+
+
+def test_single_select_structured_options_emit_all_metadata_without_cards(tmp_path: Path) -> None:
+    """`multi=false` questions with `{name, subtitle, value, group}` emit full `choice_items`; choices are values."""
+    seg_mod._registry_cache.clear()
+    content = (
+        "```ui\n"
+        "type: select\n"
+        "prompt: How to travel?\n"
+        "options:\n"
+        "  - {name: Taxi, subtitle: 'cost: $40', value: taxi, group: Fast}\n"
+        "  - name: Bus\n"
+        "    subtitle: [note] slow\n"
+        "    value: bus\n"
+        "    group: Cheap\n"
+        "```"
+    )
+    segs = parse_message_content(content, rich_blocks=True)
+    q = next(s for s in segs if s["type"] == "question")
+    assert q["multi"] is False
+    item = _wire(q, tmp_path)
+    assert item["choices"] == ["taxi", "bus"]
+    assert "layout" not in item
+    assert item["choice_items"] == [
+        {"value": "taxi", "name": "Taxi", "subtitle": "cost: $40", "group": "Fast"},
+        {"value": "bus", "name": "Bus", "subtitle": "[note] slow", "group": "Cheap"},
+    ]

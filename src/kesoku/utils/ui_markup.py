@@ -14,9 +14,13 @@ Supported markup (platform-neutral; adapters decide how to render it):
       layout: cards         # optional presentation hint for rich clients: cards | list
       ```
 
-  Options may also be mappings `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`; the canonical answer
-  string is `value`, else `name（subtitle）`, else `name`/`label`. Their metadata is exposed as
-  `UiQuestion.option_items` for rich clients while `options` stays a plain `list[str]`.
+  Options of both `select` and `multiselect` may also be mappings
+  `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`; the canonical answer string is `value`, else
+  `name（subtitle）`, else `name`/`label`. `group` labels a section (in `multiselect`, options sharing a `group` are
+  mutually exclusive). Their metadata is exposed as `UiQuestion.option_items` for rich clients while `options`
+  stays a plain `list[str]`; `UiQuestion.display_labels()` gives text-only platforms `name — subtitle` labels.
+  Unquoted option-field scalars are kept verbatim (`subtitle: [cost] $40`, `name: *bold*`, `subtitle: a #1`,
+  flow `{name: a, subtitle: risk: x}`).
 
 * `<details><summary>TITLE</summary>BODY</details>` collapsible sections.
 
@@ -62,6 +66,24 @@ _SCALAR_FIELD_RE = re.compile(
 )
 _FILE_WRAPPER_RE = re.compile(r"^\[file:\s*(.+?)\s*\]$")
 _LIST_ITEM_RE = re.compile(r"^\s+-\s*(?P<item>.*)$|^-\s+(?P<item0>.*)$")
+# Any `key: value` line (optionally a `- ` list item) of a ui body, used to track block-scalar context.
+_ANY_FIELD_RE = re.compile(
+    r"^(?P<lead>[ \t]*(?:-[ \t]+)?)(?P<key>[A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$"
+)
+# A bare YAML block-scalar header (`|`, `>-`, `|2+`, ...), optionally followed by a comment.
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][-+0-9]*(?:[ \t]+#.*)?$")
+# YAML indicator characters that change the meaning of a plain scalar when they start it.
+_YAML_INDICATOR_STARTS = ("[", "{", "*", "&", "!", "%", "@", "`", "|", ">")
+# Option fields whose unquoted scalars are quoted by the pre-pass (keys of `_SCALAR_FIELD_RE` minus `prompt`).
+_OPTION_SCALAR_KEYS = frozenset({"value", "name", "label", "subtitle", "desc", "group"})
+# Lenient parsing of structured options: a `- {key: v, ...}` flow item and a `key: v` field line.
+_FLOW_OPTION_SPLIT_RE = re.compile(
+    r",\s*(?=(?:value|name|label|subtitle|desc|avatar|group)\s*:)", re.IGNORECASE
+)
+_OPTION_FIELD_LINE_RE = re.compile(
+    r"^(?P<key>value|name|label|subtitle|desc|avatar|group)[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -74,15 +96,34 @@ class UiQuestion:
     max: int
     # Optional presentation hint (`"cards"` | `"list"`) for rich clients; plain adapters ignore it.
     layout: str | None = None
-    # Optional per-option metadata `{value, name?, subtitle?, avatar?, group?}` aligned with `options`
-    # (rich clients only).
+    # Optional per-option metadata `{value, name?, subtitle?, avatar?, group?}` aligned with `options` (rich clients
+    # only); structured options are accepted for both `select` and `multiselect`.
     option_items: tuple[dict[str, str], ...] = ()
+
+    def display_labels(self) -> list[str]:
+        """Return per-option text labels for platforms that print choices as plain text.
+
+        Each label is `name — subtitle` (or `name`) when the option item has a name/subtitle, else the canonical
+        value. Returns `[]` when the labels would be identical to `options` (plain questions), so callers can keep
+        using `options` unchanged.
+        """
+        if not self.option_items or len(self.option_items) != len(self.options):
+            return []
+        labels: list[str] = []
+        for option, item in zip(self.options, self.option_items):
+            name = str(item.get("name") or "").strip()
+            subtitle = str(item.get("subtitle") or "").strip()
+            head = name or option
+            labels.append(f"{head} — {subtitle}" if subtitle else head)
+        return [] if labels == list(self.options) else labels
 
     def to_segment(self, rich: bool = False) -> dict[str, Any]:
         """Convert to the gateway question segment shape.
 
         Args:
-            rich: When True, also include the optional `layout` / `option_items` presentation metadata.
+            rich: When True, also include the optional `layout` / `option_items` presentation metadata. When False,
+                structured questions whose display labels differ from their values add `choice_labels` for
+                text-only rendering (plain questions keep exactly the base shape).
         """
         seg: dict[str, Any] = {
             "type": "question",
@@ -96,6 +137,10 @@ class UiQuestion:
                 seg["layout"] = self.layout
             if self.option_items:
                 seg["option_items"] = [dict(item) for item in self.option_items]
+        else:
+            labels = self.display_labels()
+            if labels:
+                seg["choice_labels"] = labels
         return seg
 
 
@@ -107,24 +152,92 @@ def _strip_quotes(value: str) -> str:
     return value
 
 
+def _indent_of(line: str) -> int:
+    """Return the number of leading spaces/tabs of a line."""
+    return len(line) - len(line.lstrip(" \t"))
+
+
+def _lenient_flow_option(item: str) -> dict[str, str] | None:
+    """Parse a `{key: v, key: v}` flow option whose first key is a recognized option key (values verbatim).
+
+    Values are split only before a recognized `key:` so commas and colons inside values are kept; one pair of
+    surrounding quotes is stripped and ` #` is never treated as a comment.
+    """
+    text = item.strip()
+    if len(text) < 2 or text[0] != "{" or text[-1] != "}":
+        return None
+    inner = text[1:-1].strip()
+    out: dict[str, str] = {}
+    for part in _FLOW_OPTION_SPLIT_RE.split(inner):
+        match = _OPTION_FIELD_LINE_RE.match(part.strip())
+        if not match:
+            return None
+        out[match.group("key").lower()] = _strip_quotes(match.group("value") or "")
+    return out or None
+
+
 def _lenient_parse(body: str) -> dict[str, Any]:
     """Parse a YAML-ish ui body line by line, keeping option items verbatim.
 
     Used when strict YAML fails (e.g. `: ` inside the prompt) or yields non-string options
-    (e.g. an option starting with `[`).
+    (e.g. an option starting with `[`). Inside `options:`, structured items are recognized structurally:
+    a `- {key: v, ...}` flow item whose first key is a recognized option key, or a `- key: v` item (recognized
+    key) extended by following deeper-indented `key: v` lines (a bare `|`/`>` header collects the deeper
+    indented lines as a block scalar). Anything else stays a verbatim string item (`- Note: text`).
     """
     data: dict[str, Any] = {}
     current_list_key: str | None = None
+    current_item: dict[str, str] | None = None
+    item_indent = 0
+    # Open block scalar inside a structured item: (key, style, key indent, collected lines).
+    block: tuple[str, str, int, list[str]] | None = None
+
+    def _close_block() -> None:
+        nonlocal block
+        if block is not None and current_item is not None:
+            key, style, _, lines = block
+            joiner = "\n" if style == "|" else " "
+            current_item[key] = joiner.join(line.strip() for line in lines).strip()
+        block = None
+
     for raw_line in body.splitlines():
-        if not raw_line.strip():
+        line = raw_line.rstrip()
+        if block is not None:
+            if not line.strip() or _indent_of(line) > block[2]:
+                if line.strip():
+                    block[3].append(line)
+                continue
+            _close_block()
+        if not line.strip():
             continue
-        item_match = _LIST_ITEM_RE.match(raw_line.rstrip())
+        item_match = _LIST_ITEM_RE.match(line)
         if item_match and current_list_key:
             item = item_match.group("item") if item_match.group("item") is not None else item_match.group("item0")
-            data.setdefault(current_list_key, []).append(_strip_quotes(item or ""))
+            item = item or ""
+            current_item = None
+            if current_list_key == "options":
+                flow = _lenient_flow_option(item)
+                field = _OPTION_FIELD_LINE_RE.match(item.strip())
+                if flow is not None:
+                    data.setdefault(current_list_key, []).append(flow)
+                    continue
+                if field is not None:
+                    current_item = {}
+                    item_indent = _indent_of(line)
+                    data.setdefault(current_list_key, []).append(current_item)
+                    key_col = len(line) - len(item.lstrip())
+                    block = _option_field_into(current_item, field, key_col)
+                    continue
+            data.setdefault(current_list_key, []).append(_strip_quotes(item))
             continue
-        key_match = _TOP_KEY_RE.match(raw_line.rstrip())
+        if current_item is not None and _indent_of(line) > item_indent:
+            field = _OPTION_FIELD_LINE_RE.match(line.strip())
+            if field is not None:
+                block = _option_field_into(current_item, field, _indent_of(line))
+            continue
+        key_match = _TOP_KEY_RE.match(line)
         if key_match:
+            current_item = None
             key = key_match.group("key").lower()
             value = key_match.group("value").split(" #", 1)[0].strip()
             if value:
@@ -137,7 +250,21 @@ def _lenient_parse(body: str) -> dict[str, Any]:
             else:
                 current_list_key = key
                 data[key] = []
+    _close_block()
     return data
+
+
+def _option_field_into(
+    item: dict[str, str], field: re.Match[str], key_indent: int
+) -> tuple[str, str, int, list[str]] | None:
+    """Store a lenient `key: v` option field verbatim; returns an open block-scalar state for `key: |`."""
+    key = field.group("key").lower()
+    value = field.group("value") or ""
+    if _BLOCK_SCALAR_HEADER_RE.match(value):
+        item[key] = ""
+        return key, value[0], key_indent, []
+    item[key] = _strip_quotes(value)
+    return None
 
 
 def _strict_parse(body: str) -> dict[str, Any] | None:
@@ -277,6 +404,47 @@ def _validate(data: dict[str, Any]) -> UiQuestion | None:
     )
 
 
+def _needs_option_quoting(val: str) -> bool:
+    """Whether an unquoted option-field scalar would be misread (or truncated) by strict YAML."""
+    if not val or val[0] in ("'", '"') or _BLOCK_SCALAR_HEADER_RE.match(val):
+        return False
+    return ": " in val or " #" in val or "\t#" in val or val.endswith(":") or val.startswith(_YAML_INDICATOR_STARTS)
+
+
+def _quote_option_fields(body: str) -> str:
+    """Pre-pass quoting unquoted block-style option-field scalars so strict YAML keeps them verbatim.
+
+    Applies to indented or `- `-prefixed `value|name|label|subtitle|desc|group:` lines whose scalar contains
+    `: ` / ` #` or starts with a YAML indicator (`[ { * & ! % @` backtick `| >`). Bare block-scalar headers
+    (`subtitle: |`) and the lines of any block scalar are left untouched; top-level keys are never touched.
+    """
+    out_lines: list[str] = []
+    block_indent: int | None = None
+    for line in body.splitlines(keepends=True):
+        stripped = line.rstrip("\r\n")
+        eol = line[len(stripped) :]
+        if block_indent is not None:
+            if not stripped.strip() or _indent_of(stripped) > block_indent:
+                out_lines.append(line)
+                continue
+            block_indent = None
+        match = _ANY_FIELD_RE.match(stripped)
+        if match:
+            lead = match.group("lead")
+            key = match.group("key")
+            val = match.group("value") or ""
+            if _BLOCK_SCALAR_HEADER_RE.match(val):
+                block_indent = len(lead)
+                out_lines.append(line)
+                continue
+            if lead and key.lower() in _OPTION_SCALAR_KEYS and _needs_option_quoting(val):
+                prefix = stripped[: match.start("value")]
+                out_lines.append(prefix + json.dumps(val, ensure_ascii=False) + eol)
+                continue
+        out_lines.append(line)
+    return "".join(out_lines)
+
+
 def _quote_yaml_scalars(body: str) -> str | None:
     """Quote unquoted `prompt:` and option-field values containing `: ` so strict YAML can parse them."""
     changed = False
@@ -304,13 +472,15 @@ def _quote_yaml_scalars(body: str) -> str | None:
 def parse_ui_block_body(body: str) -> UiQuestion | None:
     """Parse the YAML body of a ```ui block into a UiQuestion, or None if invalid.
 
-    Strict YAML is tried first (with one retry quoting `prompt:` and option-field scalars with `: ` so
-    colons do not discard structured option mappings); a lenient line-based parser is used as a fallback so
-    that plain option text containing brackets or colons is kept verbatim.
+    Option-field scalars are first quoted by an unconditional pre-pass (`_quote_option_fields`) so structured
+    options survive YAML indicators, ` #` and `: ` verbatim. Strict YAML is then tried (with one retry quoting
+    the top-level `prompt:`); a lenient line-based parser is used as a fallback so that plain option text
+    containing brackets or colons is kept verbatim and structured items are still recognized.
     """
-    strict = _strict_parse(body)
+    prepared = _quote_option_fields(body)
+    strict = _strict_parse(prepared)
     if strict is None:
-        quoted = _quote_yaml_scalars(body)
+        quoted = _quote_yaml_scalars(prepared)
         if quoted is not None:
             strict = _strict_parse(quoted)
     if strict is not None:

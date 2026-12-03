@@ -672,13 +672,19 @@ class GoogleChatChatbot(Chatbot):
                 elif seg["type"] == "details":
                     text_reply += "\n" + render_details_as_text(seg["title"], seg["body"]) + "\n"
                 elif seg["type"] == "question" and seg.get("multi"):
-                    # Card buttons can only submit one choice; show multiselect questions as a text list.
+                    # Card buttons can only submit one choice; show multiselect questions as a text list
+                    # (structured options keep their `name — subtitle` labels).
                     text_reply += "\n" + render_question_as_text(
-                        seg["question"], seg["choices"], True, seg.get("max", len(seg["choices"]))
+                        seg["question"],
+                        seg.get("choice_labels") or seg["choices"],
+                        True,
+                        seg.get("max", len(seg["choices"])),
                     ) + "\n"
                 elif seg["type"] == "question":
                     question_text = seg["question"]
-                    choices = seg["choices"]
+                    # The question card lists choices as text only (no buttons), so structured options show their
+                    # `name — subtitle` labels instead of the bare values.
+                    choices = seg.get("choice_labels") or seg["choices"]
 
             body = {}
             if message.channel_id and "threads" in message.channel_id:

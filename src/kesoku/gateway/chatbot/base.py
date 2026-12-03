@@ -279,6 +279,9 @@ class Chatbot(ABC):
     """Abstract base class for chatbot adapters connecting to Kesoku Gateway."""
 
     supports_deferred_media: bool = False
+    # True for adapters whose `send_question_segment` only prints the question as text: structured questions are
+    # then sent with their display labels (`choice_labels`, e.g. `name — subtitle`) instead of the bare values.
+    question_text_only: bool = False
     stream_min_interval_sec: float = 1.5
     _deferred_poll_initial_sec: float = 0.5
     _deferred_poll_max_sec: float = 2.0
@@ -1341,14 +1344,24 @@ class Chatbot(ABC):
                     await self._attempt_send_attachment(segment, message)
 
                 elif segment["type"] == "question":
-                    await self.send_question_segment(
-                        message.channel_id,
-                        segment["question"],
-                        segment["choices"],
-                        message,
-                        multi=segment.get("multi", False),
-                        max_choices=segment.get("max", 1),
-                    )
+                    choice_labels = segment.get("choice_labels")
+                    if self.question_text_only and choice_labels:
+                        await self.send_question_as_text(
+                            segment["question"],
+                            list(choice_labels),
+                            message,
+                            multi=segment.get("multi", False),
+                            max_choices=segment.get("max", 1),
+                        )
+                    else:
+                        await self.send_question_segment(
+                            message.channel_id,
+                            segment["question"],
+                            segment["choices"],
+                            message,
+                            multi=segment.get("multi", False),
+                            max_choices=segment.get("max", 1),
+                        )
 
                 elif segment["type"] == "details":
                     await self.send_details_segment(message.channel_id, segment["title"], segment["body"], message)

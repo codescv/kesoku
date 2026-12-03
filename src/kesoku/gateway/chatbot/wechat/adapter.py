@@ -668,6 +668,8 @@ class WechatChatbot(Chatbot):
     """WeChat chatbot adapter for Kesoku AI Agent framework."""
 
     supports_deferred_media: bool = True
+    # No native choice UI: questions are printed as numbered text (structured ones with `name — subtitle` labels).
+    question_text_only: bool = True
 
     def __init__(self, chatbot_id: str, gateway: Gateway, wechat_config: WechatConfig | None = None) -> None:
         """Initialize WechatChatbot adapter."""

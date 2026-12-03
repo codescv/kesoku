@@ -233,6 +233,15 @@ def test_output_formatting_example_parses_as_question() -> None:
     assert question.options == ["Option 1", "Option 2"]
 
 
+def test_output_formatting_teaches_structured_options_for_both_types() -> None:
+    """Structured option objects (`name`/`subtitle`/`value`/`group`) are taught for select and multiselect."""
+    text = OUTPUT_FORMATTING_INSTRUCTIONS
+    for token in ("`select` and `multiselect`", "subtitle", "value", "group", "name（subtitle）", "unique"):
+        assert token in text
+    # Still exactly one fenced ui example in the prompt.
+    assert text.count("```ui") == 1
+
+
 # ---------------------------------------------------------------------------
 # P0-2 file tool guidance and P0-3 skills index
 # ---------------------------------------------------------------------------

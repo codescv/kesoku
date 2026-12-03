@@ -390,3 +390,208 @@ def test_inline_bilingual_normalizes_html_br_in_zh() -> None:
     seg_single = parse_inline_bilingual_match(m_single)
     assert seg_single is not None
     assert seg_single["zh"] == "今天下雨。\n带伞吧。\n路上小心。"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Structured options for `select` + parser hardening (verbatim YAML-sensitive scalars) + text-only labels
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _items_by_name(q: UiQuestion | None) -> dict[str, dict[str, str]]:
+    """Map option item names to their metadata (helper for the hardening cases)."""
+    assert q is not None and q.option_items
+    return {item.get("name", item["value"]): item for item in q.option_items}
+
+
+def test_select_accepts_flow_and_block_structured_options() -> None:
+    """`select` options may be flow or block mappings; `options` use `value`, metadata keeps name/subtitle/group."""
+    body = (
+        "type: select\n"
+        "prompt: How to travel?\n"
+        "options:\n"
+        "  - {name: Taxi, subtitle: 'cost: $40', value: Taxi, group: Fast}\n"
+        "  - name: Bus\n"
+        "    subtitle: slow but cheap\n"
+        "    value: Bus\n"
+        "    group: Cheap\n"
+        "  - Walk\n"
+    )
+    q = parse_ui_block_body(body)
+    assert q is not None and not q.multi and q.max == 1
+    assert q.options == ["Taxi", "Bus", "Walk"]
+    assert q.option_items == (
+        {"value": "Taxi", "name": "Taxi", "subtitle": "cost: $40", "group": "Fast"},
+        {"value": "Bus", "name": "Bus", "subtitle": "slow but cheap", "group": "Cheap"},
+        {"value": "Walk"},
+    )
+    rich = q.to_segment(rich=True)
+    assert rich["choices"] == ["Taxi", "Bus", "Walk"]
+    assert rich["option_items"][1]["group"] == "Cheap"
+
+
+def test_block_option_with_leading_bracket_keeps_mapping() -> None:
+    """`subtitle: [cost] $40` (YAML flow-sequence start) stays a verbatim subtitle instead of degrading."""
+    body = "type: select\nprompt: P?\noptions:\n  - name: Taxi\n    subtitle: [cost] $40\n  - name: Bus\n"
+    items = _items_by_name(parse_ui_block_body(body))
+    assert items["Taxi"]["subtitle"] == "[cost] $40"
+    assert items["Taxi"]["value"] == "Taxi（[cost] $40）"
+    assert "name: Taxi" not in (parse_ui_block_body(body).options)
+
+
+def test_block_option_with_alias_like_name_keeps_mapping() -> None:
+    """`name: *bold*` (YAML alias start) keeps the option structured and verbatim."""
+    body = "type: select\nprompt: P?\noptions:\n  - name: *Taxi*\n    subtitle: fast\n  - name: Bus\n"
+    q = parse_ui_block_body(body)
+    items = _items_by_name(q)
+    assert items["*Taxi*"]["subtitle"] == "fast"
+    assert q is not None and q.options == ["*Taxi*（fast）", "Bus"]
+
+
+def test_block_option_with_hash_is_not_truncated() -> None:
+    """`subtitle: saves 2h #1 pick` keeps the ` #...` part instead of treating it as a YAML comment."""
+    body = "type: select\nprompt: P?\noptions:\n  - name: Taxi\n    subtitle: saves 2h #1 pick\n  - name: Bus\n"
+    items = _items_by_name(parse_ui_block_body(body))
+    assert items["Taxi"]["subtitle"] == "saves 2h #1 pick"
+
+
+def test_flow_option_with_colon_in_value_keeps_mapping() -> None:
+    """`{name: Taxi, subtitle: risk: traffic}` parses to a mapping with a verbatim subtitle."""
+    body = (
+        "type: select\nprompt: P?\noptions:\n"
+        "  - {name: Taxi, subtitle: risk: traffic}\n"
+        "  - {name: Bus, subtitle: slow}\n"
+    )
+    q = parse_ui_block_body(body)
+    items = _items_by_name(q)
+    assert items["Taxi"]["subtitle"] == "risk: traffic"
+    assert items["Bus"]["subtitle"] == "slow"
+    assert q is not None and not any(opt.startswith("{") for opt in q.options)
+
+
+def test_flow_option_with_comma_in_value_keeps_mapping() -> None:
+    """`{name: Taxi, subtitle: fast, costs $40}` keeps the comma inside the subtitle."""
+    body = "type: select\nprompt: P?\noptions:\n  - {name: Taxi, subtitle: fast, costs $40}\n  - {name: Bus}\n"
+    q = parse_ui_block_body(body)
+    items = _items_by_name(q)
+    assert items["Taxi"]["subtitle"] == "fast, costs $40"
+    assert q is not None and q.options == ["Taxi（fast, costs $40）", "Bus"]
+
+
+def test_flow_option_lenient_values_strip_one_quote_pair_and_keep_hash() -> None:
+    """Lenient flow values drop one pair of quotes and never cut at ` #`."""
+    body = (
+        "type: select\nprompt: P?\noptions:\n"
+        "  - {name: 'Taxi', subtitle: risk: x #2, value: \"taxi-id\"}\n"
+        "  - {name: Bus}\n"
+    )
+    q = parse_ui_block_body(body)
+    assert q is not None
+    assert q.option_items[0] == {"value": "taxi-id", "name": "Taxi", "subtitle": "risk: x #2"}
+
+
+def test_structured_multiselect_hardening_keeps_groups() -> None:
+    """The hardening also applies to multiselect options with groups (mixed flow + block, one broken flow item)."""
+    body = (
+        "type: multiselect\nprompt: Plan?\noptions:\n"
+        "  - {name: Early, subtitle: risk: fatigue, group: Alice, value: 'Alice: Early'}\n"
+        "  - name: Late\n"
+        "    subtitle: [note] misses the start\n"
+        "    group: Alice\n"
+        "    value: 'Alice: Late'\n"
+        "  - {name: Early, group: Bob, value: 'Bob: Early'}\n"
+    )
+    q = parse_ui_block_body(body)
+    assert q is not None and q.multi
+    assert q.options == ["Alice: Early", "Alice: Late", "Bob: Early"]
+    assert [i.get("group") for i in q.option_items] == ["Alice", "Alice", "Bob"]
+    assert q.option_items[0]["subtitle"] == "risk: fatigue"
+    assert q.option_items[1]["subtitle"] == "[note] misses the start"
+
+
+def test_lenient_block_options_and_block_scalar() -> None:
+    """When strict YAML fails, block option mappings (incl. a `|` block scalar) are still recognized."""
+    body = (
+        "type: select\nprompt: P?\noptions:\n"
+        "  - {name: Taxi, subtitle: a: b}\n"  # forces the lenient path
+        "  - name: Bus\n"
+        "    subtitle: |\n"
+        "      line one\n"
+        "      line two\n"
+        "    value: bus\n"
+        "  - Note: plain text\n"
+    )
+    q = parse_ui_block_body(body)
+    assert q is not None
+    assert q.options == ["Taxi（a: b）", "bus", "Note: plain text"]
+    assert q.option_items[1] == {"value": "bus", "name": "Bus", "subtitle": "line one\nline two"}
+    assert q.option_items[2] == {"value": "Note: plain text"}
+
+
+def test_hardening_keeps_plain_options_and_block_scalars() -> None:
+    """`- Note: text` / `- Beta [file: x]` stay plain strings and `subtitle: |` stays a multi-line block scalar."""
+    plain = parse_ui_block_body("type: select\nprompt: P?\noptions:\n  - Note: text\n  - Beta [file: x]\n")
+    assert plain is not None and plain.options == ["Note: text", "Beta [file: x]"] and plain.option_items == ()
+    block = parse_ui_block_body(
+        "type: select\nprompt: P?\noptions:\n"
+        "  - name: Taxi\n"
+        "    subtitle: |\n"
+        "      name: not a field\n"
+        "      [kept] #verbatim\n"
+        "  - name: Bus\n"
+        "    subtitle: >-\n"
+        "      folded\n"
+        "      text\n"
+    )
+    assert block is not None
+    assert block.option_items[0]["subtitle"] == "name: not a field\n[kept] #verbatim"
+    assert block.option_items[1]["subtitle"] == "folded text"
+
+
+def test_hardening_leaves_prompt_block_scalar_and_top_level_untouched() -> None:
+    """Lines inside a top-level `prompt: |` block are never quoted; top-level comments still work."""
+    q = parse_ui_block_body(
+        "type: select   # select | multiselect\n"
+        "prompt: |\n"
+        "  Pick one\n"
+        "  name: [inside prompt]\n"
+        "options:\n"
+        "  - a\n"
+        "  - b\n"
+    )
+    assert q is not None
+    assert q.prompt == "Pick one\nname: [inside prompt]"
+    assert q.options == ["a", "b"]
+
+
+def test_display_labels_and_text_segment_choice_labels() -> None:
+    """Structured questions expose `name — subtitle` labels; plain questions keep today's segment exactly."""
+    q = parse_ui_block_body(
+        "type: select\nprompt: P?\noptions:\n"
+        "  - {name: Taxi, subtitle: 'cost: $40', value: Taxi}\n"
+        "  - {name: Bus, value: bus-1}\n"
+        "  - Walk\n"
+    )
+    assert q is not None
+    assert q.display_labels() == ["Taxi — cost: $40", "Bus", "Walk"]
+    seg = q.to_segment()
+    assert seg["choices"] == ["Taxi", "bus-1", "Walk"]
+    assert seg["choice_labels"] == ["Taxi — cost: $40", "Bus", "Walk"]
+    # Rich segments carry `option_items` instead and never `choice_labels`.
+    assert "choice_labels" not in q.to_segment(rich=True)
+
+    plain = parse_ui_block_body("type: select\nprompt: P?\noptions:\n  - a\n  - b\n")
+    assert plain is not None and plain.display_labels() == []
+    assert plain.to_segment() == {"type": "question", "question": "P?", "choices": ["a", "b"], "multi": False, "max": 1}
+    # Structured options whose labels equal their values add nothing either.
+    same = parse_ui_block_body("type: select\nprompt: P?\noptions:\n  - {name: a}\n  - {value: b}\n")
+    assert same is not None and same.display_labels() == [] and "choice_labels" not in same.to_segment()
+
+
+def test_collapse_ui_blocks_collapses_structured_select() -> None:
+    """A structured `select` block (incl. the hardened YAML cases) collapses to its prompt in history."""
+    text = (
+        "Before\n```ui\ntype: select\nprompt: Which way?\noptions:\n"
+        "  - name: Taxi\n    subtitle: [cost] $40\n    value: Taxi\n"
+        "  - {name: Bus, subtitle: risk: delay}\n```\nAfter"
+    )
+    assert collapse_ui_blocks(text) == "Before\nWhich way?\nAfter"

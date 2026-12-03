@@ -286,3 +286,25 @@ def test_parse_mixed_ui_details_and_file() -> None:
     )
     types = [s["type"] for s in parse_message_content(content)]
     assert types == ["file", "text", "details", "text", "question"]
+
+
+def test_parse_structured_question_adds_choice_labels_for_text_platforms() -> None:
+    """Non-rich segments of structured questions carry `choice_labels`; rich ones carry `option_items` instead."""
+    content = (
+        "```ui\ntype: select\nprompt: How?\noptions:\n"
+        "  - {name: Taxi, subtitle: 'cost: $40', value: Taxi}\n"
+        "  - {name: Bus, subtitle: slow, value: Bus}\n```"
+    )
+    (seg,) = parse_message_content(content)
+    assert seg["choices"] == ["Taxi", "Bus"]
+    assert seg["choice_labels"] == ["Taxi — cost: $40", "Bus — slow"]
+    (rich,) = parse_message_content(content, rich_blocks=True)
+    assert "choice_labels" not in rich and rich["option_items"][0]["subtitle"] == "cost: $40"
+
+
+def test_parse_plain_and_legacy_questions_keep_exact_segment_shape() -> None:
+    """Plain ```ui questions and the legacy `[question: ...]` tag produce exactly the base segment dict."""
+    (plain,) = parse_message_content("```ui\ntype: select\nprompt: P?\noptions: [a, b]\n```")
+    assert plain == {"type": "question", "question": "P?", "choices": ["a", "b"], "multi": False, "max": 1}
+    (legacy,) = parse_message_content("[question: P? || a | b]")
+    assert legacy == {"type": "question", "question": "P?", "choices": ["a", "b"], "multi": False, "max": 1}

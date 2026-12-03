@@ -488,3 +488,103 @@ async def test_discord_adapter_persists_option_groups_from_ui_block(tmp_path: An
                 "Move B": "Member 1",
                 "Move C": "Member 2",
             }
+
+
+# ---------------------------------------------------------------------------
+# Structured option display (name / subtitle labels; the answer stays the value)
+# ---------------------------------------------------------------------------
+
+
+_TRAVEL_ITEMS = [
+    {"value": "taxi", "name": "Taxi", "subtitle": "cost: $40"},
+    {"value": "bus", "name": "Bus", "subtitle": "slow"},
+    {"value": "walk", "name": "Walk"},
+]
+
+
+def test_spec_stores_labels_and_subtitles_when_display_differs() -> None:
+    """Aligned option items store `labels`/`subtitles`; plain or identical items add nothing."""
+    spec = pui.build_question_spec("Q", ["taxi", "bus", "walk"], False, 1, option_items=_TRAVEL_ITEMS)
+    assert spec["options"] == ["taxi", "bus", "walk"]
+    assert spec["labels"] == ["Taxi", "Bus", "Walk"]
+    assert spec["subtitles"] == ["cost: $40", "slow", ""]
+    plain_items = [{"value": "a", "name": "a"}, {"value": "b"}]
+    same = pui.build_question_spec("Q", ["a", "b"], False, 1, option_items=plain_items)
+    assert "labels" not in same and "subtitles" not in same
+    # Misaligned items (values not matching options) are ignored for display.
+    misaligned = pui.build_question_spec("Q", ["x", "y"], False, 1, option_items=_TRAVEL_ITEMS)
+    assert "labels" not in misaligned
+
+
+def test_buttons_show_names_and_embed_lists_subtitles() -> None:
+    """Short names become button labels and the embed lists `**name** — subtitle`."""
+    spec = pui.build_question_spec("Q", ["taxi", "bus", "walk"], False, 1, option_items=_TRAVEL_ITEMS)
+    assert not pui.uses_short_labels(spec)
+    labels = [c.item.label for c in pui.build_question_view("s", "m", spec).children]
+    assert labels == ["Taxi", "Bus", "Walk"]
+    assert pui.build_question_embed(spec).description == "**Taxi** — cost: $40\n**Bus** — slow\n**Walk**"
+
+
+def test_long_names_use_letters_with_subtitles_in_embed() -> None:
+    """The short-label threshold applies to names (not values); lettered embeds keep the subtitle."""
+    items = [
+        {"value": "a", "name": "A very long option name", "subtitle": "detail"},
+        {"value": "b", "name": "Short"},
+    ]
+    spec = pui.build_question_spec("Q", ["a", "b"], False, 1, option_items=items)
+    assert pui.uses_short_labels(spec)
+    assert [c.item.label for c in pui.build_question_view("s", "m", spec).children] == ["A", "B"]
+    assert pui.build_question_embed(spec).description == "**A.** A very long option name — detail\n**B.** Short"
+    # A long default value with a short name no longer forces letter buttons.
+    long_value = [{"value": "Taxi（a long subtitle text）", "name": "Taxi", "subtitle": "a long subtitle text"}]
+    spec2 = pui.build_question_spec("Q", ["Taxi（a long subtitle text）"], False, 1, option_items=long_value)
+    assert not pui.uses_short_labels(spec2)
+    assert [c.item.label for c in pui.build_question_view("s", "m", spec2).children] == ["Taxi"]
+
+
+def test_select_menu_uses_names_and_group_subtitle_description() -> None:
+    """Dropdown labels are names; descriptions are `group · subtitle` capped at Discord's 100 chars."""
+    items = [
+        {"value": "Alice: Early", "name": "Early", "subtitle": "risk: fatigue", "group": "Alice"},
+        {"value": "Alice: Late", "name": "Late", "group": "Alice"},
+        {"value": "Bob: Early", "name": "Early", "subtitle": "x" * 150},
+    ]
+    spec = pui.build_question_spec("Plan", ["Alice: Early", "Alice: Late", "Bob: Early"], True, 3, option_items=items)
+    (select,) = [c.item for c in pui.build_question_view("s", "m", spec).children]
+    assert [o.label for o in select.options] == ["Early", "Late", "Early"]
+    descriptions = [o.description for o in select.options]
+    assert descriptions[0] == "Alice · risk: fatigue"
+    assert descriptions[1] == "Alice"
+    assert descriptions[2] is not None and len(descriptions[2]) == pui.MAX_SELECT_LABEL_LEN
+    assert [o.value for o in select.options] == ["0", "1", "2"]
+
+
+def test_legacy_spec_without_display_keys_renders_as_before() -> None:
+    """Rows stored before labels/subtitles existed keep rendering values (embed unchanged)."""
+    spec = {"type": "question", "prompt": "Q", "options": ["a", "b"], "multi": False, "max": 1}
+    assert [c.item.label for c in pui.build_question_view("s", "m", spec).children] == ["a", "b"]
+    assert pui.build_question_embed(spec).description is None
+    # Mismatched stored lists are ignored as well.
+    spec["labels"] = ["only one"]
+    spec["subtitles"] = ["x", "y", "z"]
+    assert [c.item.label for c in pui.build_question_view("s", "m", spec).children] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_click_on_named_option_posts_value(registered: tuple[object, _MemoryDB, MagicMock]) -> None:
+    """Clicking a button labelled with the name posts the canonical value; select submits post values too."""
+    client, db, chatbot = registered
+    await db.save_ui_prompt(
+        "s", "m", pui.build_question_spec("Q", ["taxi", "bus", "walk"], False, 1, option_items=_TRAVEL_ITEMS)
+    )
+    interaction = _interaction(client)
+    await pui.QuestionButton("s", "m", 0, label="Taxi").callback(interaction)
+    assert chatbot.gateway.post.call_args.args[0].content == "taxi"
+    view = interaction.edit_original_response.call_args.kwargs["view"]
+    assert [c.item.label for c in view.children] == ["Taxi", "Bus", "Walk"]
+
+    await db.save_ui_prompt(
+        "s", "m2", pui.build_question_spec("Q", ["taxi", "bus", "walk"], True, 2, option_items=_TRAVEL_ITEMS)
+    )
+    await pui.QuestionSelect("s", "m2").callback(_interaction(client, values=["1", "0"]))
+    assert chatbot.gateway.post.call_args.args[0].content == "选择：taxi；bus"

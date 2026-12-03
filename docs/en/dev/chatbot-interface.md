@@ -96,9 +96,14 @@ Using `parse_message_content()`, the template splits the content into segment bl
 *   `{"type": "question", "question": "...", "choices": [...], "multi": bool, "max": int}`: from the first fenced
     ```` ```ui ```` YAML block (`type: select|multiselect`, `prompt`, `options`, optional `max`) or the legacy
     `[question: stem || a | b]` tag (`multi=false`). Only the first ```` ```ui ```` block is interactive; further or
-    invalid blocks stay text (a warning is logged). Parsing helpers live in `kesoku.utils.ui_markup`. Options may
-    also be mappings `{value?, name?, label?, subtitle?, desc?, avatar?}` (choices stay plain strings); with
-    `rich_blocks=True` the segment additionally carries optional `layout` (`cards`/`list`) and `option_items`.
+    invalid blocks stay text (a warning is logged). Parsing helpers live in `kesoku.utils.ui_markup`. Options of both
+    `select` and `multiselect` may also be mappings `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`
+    (choices stay plain strings: the canonical `value`, default `name（subtitle）`); with `rich_blocks=True` the
+    segment additionally carries optional `layout` (`cards`/`list`) and `option_items`. Non-rich segments of
+    structured questions whose display text differs from the values carry `choice_labels` (`name — subtitle`):
+    text-only adapters (`question_text_only = True`, e.g. WeChat) send them via
+    `send_question_as_text(question, choice_labels, ...)`; interactive adapters still receive `choices` (values), and
+    Google Chat uses `choice_labels` for its multiselect text list and a numbered list above single-select buttons.
 *   `{"type": "details", "title": "...", "body": "..."}`: from `<details><summary>TITLE</summary>BODY</details>`.
     The default `send_details_segment` sends `**TITLE**` + BODY as text; Discord overrides it with a toggle button.
 

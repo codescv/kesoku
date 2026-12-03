@@ -138,10 +138,17 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
      spoilers removed) produce `{"title", "provisional"}` JSON (plain text is accepted as a final title).
      `provisional` titles (user still in a menu/setup step) are refined on later turns; `auto` titles are final unless
      a context title appears.
-3. **Structured ```` ```ui ```` options (`utils/ui_markup.py`)**: options may be mappings
-   `{value?, name?, label?, subtitle?, desc?, avatar?}` plus an optional `layout: cards|list`. `UiQuestion.options`
-   stays `list[str]` (canonical `value`, else `name（subtitle）`, else `name`) so every platform is unaffected; metadata
-   lives in `UiQuestion.option_items` and is only emitted on rich (`rich_blocks=True`) question segments.
+3. **Structured ```` ```ui ```` options (`utils/ui_markup.py`)**: options of both `select` and `multiselect` may be
+   mappings `{value?, name?, label?, subtitle?, desc?, avatar?, group?}` plus an optional `layout: cards|list`.
+   `UiQuestion.options` stays `list[str]` (canonical `value`, else `name（subtitle）`, else `name`) so every platform is
+   unaffected; metadata lives in `UiQuestion.option_items` and is only emitted on rich (`rich_blocks=True`) question
+   segments. Prompt rule: `name` short, `subtitle` = cost/risk/trade-off, a concise unique `value` when the default
+   would be long; `group` makes `multiselect` options mutually exclusive per group. An unconditional pre-pass quotes
+   unquoted option-field scalars (`: `, ` #`, leading YAML indicators; bare `|`/`>` block-scalar headers are kept) and
+   the lenient fallback recognizes block/flow option mappings, so such text is kept verbatim. Discord shows `name` as
+   the button/select label and `subtitle` in the embed (`**name** — subtitle`) or select description
+   (`group · subtitle`); the click still posts `value`. Text-only platforms receive `choice_labels` (`name — subtitle`,
+   `UiQuestion.display_labels()`) on non-rich segments.
 4. **Character picker cards (`gateway/chatbot/app/segments.py`)**: wire `question` segments (live `message.final` and
    history) gain `layout: "cards"` + `choice_items: [{value, name, subtitle?, avatar?, avatar_rev?}]` for explicit cards/avatars, or
    when options are auto-detected as character candidates from the generic `$AWD/characters/*/characters.json`

@@ -62,7 +62,7 @@
 
 *   **`SKILLS_INSTRUCTIONS`**：指导模型如何使用 `list_skills()` 检索可用技能，以及使用 `use_skill(name)` 加载特定技能说明。
 *   **`FILE_SENDING_INSTRUCTIONS`**：指导模型发送文件的特殊语法：`[file: /绝对/文件/路径]`。如果回复文本中包含此格式，聊天平台适配器会自动将其捕获并作为文件附件上传给最终用户。
-*   **选择题**（位于 `OUTPUT_FORMATTING_INSTRUCTIONS`）：```` ```ui ```` YAML 代码块，含 `type: select | multiselect`、`prompt`、`options` 和可选的 `max`。每条回复最多一个；点击的选项以原文作为用户消息返回，多选结果为 `选择：A；B`。严禁提供“我自己手动输入 / 其他”等无意义选项（用户随时可直接打字），提供候选选项时应包含“再帮我想 X 个不同的选项”以便点击换一批。旧的 `[question: ...]` 仍会解析，但不再教给模型。
+*   **选择题**（位于 `OUTPUT_FORMATTING_INSTRUCTIONS`）：```` ```ui ```` YAML 代码块，含 `type: select | multiselect`、`prompt`、`options` 和可选的 `max`。每条回复最多一个；点击的选项以原文作为用户消息返回，多选结果为 `选择：A；B`。`select` 与 `multiselect` 的选项都可写成对象 `{name, subtitle?, value?, group?}`：`name` 为简短标签，`subtitle` 写次要信息（代价、风险、取舍），`value` 为点选后回传的文本（默认 `name（subtitle）`，默认值过长时应设简短且唯一的 `value`），`group` 为分组标题（`multiselect` 中同组互斥、每组只选一项；回传文本不含 `group`，因此 `value`/`name` 需跨组自明，如 `Alice: Keep`）。Discord 按钮/下拉标签显示 `name`，`subtitle` 显示在嵌入卡片或下拉描述（`group · subtitle`）中；纯文本平台按 `choice_labels`（`name — subtitle`）列出编号选项。严禁提供“我自己手动输入 / 其他”等无意义选项（用户随时可直接打字），提供候选选项时应包含“再帮我想 X 个不同的选项”以便点击换一批。旧的 `[question: ...]` 仍会解析，但不再教给模型。
 *   **折叠段落**：`<details><summary>标题</summary>正文</details>`（Discord：`▸ 标题` + 「展开」按钮；其他平台：加粗标题 + 正文）。
 *   **隐藏文本**：`<spoiler>…</spoiler>` 行内隐藏文本（用户点击才显示）。由各平台适配器的 `format_text` 渲染：Discord 转为原生 `||…||`；不支持隐藏文本的平台（CLI、微信、Google Chat）去掉标签、内容直接可见。实现见 `kesoku.utils.text.render_spoilers`。
 *   **`MEMORY_AND_HISTORY_INSTRUCTIONS`**：指导模型如何读写 SQLite 数据库中的结构化记忆条目。
