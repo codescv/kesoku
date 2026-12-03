@@ -144,8 +144,10 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    unaffected; metadata lives in `UiQuestion.option_items` and is only emitted on rich (`rich_blocks=True`) question
    segments. Prompt rule: `name` short, `subtitle` = cost/risk/trade-off, a concise unique `value` when the default
    would be long; `group` makes `multiselect` options mutually exclusive per group. An unconditional pre-pass quotes
-   unquoted option-field scalars (`: `, ` #`, leading YAML indicators; bare `|`/`>` block-scalar headers are kept) and
-   the lenient fallback recognizes block/flow option mappings, so such text is kept verbatim. Discord shows `name` as
+   unquoted option-field scalars YAML would misread (`: `, ` #`, leading indicators incl. `#`/`- `, `Yes`/`off`
+   words, half-quoted text; real `|`/`>` block scalars with an indented body are kept), strict parsing falls back
+   when a field still loads as a list/mapping/bool/date, and the lenient fallback recognizes block/flow option
+   mappings, so such text is kept verbatim. Discord shows `name` as
    the button/select label and `subtitle` in the embed (`**name** — subtitle`) or select description
    (`group · subtitle`); the click still posts `value`. Text-only platforms receive `choice_labels` (`name — subtitle`,
    `UiQuestion.display_labels()`) on non-rich segments.

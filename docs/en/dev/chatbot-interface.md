@@ -103,7 +103,8 @@ Using `parse_message_content()`, the template splits the content into segment bl
     structured questions whose display text differs from the values carry `choice_labels` (`name — subtitle`):
     text-only adapters (`question_text_only = True`, e.g. WeChat) send them via
     `send_question_as_text(question, choice_labels, ...)`; interactive adapters still receive `choices` (values), and
-    Google Chat uses `choice_labels` for its multiselect text list and a numbered list above single-select buttons.
+    Google Chat (no choice buttons) uses `choice_labels` for both its multiselect text list and the single-select
+    question card's choice list.
 *   `{"type": "details", "title": "...", "body": "..."}`: from `<details><summary>TITLE</summary>BODY</details>`.
     The default `send_details_segment` sends `**TITLE**` + BODY as text; Discord overrides it with a toggle button.
 

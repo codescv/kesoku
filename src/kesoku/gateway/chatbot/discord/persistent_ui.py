@@ -515,8 +515,11 @@ async def handle_question_answer(
             content = options[idx]
             chosen = [*previously, idx]
             answered = ANSWERED_JOINER.join(options[i] for i in chosen)
-            regular = [i for i, opt in enumerate(options) if not is_reroll_option(opt)]
-            closed = is_reroll_option(content) or all(i in chosen for i in regular)
+            # A reroll option may carry the marker in its display name only (`{name: 换一批, value: reroll}`).
+            labels = _spec_labels(spec, options)
+            rerolls = {i for i, opt in enumerate(options) if is_reroll_option(opt) or is_reroll_option(labels[i])}
+            regular = [i for i in range(len(options)) if i not in rerolls]
+            closed = idx in rerolls or all(i in chosen for i in regular)
 
         # Persist the answer first so concurrent clicks see it, then update the components.
         spec["answered"] = answered

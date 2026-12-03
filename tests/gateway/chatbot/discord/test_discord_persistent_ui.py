@@ -588,3 +588,18 @@ async def test_click_on_named_option_posts_value(registered: tuple[object, _Memo
     )
     await pui.QuestionSelect("s", "m2").callback(_interaction(client, values=["1", "0"]))
     assert chatbot.gateway.post.call_args.args[0].content == "选择：taxi；bus"
+
+
+@pytest.mark.asyncio
+async def test_reroll_marker_in_display_name_closes_card(registered: tuple[object, _MemoryDB, MagicMock]) -> None:
+    """`{name: 再帮我想 …, value: reroll}` closes the card even though the value has no marker."""
+    client, db, chatbot = registered
+    items = [{"value": "a", "name": "A"}, {"value": "reroll", "name": "🎲 再帮我想 2 个不同的选项"}]
+    await db.save_ui_prompt("s", "m", pui.build_question_spec("Q", ["a", "reroll"], False, 1, option_items=items))
+    await pui.QuestionButton("s", "m", 1).callback(_interaction(client))
+    assert chatbot.gateway.post.call_args.args[0].content == "reroll"
+    assert db.rows[("s", "m")]["closed"] is True
+    # Picking the only regular option also closes it (the reroll option is not counted as regular).
+    await db.save_ui_prompt("s", "m2", pui.build_question_spec("Q", ["a", "reroll"], False, 1, option_items=items))
+    await pui.QuestionButton("s", "m2", 0).callback(_interaction(client))
+    assert db.rows[("s", "m2")]["closed"] is True

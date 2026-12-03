@@ -65,15 +65,18 @@ _SCALAR_FIELD_RE = re.compile(
     re.IGNORECASE,
 )
 _FILE_WRAPPER_RE = re.compile(r"^\[file:\s*(.+?)\s*\]$")
-_LIST_ITEM_RE = re.compile(r"^\s+-\s*(?P<item>.*)$|^-\s+(?P<item0>.*)$")
+_LIST_ITEM_RE = re.compile(r"^\s+-\s*(?P<item>.*)$|^-(?:\s+(?P<item0>.*))?$")
 # Any `key: value` line (optionally a `- ` list item) of a ui body, used to track block-scalar context.
 _ANY_FIELD_RE = re.compile(
     r"^(?P<lead>[ \t]*(?:-[ \t]+)?)(?P<key>[A-Za-z_][\w-]*)[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$"
 )
-# A bare YAML block-scalar header (`|`, `>-`, `|2+`, ...), optionally followed by a comment.
-_BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>][-+0-9]*(?:[ \t]+#.*)?$")
-# YAML indicator characters that change the meaning of a plain scalar when they start it.
-_YAML_INDICATOR_STARTS = ("[", "{", "*", "&", "!", "%", "@", "`", "|", ">")
+# A valid YAML block-scalar header (`|`, `>-`, `|2`, `>+1`, `|1-`, ...), optionally followed by a comment.
+_BLOCK_SCALAR_HEADER_RE = re.compile(r"^[|>](?:[1-9][-+]?|[-+][1-9]?)?(?:[ \t]+#.*)?$")
+# Characters/prefixes that change the meaning of a plain YAML scalar when they start it.
+_YAML_INDICATOR_STARTS = ("[", "{", "*", "&", "!", "%", "@", "`", "|", ">", "#", ",", "- ", "? ", ": ")
+_YAML_INDICATOR_ONLY = frozenset({"-", "?", ":", "~"})
+# Plain scalars YAML would resolve to booleans / null instead of text (YAML 1.1, as used by PyYAML).
+_YAML_NON_TEXT_WORDS = frozenset({"yes", "no", "true", "false", "on", "off", "y", "n", "null"})
 # Option fields whose unquoted scalars are quoted by the pre-pass (keys of `_SCALAR_FIELD_RE` minus `prompt`).
 _OPTION_SCALAR_KEYS = frozenset({"value", "name", "label", "subtitle", "desc", "group"})
 # Lenient parsing of structured options: a `- {key: v, ...}` flow item and a `key: v` field line.
@@ -144,12 +147,38 @@ class UiQuestion:
         return seg
 
 
+def _is_quoted_scalar(value: str) -> bool:
+    """Whether value is exactly one YAML quoted scalar (single-quoted with `''` escapes, or double-quoted)."""
+    if len(value) < 2 or value[0] != value[-1] or value[0] not in ("'", '"'):
+        return False
+    inner = value[1:-1]
+    if value[0] == "'":
+        return "'" not in inner.replace("''", "")
+    i = 0
+    while i < len(inner):
+        if inner[i] == "\\":
+            if i == len(inner) - 1:
+                return False  # the closing quote is escaped
+            i += 2
+            continue
+        if inner[i] == '"':
+            return False
+        i += 1
+    return True
+
+
 def _strip_quotes(value: str) -> str:
-    """Remove one pair of matching surrounding quotes from a scalar."""
+    """Remove one pair of surrounding quotes when the scalar is a single quoted scalar (unescaping it)."""
     value = value.strip()
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
-    return value
+    if not _is_quoted_scalar(value):
+        return value
+    if value[0] == "'":
+        return value[1:-1].replace("''", "'")
+    try:
+        decoded = json.loads(value)
+    except ValueError:
+        return value[1:-1].replace('\\"', '"')
+    return decoded if isinstance(decoded, str) else value[1:-1]
 
 
 def _indent_of(line: str) -> int:
@@ -182,30 +211,43 @@ def _lenient_parse(body: str) -> dict[str, Any]:
     Used when strict YAML fails (e.g. `: ` inside the prompt) or yields non-string options
     (e.g. an option starting with `[`). Inside `options:`, structured items are recognized structurally:
     a `- {key: v, ...}` flow item whose first key is a recognized option key, or a `- key: v` item (recognized
-    key) extended by following deeper-indented `key: v` lines (a bare `|`/`>` header collects the deeper
-    indented lines as a block scalar). Anything else stays a verbatim string item (`- Note: text`).
+    key, or a bare `-` line) extended by following deeper-indented `key: v` lines. A `|`/`>` header (option field
+    or top-level key) collects the deeper indented lines as a block scalar; with no such lines the header text is
+    kept verbatim. Anything else stays a verbatim string item (`- Note: text`).
     """
     data: dict[str, Any] = {}
     current_list_key: str | None = None
     current_item: dict[str, str] | None = None
     item_indent = 0
-    # Open block scalar inside a structured item: (key, style, key indent, collected lines).
-    block: tuple[str, str, int, list[str]] | None = None
+    # Open block scalar: (target mapping, key, raw header, key indent, collected lines).
+    block: tuple[dict[str, Any], str, str, int, list[str]] | None = None
 
     def _close_block() -> None:
         nonlocal block
-        if block is not None and current_item is not None:
-            key, style, _, lines = block
-            joiner = "\n" if style == "|" else " "
-            current_item[key] = joiner.join(line.strip() for line in lines).strip()
+        if block is not None:
+            target, key, header, _, lines = block
+            if lines:
+                joiner = "\n" if header[0] == "|" else " "
+                target[key] = joiner.join(line.strip() for line in lines).strip()
+            else:
+                target[key] = header
         block = None
+
+    def _field_into(item: dict[str, str], field: re.Match[str], key_indent: int) -> None:
+        nonlocal block
+        key = field.group("key").lower()
+        value = field.group("value") or ""
+        if _BLOCK_SCALAR_HEADER_RE.match(value):
+            block = (item, key, value, key_indent, [])
+        else:
+            item[key] = _strip_quotes(value)
 
     for raw_line in body.splitlines():
         line = raw_line.rstrip()
         if block is not None:
-            if not line.strip() or _indent_of(line) > block[2]:
+            if not line.strip() or _indent_of(line) > block[3]:
                 if line.strip():
-                    block[3].append(line)
+                    block[4].append(line)
                 continue
             _close_block()
         if not line.strip():
@@ -221,25 +263,31 @@ def _lenient_parse(body: str) -> dict[str, Any]:
                 if flow is not None:
                     data.setdefault(current_list_key, []).append(flow)
                     continue
-                if field is not None:
+                if field is not None or not item.strip():
+                    # `- key: v` starts a mapping; a bare `-` starts one filled by the following field lines.
                     current_item = {}
                     item_indent = _indent_of(line)
                     data.setdefault(current_list_key, []).append(current_item)
-                    key_col = len(line) - len(item.lstrip())
-                    block = _option_field_into(current_item, field, key_col)
+                    if field is not None:
+                        _field_into(current_item, field, len(line) - len(item.lstrip()))
                     continue
             data.setdefault(current_list_key, []).append(_strip_quotes(item))
             continue
         if current_item is not None and _indent_of(line) > item_indent:
             field = _OPTION_FIELD_LINE_RE.match(line.strip())
             if field is not None:
-                block = _option_field_into(current_item, field, _indent_of(line))
+                _field_into(current_item, field, _indent_of(line))
             continue
         key_match = _TOP_KEY_RE.match(line)
         if key_match:
             current_item = None
             key = key_match.group("key").lower()
-            value = key_match.group("value").split(" #", 1)[0].strip()
+            raw_value = key_match.group("value").strip()
+            if _BLOCK_SCALAR_HEADER_RE.match(raw_value):
+                current_list_key = None
+                block = (data, key, raw_value.split(" #", 1)[0].strip(), 0, [])
+                continue
+            value = raw_value.split(" #", 1)[0].strip()
             if value:
                 if key == "options" and value.startswith("[") and value.endswith("]"):
                     # Inline flow list: split items verbatim on commas.
@@ -254,17 +302,9 @@ def _lenient_parse(body: str) -> dict[str, Any]:
     return data
 
 
-def _option_field_into(
-    item: dict[str, str], field: re.Match[str], key_indent: int
-) -> tuple[str, str, int, list[str]] | None:
-    """Store a lenient `key: v` option field verbatim; returns an open block-scalar state for `key: |`."""
-    key = field.group("key").lower()
-    value = field.group("value") or ""
-    if _BLOCK_SCALAR_HEADER_RE.match(value):
-        item[key] = ""
-        return key, value[0], key_indent, []
-    item[key] = _strip_quotes(value)
-    return None
+def _is_text_scalar(value: Any) -> bool:
+    """Whether a YAML-loaded value is a str/int/float (bools, dates, lists and mappings are not)."""
+    return isinstance(value, (str, int, float)) and not isinstance(value, bool)
 
 
 def _strict_parse(body: str) -> dict[str, Any] | None:
@@ -286,7 +326,11 @@ def _strict_parse(body: str) -> dict[str, Any] | None:
                 keys = {str(k).lower() for k in o}
                 if not keys or not keys <= _OPTION_ITEM_KEYS:
                     return None
-            elif not isinstance(o, (str, int, float)) or isinstance(o, bool):
+                # A field YAML resolved to a list/mapping/bool/date (e.g. `name: [tag]`, `name: Yes`) would be
+                # silently dropped; the lenient parser keeps such text verbatim instead.
+                if any(v is not None and not _is_text_scalar(v) for v in o.values()):
+                    return None
+            elif not _is_text_scalar(o):
                 return None
     elif not all(isinstance(o, str) for o in options):
         return None
@@ -405,22 +449,49 @@ def _validate(data: dict[str, Any]) -> UiQuestion | None:
 
 
 def _needs_option_quoting(val: str) -> bool:
-    """Whether an unquoted option-field scalar would be misread (or truncated) by strict YAML."""
-    if not val or val[0] in ("'", '"') or _BLOCK_SCALAR_HEADER_RE.match(val):
+    """Whether an unquoted option-field scalar would be misread (or truncated) by strict YAML.
+
+    True for `: ` / ` #` inside, a trailing `:`, a leading YAML indicator (`[ { * & ! % @` backtick `| > # ,`,
+    `- `, `? `), a lone indicator, words YAML resolves to bool/null (`Yes`, `off`, ...), and text that starts
+    with a quote without being one quoted scalar (`"A" vs "B"`).
+    """
+    if not val:
         return False
-    return ": " in val or " #" in val or "\t#" in val or val.endswith(":") or val.startswith(_YAML_INDICATOR_STARTS)
+    if val[0] in ("'", '"'):
+        return not _is_quoted_scalar(val)
+    return (
+        ": " in val
+        or " #" in val
+        or "\t#" in val
+        or val.endswith(":")
+        or val.startswith(_YAML_INDICATOR_STARTS)
+        or val in _YAML_INDICATOR_ONLY
+        or val.lower() in _YAML_NON_TEXT_WORDS
+    )
+
+
+def _opens_block_scalar(val: str, key_indent: int, following: list[str]) -> bool:
+    """Whether `val` is a valid block-scalar header whose next non-blank line is indented deeper than the key."""
+    if not _BLOCK_SCALAR_HEADER_RE.match(val):
+        return False
+    for nxt in following:
+        if nxt.strip():
+            return _indent_of(nxt) > key_indent
+    return False
 
 
 def _quote_option_fields(body: str) -> str:
     """Pre-pass quoting unquoted block-style option-field scalars so strict YAML keeps them verbatim.
 
-    Applies to indented or `- `-prefixed `value|name|label|subtitle|desc|group:` lines whose scalar contains
-    `: ` / ` #` or starts with a YAML indicator (`[ { * & ! % @` backtick `| >`). Bare block-scalar headers
-    (`subtitle: |`) and the lines of any block scalar are left untouched; top-level keys are never touched.
+    Applies to indented or `- `-prefixed `value|name|label|subtitle|desc|group:` lines whose scalar would be
+    misread by YAML (see `_needs_option_quoting`). Real block scalars (a valid `|`/`>` header followed by deeper
+    indented lines) and their lines are left untouched; a header-like value without such lines (`subtitle: >3`)
+    is quoted as text. Top-level keys are never touched.
     """
+    lines = body.splitlines(keepends=True)
     out_lines: list[str] = []
     block_indent: int | None = None
-    for line in body.splitlines(keepends=True):
+    for idx, line in enumerate(lines):
         stripped = line.rstrip("\r\n")
         eol = line[len(stripped) :]
         if block_indent is not None:
@@ -433,11 +504,13 @@ def _quote_option_fields(body: str) -> str:
             lead = match.group("lead")
             key = match.group("key")
             val = match.group("value") or ""
-            if _BLOCK_SCALAR_HEADER_RE.match(val):
+            if _opens_block_scalar(val, len(lead), lines[idx + 1 :]):
                 block_indent = len(lead)
                 out_lines.append(line)
                 continue
-            if lead and key.lower() in _OPTION_SCALAR_KEYS and _needs_option_quoting(val):
+            if lead and key.lower() in _OPTION_SCALAR_KEYS and (
+                _needs_option_quoting(val) or _BLOCK_SCALAR_HEADER_RE.match(val)
+            ):
                 prefix = stripped[: match.start("value")]
                 out_lines.append(prefix + json.dumps(val, ensure_ascii=False) + eol)
                 continue

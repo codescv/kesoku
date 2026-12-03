@@ -595,3 +595,73 @@ def test_collapse_ui_blocks_collapses_structured_select() -> None:
         "  - {name: Bus, subtitle: risk: delay}\n```\nAfter"
     )
     assert collapse_ui_blocks(text) == "Before\nWhich way?\nAfter"
+
+
+def _q(options_yaml: str, ui_type: str = "select") -> UiQuestion:
+    """Parse a ui body with the given `options:` lines (helper for the review cases)."""
+    q = parse_ui_block_body(f"type: {ui_type}\nprompt: P?\noptions:\n{options_yaml}")
+    assert q is not None
+    return q
+
+
+def test_non_text_yaml_values_are_kept_verbatim() -> None:
+    """Fields YAML would load as list/mapping/bool/date are kept as text instead of vanishing."""
+    q = _q("  - {name: [tag] Taxi, subtitle: slow}\n  - {name: Bus, subtitle: fast}\n")
+    assert q.options == ["[tag] Taxi（slow）", "Bus（fast）"]
+    q = _q("  - {name: Taxi, subtitle: [cost]}\n  - {name: Bus, subtitle: {risk: high}}\n")
+    assert [i["subtitle"] for i in q.option_items] == ["[cost]", "{risk: high}"]
+    for body in (
+        "  - {name: Yes, subtitle: proceed}\n  - {name: Maybe, subtitle: later}\n",
+        "  - name: Yes\n    subtitle: proceed\n  - name: Maybe\n    subtitle: no\n",
+    ):
+        q = _q(body)
+        assert [i["name"] for i in q.option_items] == ["Yes", "Maybe"]
+        assert q.option_items[0]["subtitle"] == "proceed"
+    q = _q("  - name: Off\n    subtitle: 2024-01-01\n  - name: On\n")
+    assert q.option_items[0] == {"value": "Off（2024-01-01）", "name": "Off", "subtitle": "2024-01-01"}
+
+
+def test_leading_hash_dash_and_question_mark_values_are_kept() -> None:
+    """`#1 choice`, `- minus`, `? maybe`, `,x` and a lone `-` stay verbatim block-style values."""
+    q = _q(
+        "  - name: Taxi\n    subtitle: #1 choice\n"
+        "  - name: Bus\n    subtitle: - 3 minutes\n"
+        "  - name: Walk\n    subtitle: ? unsure\n"
+        "  - name: Bike\n    subtitle: -\n"
+    )
+    assert [i["subtitle"] for i in q.option_items] == ["#1 choice", "- 3 minutes", "? unsure", "-"]
+
+
+def test_header_like_values_without_body_are_text() -> None:
+    """`>50`, `>3` (valid header but no indented body) and `> #1` are text, not empty block scalars."""
+    q = _q(
+        "  - name: Taxi\n    subtitle: >50\n"
+        "  - name: Bus\n    subtitle: >3\n    value: bus\n"
+        "  - name: Walk\n    subtitle: > #1 fastest\n"
+    )
+    assert [i["subtitle"] for i in q.option_items] == [">50", ">3", "> #1 fastest"]
+    assert q.options[1] == "bus"
+    # Valid headers with a body still parse as block scalars (incl. indentation/chomping indicators).
+    q = _q("  - name: Taxi\n    subtitle: |-\n      a\n      b\n  - name: Bus\n    subtitle: >+\n      c\n")
+    assert q.option_items[0]["subtitle"] == "a\nb"
+    assert q.option_items[1]["subtitle"] == "c"
+
+
+def test_mid_quoted_scalars_are_not_corrupted() -> None:
+    """`"A" vs "B"` keeps its quotes (block and plain-option lenient paths); real quoted scalars are unquoted."""
+    q = _q("  - name: Taxi\n    subtitle: \"A\" vs \"B\"\n  - name: Bus\n    subtitle: 'it''s fine'\n")
+    assert [i["subtitle"] for i in q.option_items] == ['"A" vs "B"', "it's fine"]
+    plain = parse_ui_block_body('type: select\nprompt: P: x\noptions:\n  - "A" vs "B"\n  - "quoted"\n')
+    assert plain is not None and plain.options == ['"A" vs "B"', "quoted"]
+
+
+def test_lenient_top_level_block_prompt_and_dash_only_items() -> None:
+    """In lenient mode a `prompt: |` block keeps its text and a bare `-` item collects its field lines."""
+    q = parse_ui_block_body(
+        "type: select\nprompt: |\n  Line 1\n  Line 2\noptions:\n"
+        "  - {name: Taxi, subtitle: risk: x}\n"  # forces the lenient path
+        "  -\n    name: Bus\n    subtitle: slow\n"
+    )
+    assert q is not None
+    assert q.prompt == "Line 1\nLine 2"
+    assert q.options == ["Taxi（risk: x）", "Bus（slow）"]

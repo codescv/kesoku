@@ -101,7 +101,7 @@ async for msg in self.gateway.listen(
     `name（subtitle）`）；`rich_blocks=True` 时该 segment 还会附带可选的 `layout`（`cards`/`list`）与 `option_items`。
     非 rich segment 中，若结构化选项的显示文本与 `value` 不同，会附带 `choice_labels`（`name — subtitle`）：
     `question_text_only = True` 的纯文本适配器（微信）改为以 `send_question_as_text(question, choice_labels, ...)`
-    发送；交互式适配器仍收到 `choices`（值），Google Chat 将多选文本列表与单选按钮上方的编号列表改用 `choice_labels`。
+    发送；交互式适配器仍收到 `choices`（值）；Google Chat（无选项按钮）的多选文本列表与单选问题卡片的选项列表都改用 `choice_labels`。
 *   `{"type": "details", "title": "...", "body": "..."}`：来自 `<details><summary>标题</summary>正文</details>`。
     默认的 `send_details_segment` 以文本发送 `**标题**` + 正文；Discord 覆盖为带展开按钮的消息。
 
