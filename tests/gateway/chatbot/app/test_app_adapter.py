@@ -194,6 +194,7 @@ def test_protocol_envelope_and_binary_frames() -> None:
     assert reply_type_for("mode.defaults.set") == "mode.defaults.set.result"
     assert reply_type_for("character.list") == "character.list.result"
     assert reply_type_for("roster.update") == "roster.update.result"
+    assert reply_type_for("party.update") == "party.update.result"
     assert LIMITS["MODE_PREFS_MAX_BYTES"] == 4096
 
 
@@ -3172,6 +3173,242 @@ async def test_character_list_and_roster_update(env) -> None:
     os.symlink(outside_roster, roster_path)
     sym_err = await rpc(env, "roster.update", {"session_id": sid, "key": "Char00", "ref": "x"})
     assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "NOT_FOUND"
+
+
+async def test_party_update_fallback_and_gm_delegation(env) -> None:
+    import fcntl
+    import sys
+    import threading
+
+    tmp = env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+
+    # 1. Missing party.json -> NOT_FOUND.
+    missing_file = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Ally1"})
+    assert missing_file["type"] == "error" and missing_file["payload"]["code"] == "NOT_FOUND"
+
+    def write_party(members: dict[str, dict[str, Any]]) -> None:
+        (staging / "game" / "party.json").write_text(
+            json.dumps({"members": members, "enemies": {}}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    # 2. Fallback path (skills/gm/gm.py absent): deploy, bench, swap, validation & .gm.lock.
+    write_party(
+        {
+            "Lead": {"name": "Lead", "role": "player", "hp": 20, "max_hp": 20},
+            "Ally1": {"name": "Ally1", "role": "active", "hp": 18, "max_hp": 18},
+            "Ally2": {"name": "Ally2", "role": "active", "hp": 18, "max_hp": 18},
+            "Reserve1": {"name": "Reserve1", "role": "reserve", "hp": 16, "max_hp": 16},
+            "Support1": {"name": "Support1", "role": "support", "hp": 15, "max_hp": 15},
+            "Host": {"name": "Host", "role": "narrator"},
+        }
+    )
+
+    # Deploy reserve when slots are free (<4 combatants).
+    dep_ok = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Reserve1"})
+    assert dep_ok["type"] == "party.update.result"
+    assert dep_ok["payload"]["ok"] is True
+    assert dep_ok["payload"]["members"]["Reserve1"]["role"] == "active"
+    assert dep_ok["payload"]["active_party"] == ["Lead", "Ally1", "Ally2", "Reserve1"]
+    assert dep_ok["payload"]["reserve_party"] == []
+    syncs = [e for e in env["link"].of_type("state.sync") if e["session_id"] == sid]
+    assert syncs and syncs[-1]["payload"]["files"]["game/party.json"]["members"]["Reserve1"]["role"] == "active"
+
+    # Deploying an already-active member is an idempotent no-op.
+    dep_noop = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Ally1"})
+    assert dep_noop["type"] == "party.update.result"
+    assert dep_noop["payload"]["members"]["Ally1"]["role"] == "active"
+
+    # Deploying support when 4/4 combat slots are full fails with BAD_REQUEST.
+    dep_full = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Support1"})
+    assert dep_full["type"] == "error" and dep_full["payload"]["code"] == "BAD_REQUEST"
+
+    # Deploying narrator fails with BAD_REQUEST.
+    dep_narr = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Host"})
+    assert dep_narr["type"] == "error" and dep_narr["payload"]["code"] == "BAD_REQUEST"
+
+    # Swap Support1 in for Ally2 with to_role='support'.
+    sw_ok = await rpc(
+        env,
+        "party.update",
+        {"session_id": sid, "action": "swap", "member": "Support1", "replace_member": "Ally2", "to_role": "support"},
+    )
+    assert sw_ok["type"] == "party.update.result"
+    assert sw_ok["payload"]["members"]["Support1"]["role"] == "active"
+    assert sw_ok["payload"]["members"]["Ally2"]["role"] == "support"
+    assert sw_ok["payload"]["support_party"] == ["Ally2"]
+
+    # Invalid swap checks: player leave, non-active leave, already-active join, self-swap.
+    for bad_swap in (
+        {"session_id": sid, "action": "swap", "member": "Ally2", "replace_member": "Lead"},
+        {"session_id": sid, "action": "swap", "member": "Ally2", "replace_member": "Host"},
+        {"session_id": sid, "action": "swap", "member": "Ally2", "replace_member": "Ally2"},
+        {"session_id": sid, "action": "swap", "member": "Ally1", "replace_member": "Reserve1"},
+    ):
+        err = await rpc(env, "party.update", bad_swap)
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_swap
+
+    # Bench active member to reserve & support; reject player/narrator bench.
+    b_res = await rpc(env, "party.update", {"session_id": sid, "action": "bench", "member": "Support1"})
+    assert b_res["type"] == "party.update.result"
+    assert b_res["payload"]["members"]["Support1"]["role"] == "reserve"
+    assert b_res["payload"]["reserve_party"] == ["Support1"]
+
+    b_sup = await rpc(
+        env,
+        "party.update",
+        {"session_id": sid, "action": "bench", "member": "Reserve1", "to_role": "support"},
+    )
+    assert b_sup["type"] == "party.update.result"
+    assert b_sup["payload"]["members"]["Reserve1"]["role"] == "support"
+
+    for bad_bench in ("Lead", "Host"):
+        err = await rpc(env, "party.update", {"session_id": sid, "action": "bench", "member": bad_bench})
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST"
+
+    # Malformed payloads & missing members.
+    for bad_payload in (
+        {"session_id": sid, "action": "invalid", "member": "Ally1"},
+        {"session_id": sid, "action": "deploy", "member": ""},
+        {"session_id": sid, "action": "deploy", "member": "m" * 121},
+        {"session_id": sid, "action": "deploy", "member": "a\x00b"},
+        {"session_id": sid, "action": "deploy", "member": "Ally1", "replace_member": "Reserve1"},
+        {"session_id": sid, "action": "bench", "member": "Ally1", "to_role": "active"},
+        {"session_id": sid, "action": "swap", "member": "Ally1"},
+    ):
+        err = await rpc(env, "party.update", bad_payload)
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_payload
+
+    not_found = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Ghost"})
+    assert not_found["type"] == "error" and not_found["payload"]["code"] == "NOT_FOUND"
+
+    # Exclusive .gm.lock blocks fallback write until released.
+    lock_path = staging / "game" / ".gm.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    released = threading.Event()
+    try:
+        task = asyncio.create_task(rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Support1"}))
+        await asyncio.sleep(0.05)
+        assert not task.done(), "party.update must wait while .gm.lock is exclusively locked"
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        released.set()
+        locked_res = await asyncio.wait_for(task, timeout=2.0)
+        assert locked_res["type"] == "party.update.result"
+        assert locked_res["payload"]["members"]["Support1"]["role"] == "active"
+    finally:
+        if not released.is_set():
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    # 3. Symlinked party.json escaping staging is refused.
+    outside_party = tmp / "outside_party.json"
+    outside_party.write_text(json.dumps({"members": {"Ally1": {"role": "reserve"}}}), encoding="utf-8")
+    party_path = staging / "game" / "party.json"
+    party_path.unlink()
+    os.symlink(outside_party, party_path)
+    sym_party_err = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Ally1"})
+    assert sym_party_err["type"] == "error" and sym_party_err["payload"]["code"] == "NOT_FOUND"
+    party_path.unlink()
+
+    # 4. gm.py delegation path + symlink jail check on gm.py itself.
+    write_party(
+        {
+            "Lead": {"name": "Lead", "role": "player"},
+            "Ally1": {"name": "Ally1", "role": "active"},
+            "Sub1": {"name": "Sub1", "role": "reserve"},
+        }
+    )
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    record_file = tmp / "gm_calls.jsonl"
+    outside_gm = tmp / "outside_gm.py"
+    outside_gm.write_text("import sys; raise RuntimeError('must not execute outside symlink')\n", encoding="utf-8")
+    gm_py = gm_dir / "gm.py"
+    os.symlink(outside_gm, gm_py)
+    # Symlinked gm.py escaping awd must NOT be executed; falls back cleanly to in-process mutator.
+    fallback_when_sym = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Sub1"})
+    assert fallback_when_sym["type"] == "party.update.result"
+    assert fallback_when_sym["payload"]["members"]["Sub1"]["role"] == "active"
+
+    gm_py.unlink()
+    gm_py.write_text(
+        f"""
+import json, os, sys
+from pathlib import Path
+
+rec_path = Path({json.dumps(str(record_file))})
+args = sys.argv[1:]
+with rec_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": args,
+        "gm_director": os.environ.get("GM_DIRECTOR"),
+        "has_user_turn": "USER_TURN" in os.environ,
+    }}) + "\\n")
+
+idx = args.index("--staging-dir")
+staging = Path(args[idx + 1])
+party_file = staging / "game" / "party.json"
+data = json.loads(party_file.read_text(encoding="utf-8"))
+pos_sep = args.index("--")
+action = args[args.index("party") + 1]
+pos = args[pos_sep + 1 :]
+if pos[0] == "FailMe":
+    print(json.dumps({{"ok": False, "error": "模拟 gm 错误：无法换人"}}))
+    sys.exit(2)
+if action == "swap":
+    leave_role = "support" if "--support" in args else "reserve"
+    data["members"][pos[1]]["role"] = leave_role
+    data["members"][pos[0]]["role"] = "active"
+elif action == "bench":
+    data["members"][pos[0]]["role"] = "support" if "--support" in args else "reserve"
+elif action == "deploy":
+    data["members"][pos[0]]["role"] = "active"
+party_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+print(json.dumps({{"ok": True}}))
+""",
+        encoding="utf-8",
+    )
+
+    write_party(
+        {
+            "Lead": {"name": "Lead", "role": "player"},
+            "Ally1": {"name": "Ally1", "role": "active"},
+            "Sub1": {"name": "Sub1", "role": "reserve"},
+            "FailMe": {"name": "FailMe", "role": "reserve"},
+        }
+    )
+    os.environ["USER_TURN"] = "42"
+    try:
+        gm_swap = await rpc(
+            env,
+            "party.update",
+            {"session_id": sid, "action": "swap", "member": "Sub1", "replace_member": "Ally1", "to_role": "support"},
+        )
+    finally:
+        os.environ.pop("USER_TURN", None)
+    assert gm_swap["type"] == "party.update.result"
+    assert gm_swap["payload"]["members"]["Sub1"]["role"] == "active"
+    assert gm_swap["payload"]["members"]["Ally1"]["role"] == "support"
+
+    calls = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls) == 1
+    assert calls[0]["gm_director"] == "0"
+    assert calls[0]["has_user_turn"] is False
+    argv = calls[0]["argv"]
+    assert argv[:4] == ["--staging-dir", str(staging), "--games-dir", str(tmp / "games")]
+    assert "party" in argv and "swap" in argv
+    assert "--support" in argv and "--no-image" in argv and "--no-flip" in argv
+    assert argv[argv.index("--") + 1 :] == ["Sub1", "Ally1"]
+
+    # JSON error emitted by gm.py on exit != 0 is surfaced cleanly as BAD_REQUEST.
+    gm_err = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "FailMe"})
+    assert gm_err["type"] == "error" and gm_err["payload"]["code"] == "BAD_REQUEST"
+    assert "模拟 gm 错误" in gm_err["payload"]["message"]
+    assert sys.executable  # keeps import used cleanly
 
 
 def test_set_app_mode_defaults_preserves_begin_immediate_error(tmp_path) -> None:

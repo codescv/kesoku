@@ -18,6 +18,7 @@ import mimetypes
 import os
 import re
 import shutil
+import sys
 import tempfile
 import time
 import uuid
@@ -118,6 +119,11 @@ ROSTER_MD_MAX_LINES = 40
 ROSTER_MD_MAX_CHARS = 5500
 ROSTER_MD_PROMPT_CELL_CHARS = 200
 ROSTER_MD_BASE_CELL_CHARS = 80
+PARTY_KEY_MAX_CHARS = 120
+PARTY_JSON_MAX_BYTES = 512 * 1024
+PARTY_GM_TIMEOUT_SECONDS = 15.0
+PARTY_COMBAT_ROLES = frozenset({"player", "active"})
+PARTY_MAX_COMBATANTS = 4
 TRANSLATOR_PREFS_KEYS = ("native_lang", "foreign_langs", "src_lang", "dst_lang", "formality")
 WORKSPACE_LIST_MAX = 500
 WORKSPACE_TEXT_MAX_BYTES = 256 * 1024
@@ -1574,6 +1580,99 @@ class RequestHandlers:
         await self.app.state_watcher.scan(session_id)
         return {"session_id": session_id, "key": key, "member": updated_card}
 
+    async def handle_party_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
+        """`party.update{session_id, action, member, replace_member?, to_role?}` -> update `game/party.json`."""
+        session_id = require_session_id(payload)
+        action = require_str(payload, "action", max_len=16)
+        if action not in ("deploy", "bench", "swap"):
+            raise ProtocolError("BAD_REQUEST", "'action' must be 'deploy', 'bench', or 'swap'")
+
+        member = require_str(payload, "member", max_len=PARTY_KEY_MAX_CHARS)
+        if "\x00" in member:
+            raise ProtocolError("BAD_REQUEST", "'member' must not contain NUL bytes")
+
+        replace_member: str | None = None
+        if action == "swap":
+            replace_member = require_str(payload, "replace_member", max_len=PARTY_KEY_MAX_CHARS)
+            if "\x00" in replace_member:
+                raise ProtocolError("BAD_REQUEST", "'replace_member' must not contain NUL bytes")
+            if replace_member == member:
+                raise ProtocolError("BAD_REQUEST", "'member' and 'replace_member' must differ")
+        elif "replace_member" in payload and payload["replace_member"] is not None:
+            raise ProtocolError("BAD_REQUEST", "'replace_member' is only valid when action is 'swap'")
+
+        raw_to_role = payload.get("to_role")
+        if raw_to_role is None:
+            to_role = "reserve"
+        elif isinstance(raw_to_role, str) and raw_to_role in ("reserve", "support"):
+            to_role = raw_to_role
+        else:
+            raise ProtocolError("BAD_REQUEST", "'to_role' must be 'reserve' or 'support'")
+
+        session = await self._get_session(session_id)
+        staging = os.path.join(self.app.sessions_dir, session.workspace_name)
+        if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
+            raise ProtocolError("BAD_REQUEST", "invalid session staging path")
+
+        game_dir = os.path.join(staging, "game")
+        party_path = os.path.join(game_dir, "party.json")
+        lock_path = os.path.join(game_dir, ".gm.lock")
+        if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
+            raise ProtocolError("NOT_FOUND", "party.json not found")
+        if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
+            raise ProtocolError("BAD_REQUEST", "invalid lock path")
+
+        def _precheck() -> None:
+            data = _read_validated_party_json(staging, party_path)
+            members: dict[str, Any] = data["members"]
+            if not isinstance(members.get(member), dict):
+                raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
+            if replace_member is not None and not isinstance(members.get(replace_member), dict):
+                raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
+
+        await asyncio.to_thread(_precheck)
+
+        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
+        has_gm = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+        if has_gm:
+            await _run_party_gm_command(
+                self.app.awd,
+                gm_py,
+                staging,
+                action,
+                member,
+                replace_member,
+                to_role,
+            )
+            updated_data = await asyncio.to_thread(_read_validated_party_json, staging, party_path)
+        else:
+            updated_data = await asyncio.to_thread(
+                _apply_party_update_fallback,
+                staging,
+                party_path,
+                lock_path,
+                action,
+                member,
+                replace_member,
+                to_role,
+            )
+
+        await self.app.state_watcher.scan(session_id)
+        members = updated_data["members"]
+        active_party = [
+            str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") in PARTY_COMBAT_ROLES
+        ]
+        reserve_party = [str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") == "reserve"]
+        support_party = [str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") == "support"]
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "members": members,
+            "active_party": active_party,
+            "reserve_party": reserve_party,
+            "support_party": support_party,
+        }
+
     async def _hydrate_upload(self, path: str, session_id: str | None) -> dict[str, Any]:
         """Upload `path` for `media.hydrate`, reusing a recent upload of the same unchanged file.
 
@@ -2772,6 +2871,152 @@ def _render_roster_markdown(members: dict[str, Any]) -> str:
     footer = f"（另有 {len(omitted_names)} 人未列出：{_clip_one_line('、'.join(omitted_names), 80)}）"
     all_lines = [*fm_lines, *header, *kept_rows, footer]
     return "\n".join(all_lines) + "\n"
+
+
+def _read_validated_party_json(staging: str, party_path: str) -> dict[str, Any]:
+    """Load and validate `<staging>/game/party.json`, rejecting symlinks, oversize files, or bad schemas."""
+    if os.path.islink(party_path) or not realpath_within(staging, party_path) or not os.path.isfile(party_path):
+        raise ProtocolError("NOT_FOUND", "party.json not found")
+    try:
+        if os.path.getsize(party_path) > PARTY_JSON_MAX_BYTES:
+            raise ProtocolError("BAD_REQUEST", "party.json too large")
+        with open(party_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except ProtocolError:
+        raise
+    except (OSError, ValueError) as e:
+        raise ProtocolError("BAD_REQUEST", "invalid party.json") from e
+    if not isinstance(data, dict) or not isinstance(data.get("members"), dict):
+        raise ProtocolError("BAD_REQUEST", "invalid party.json structure")
+    return data
+
+
+async def _run_party_gm_command(
+    awd: str,
+    gm_py: str,
+    staging: str,
+    action: str,
+    member: str,
+    replace_member: str | None,
+    to_role: str,
+) -> None:
+    """Delegate `party.update` to `<awd>/skills/gm/gm.py` without shell interpolation."""
+    argv: list[str] = [
+        sys.executable,
+        gm_py,
+        "--staging-dir",
+        staging,
+        "--games-dir",
+        os.path.join(awd, "games"),
+        "party",
+    ]
+    if action == "deploy":
+        argv.extend(["deploy", "--", member])
+    elif action == "bench":
+        argv.append("bench")
+        if to_role == "support":
+            argv.append("--support")
+        argv.extend(["--", member])
+    else:
+        argv.append("swap")
+        if to_role == "support":
+            argv.append("--support")
+        argv.extend(["--no-image", "--no-flip", "--", member, str(replace_member or "")])
+
+    env = os.environ.copy()
+    env["GM_DIRECTOR"] = "0"
+    env.pop("USER_TURN", None)
+
+    proc = await asyncio.create_subprocess_exec(
+        *argv,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        cwd=awd if os.path.isdir(awd) else None,
+        env=env,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=PARTY_GM_TIMEOUT_SECONDS)
+    except TimeoutError as e:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        raise ProtocolError("INTERNAL", "party update timed out") from e
+
+    if proc.returncode != 0:
+        err_msg = ""
+        out_text = (stdout or b"").decode("utf-8", errors="replace").strip()
+        if out_text:
+            try:
+                parsed = json.loads(out_text)
+                if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+                    err_msg = parsed["error"].strip()
+            except ValueError:
+                pass
+        if not err_msg:
+            err_lines = (stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
+            err_msg = " ".join(err_lines[-3:]).strip() or f"party update failed (exit {proc.returncode})"
+        raise ProtocolError("BAD_REQUEST", err_msg)
+
+
+def _apply_party_update_fallback(
+    staging: str,
+    party_path: str,
+    lock_path: str,
+    action: str,
+    member: str,
+    replace_member: str | None,
+    to_role: str,
+) -> dict[str, Any]:
+    """Fallback `party.update` mutator when `skills/gm/gm.py` is absent in standalone workspaces."""
+    with _with_gm_lock(lock_path):
+        data = _read_validated_party_json(staging, party_path)
+        members: dict[str, Any] = data["members"]
+        target = members.get(member)
+        if not isinstance(target, dict):
+            raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
+
+        def _other_combatants(exclude: str) -> int:
+            return sum(
+                1
+                for k, v in members.items()
+                if k != exclude and isinstance(v, dict) and v.get("role") in PARTY_COMBAT_ROLES
+            )
+
+        if action == "deploy":
+            role = target.get("role")
+            if role == "narrator":
+                raise ProtocolError("BAD_REQUEST", f"'{member}' is narrator and cannot deploy")
+            if role not in PARTY_COMBAT_ROLES:
+                if _other_combatants(member) >= PARTY_MAX_COMBATANTS:
+                    raise ProtocolError("BAD_REQUEST", f"combat party is full (max {PARTY_MAX_COMBATANTS})")
+                target["role"] = "active"
+        elif action == "bench":
+            role = target.get("role")
+            if role == "player":
+                raise ProtocolError("BAD_REQUEST", f"player '{member}' cannot be benched")
+            if role == "narrator":
+                raise ProtocolError("BAD_REQUEST", f"narrator '{member}' cannot be benched")
+            target["role"] = to_role
+        else:
+            leave_entry = members.get(str(replace_member or ""))
+            if not isinstance(leave_entry, dict):
+                raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
+            if target.get("role") not in ("reserve", "support"):
+                raise ProtocolError("BAD_REQUEST", f"'{member}' is already active or cannot be deployed")
+            leave_role = leave_entry.get("role")
+            if leave_role == "player":
+                raise ProtocolError("BAD_REQUEST", f"player '{replace_member}' cannot be swapped out")
+            if leave_role != "active":
+                raise ProtocolError("BAD_REQUEST", f"'{replace_member}' is not active and cannot be swapped out")
+            leave_entry["role"] = to_role
+            if _other_combatants(member) >= PARTY_MAX_COMBATANTS:
+                raise ProtocolError("BAD_REQUEST", f"combat party is full (max {PARTY_MAX_COMBATANTS})")
+            target["role"] = "active"
+
+        atomic_write_text(party_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        return data
 
 
 def is_human_user_message(msg: Any) -> bool:

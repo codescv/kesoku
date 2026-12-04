@@ -396,6 +396,7 @@ class AppChatbot(Chatbot):
             "mode.defaults.set": r.handle_mode_defaults_set,
             "character.list": r.handle_character_list,
             "roster.update": r.handle_roster_update,
+            "party.update": r.handle_party_update,
             "model.set": r.handle_model_set,
             "role.set": r.handle_role_set,
             "memory.list": r.handle_memory_list,
