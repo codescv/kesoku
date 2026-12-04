@@ -1611,32 +1611,33 @@ class RequestHandlers:
 
         session = await self._get_session(session_id)
         staging = os.path.join(self.app.sessions_dir, session.workspace_name)
-        if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
-            raise ProtocolError("BAD_REQUEST", "invalid session staging path")
-
         game_dir = os.path.join(staging, "game")
         party_path = os.path.join(game_dir, "party.json")
         lock_path = os.path.join(game_dir, ".gm.lock")
-        if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
-            raise ProtocolError("NOT_FOUND", "party.json not found")
-        if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
-            raise ProtocolError("BAD_REQUEST", "invalid lock path")
+        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
 
-        def _precheck() -> None:
+        def _precheck() -> tuple[bool, str | None]:
+            if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
+                raise ProtocolError("BAD_REQUEST", "invalid session staging path")
+            if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
+                raise ProtocolError("NOT_FOUND", "party.json not found")
+            if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
+                raise ProtocolError("BAD_REQUEST", "invalid lock path")
             data = _read_validated_party_json(staging, party_path)
             members: dict[str, Any] = data["members"]
             if not isinstance(members.get(member), dict):
                 raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
             if replace_member is not None and not isinstance(members.get(replace_member), dict):
                 raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
+            has_gm_script = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+            awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
+            return has_gm_script, awd_dir
 
-        await asyncio.to_thread(_precheck)
-
-        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
-        has_gm = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+        has_gm, awd_cwd = await asyncio.to_thread(_precheck)
         if has_gm:
             await _run_party_gm_command(
                 self.app.awd,
+                awd_cwd,
                 gm_py,
                 staging,
                 action,
@@ -2893,6 +2894,7 @@ def _read_validated_party_json(staging: str, party_path: str) -> dict[str, Any]:
 
 async def _run_party_gm_command(
     awd: str,
+    awd_cwd: str | None,
     gm_py: str,
     staging: str,
     action: str,
@@ -2932,7 +2934,7 @@ async def _run_party_gm_command(
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        cwd=awd if os.path.isdir(awd) else None,
+        cwd=awd_cwd,
         env=env,
     )
     try:

@@ -3291,7 +3291,9 @@ async def test_party_update_fallback_and_gm_delegation(env) -> None:
     fcntl.flock(lock_fd, fcntl.LOCK_EX)
     released = threading.Event()
     try:
-        task = asyncio.create_task(rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Support1"}))
+        task = asyncio.create_task(
+            rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Support1"})
+        )
         await asyncio.sleep(0.05)
         assert not task.done(), "party.update must wait while .gm.lock is exclusively locked"
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
