@@ -21,11 +21,13 @@ from kesoku.utils.async_fs import async_exists, async_read_text_file
 
 from .audio_pipeline import AudioPipeline
 from .tts import (
+    END_CONVERSATION_MARKER,
     EdgeTTSEngine,
     MlxQwenTTSEngine,
     SentenceChunker,
     TTSEngine,
     VoiceCueBank,
+    contains_end_marker,
     decode_audio_file_to_pcm24k,
     make_sleep_chime,
     make_wakeup_chime,
@@ -60,7 +62,7 @@ _SEARCH_TOOLS = frozenset(
 )
 
 _KWS_STOP_WORDS = ("闭嘴", "停下", "别说了", "退下", "停止播放")
-_CORE_STOP_SUBSTRINGS = ("闭嘴", "停下", "别说了", "不要说了", "别讲了", "退下", "停止播放")
+_CORE_STOP_SUBSTRINGS = ("闭嘴", "停下", "别说了", "不要说了", "别讲了", "退下", "停止播放", "结束对话")
 _STOP_COMMANDS = frozenset(
     {
         "停下",
@@ -77,6 +79,9 @@ _STOP_COMMANDS = frozenset(
         "停",
         "静音",
         "停止播放",
+        "结束",
+        "结束了",
+        "结束对话",
     }
 )
 _CLEAR_COMMANDS = frozenset(
@@ -236,6 +241,9 @@ class XiaoAiChatbot(Chatbot):
         self._turn_start_ts = 0.0
         self._vad_unmute_ts = 0.0
         self._turn_in_progress = False
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
+        self._is_continuous_followup = False
         self._suppress_until_next_user_turn = False
         self._active_turn_id: str | None = None
         self._active_turn_channel_id: str | None = None
@@ -364,6 +372,9 @@ class XiaoAiChatbot(Chatbot):
 
     async def _enter_idle(self) -> None:
         """Transition speaker to IDLE, reset pipelines, and stop recording when using local KWS."""
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
+        self._is_continuous_followup = False
         await self._set_state(SpeakerState.IDLE)
         self.pipeline.reset_kws()
         self.pipeline.reset_vad()
@@ -372,6 +383,9 @@ class XiaoAiChatbot(Chatbot):
 
     async def _on_speaker_connected(self) -> None:
         """Reset speaker audio pipeline state silently when the LX06 connects."""
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
+        self._is_continuous_followup = False
         await self._set_state(SpeakerState.IDLE, force_led=True)
         self.pipeline.reset_kws()
         self.pipeline.reset_vad()
@@ -384,6 +398,9 @@ class XiaoAiChatbot(Chatbot):
     async def _on_speaker_disconnected(self) -> None:
         """Cancel active playback when the speaker disconnects."""
         self._turn_in_progress = False
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
+        self._is_continuous_followup = False
         await self._cancel_playback()
         self._active_led = None
         self.state = SpeakerState.IDLE
@@ -443,6 +460,8 @@ class XiaoAiChatbot(Chatbot):
         self._active_stream_turn_id = None
         self._streamed_any_sentence = False
         self._turn_in_progress = False
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
         self._turn_start_ts = 0.0
         self._suppress_until_next_user_turn = suppress
         self._chunker.reset()
@@ -607,6 +626,9 @@ class XiaoAiChatbot(Chatbot):
         cue_dur = len(out_pcm) / (24000 * 2)
         logger.info(f"Playing wakeup {'cue' if using_cue else 'chime'} (role='{role}', duration={cue_dur:.2f}s)")
         self.pipeline.reset_vad()
+        self._is_continuous_followup = False
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
         self._vad_unmute_ts = time.monotonic() + cue_dur + 0.15
         await self._set_state(SpeakerState.LISTENING, force_led=True)
         wake_window = self.config.continuous_listen_sec if self.config.continuous_listen_sec > 0 else 6.0
@@ -622,8 +644,10 @@ class XiaoAiChatbot(Chatbot):
 
         # Strip leading wake word if the user spoke wake word + command in one breath
         persona_switched = False
+        explicit_wakeup = False
         for ww in self._all_wake_words:
             if cleaned.startswith(ww):
+                explicit_wakeup = True
                 mapped_role = self._wake_word_to_role.get(ww)
                 if mapped_role and mapped_role != self._active_role:
                     logger.info(
@@ -655,15 +679,21 @@ class XiaoAiChatbot(Chatbot):
         if has_active_work:
             await self._interrupt_active_turns(suppress=False)
 
+        if explicit_wakeup:
+            self._is_continuous_followup = False
+
         await self._set_state(SpeakerState.THINKING)
         self._turn_start_ts = time.monotonic()
         self._last_tool_hint_ts = 0.0
         self._chunker.reset()
         self._active_stream_turn_id = None
         self._streamed_any_sentence = False
+        self._end_turn_after_playback = False
+        self._turn_emitted_audio = False
 
         channel_id = self._active_channel_id()
         custom_prompt = await self._compile_custom_prompt()
+        self._is_continuous_followup = False
         await self._maybe_reset_idle_session(channel_id)
         dto = InboundMessageDTO(
             sender_id=SPEAKER_SENDER_ID,
@@ -729,7 +759,14 @@ class XiaoAiChatbot(Chatbot):
             "- 当前为纯语音播报场景，请用自然简洁的中文口语回复，默认控制在 1~3 句以内。\n"
             "- 不要输出 Markdown 格式符号、代码块、表格、URL 或 `[question]` / `ui` 块。\n"
             "- 如需列举内容，请用口语自然串联，不要使用编号清单。\n"
+            f"- 当用户明确表示不再需要帮助、道谢告别或结束对话（如“好的”“谢谢”“没事了”“不用了”“拜拜”等）时，"
+            f"请简短礼貌回应并在末尾加上 `{END_CONVERSATION_MARKER}`"
+            f"（如“好的，有需要再叫我。{END_CONVERSATION_MARKER}”），"
+            f"或只输出 `{END_CONVERSATION_MARKER}`；系统播报完后会立刻退回待机。\n"
+            f"- 当听到的内容明显是背景杂音、旁人交谈、电视/视频台词或无法理解的无意义片段时，"
+            f"请只输出 `{END_CONVERSATION_MARKER}`（不要附带任何解释、标点或反问），系统会立刻静音退回待机。\n"
         )
+        base_prompt = default_prompt
         if self.config.sys_prompt_file:
             sys_file = self.config.sys_prompt_file
             cfg = get_config()
@@ -739,10 +776,18 @@ class XiaoAiChatbot(Chatbot):
                 try:
                     content = await async_read_text_file(sys_file)
                     if content.strip():
-                        return content.strip()
+                        base_prompt = content.strip()
                 except Exception as e:
                     logger.warning(f"Failed to read XiaoAi sys_prompt_file '{sys_file}': {e}")
-        return default_prompt
+
+        if getattr(self, "_is_continuous_followup", False):
+            followup_hint = (
+                f"- （当前处于播报后的连续监听窗口，未再次听到唤醒词；"
+                f"若听到的内容看起来不是在对你说话，例如旁人对话、音视频播放或无意义杂音，"
+                f"请直接只输出 `{END_CONVERSATION_MARKER}` 静音结束。）"
+            )
+            return f"{base_prompt.rstrip()}\n{followup_hint}"
+        return base_prompt
 
     async def _handle_stream_update(
         self,
@@ -767,6 +812,9 @@ class XiaoAiChatbot(Chatbot):
             self._active_stream_turn_id = turn_id
             self._streamed_any_sentence = False
             self._chunker.reset()
+
+        if contains_end_marker(text):
+            self._end_turn_after_playback = True
 
         sentences = self._chunker.feed_accumulated(text)
         for sentence in sentences:
@@ -809,7 +857,7 @@ class XiaoAiChatbot(Chatbot):
                 await self._tts_queue.put((self._tts_generation, self._active_role, "", cue_pcm))
                 return
             hint = _TOOL_VOICE_HINTS.get(tool_name, _DEFAULT_TOOL_VOICE_HINT)
-            await self._enqueue_tts(hint)
+            await self._enqueue_tts(hint, mark_turn_audio=False)
         finally:
             await self._mark_delivered(message)
 
@@ -837,6 +885,8 @@ class XiaoAiChatbot(Chatbot):
                 self._turn_in_progress = False
                 if turn_id and getattr(self, "_active_turn_id", None) == turn_id:
                     self._active_turn_id = None
+                if self.state == SpeakerState.THINKING and self._is_playback_drained():
+                    await self._finish_speaking_turn()
 
     async def _enqueue_error_cue(self) -> bool:
         """Play a cached persona error cue if available, returning True when queued."""
@@ -847,6 +897,7 @@ class XiaoAiChatbot(Chatbot):
         if cue_pcm is None:
             return False
         logger.info(f"Playing error cue (role='{self._active_role}')")
+        self._turn_emitted_audio = True
         await self._tts_queue.put((self._tts_generation, self._active_role, "", cue_pcm))
         return True
 
@@ -857,6 +908,9 @@ class XiaoAiChatbot(Chatbot):
         full_text = "".join(chunks).strip()
         if not full_text:
             return
+        if contains_end_marker(full_text):
+            self._end_turn_after_playback = True
+            logger.info("XiaoAi assistant signaled [END] -> will skip continuous listening and return to IDLE")
         if full_text.startswith("⚠️") and not self._streamed_any_sentence:
             if await self._enqueue_error_cue():
                 self._active_stream_turn_id = None
@@ -881,6 +935,7 @@ class XiaoAiChatbot(Chatbot):
         try:
             pcm = await decode_audio_file_to_pcm24k(file_path)
             if pcm:
+                self._turn_emitted_audio = True
                 await self._tts_queue.put((self._tts_generation, self._active_role, "", pcm))
         except Exception as e:
             logger.warning(f"Failed to play voice segment '{file_path}' on XiaoAi: {e}")
@@ -889,9 +944,11 @@ class XiaoAiChatbot(Chatbot):
         """Ignore visual file attachments on an audio-only smart speaker."""
         logger.info(f"XiaoAi speaker skipping non-audio file attachment: {file_path}")
 
-    async def _enqueue_tts(self, text: str) -> None:
+    async def _enqueue_tts(self, text: str, *, mark_turn_audio: bool = True) -> None:
         """Push a sentence onto the async TTS synthesis/playback queue."""
         if text.strip():
+            if mark_turn_audio:
+                self._turn_emitted_audio = True
             await self._tts_queue.put((self._tts_generation, self._active_role, text.strip(), None))
 
     @staticmethod
@@ -972,13 +1029,40 @@ class XiaoAiChatbot(Chatbot):
             finally:
                 self._synth_in_flight = False
                 self._tts_queue.task_done()
+                if (
+                    self.state == SpeakerState.THINKING
+                    and not getattr(self, "_turn_in_progress", False)
+                    and self._is_playback_drained()
+                ):
+                    await self._finish_speaking_turn()
+
+    def _is_playback_drained(self) -> bool:
+        """Return True when no TTS synthesis or speaker playback is pending or active."""
+        return (
+            self._play_queue.empty()
+            and self._tts_queue.empty()
+            and not getattr(self, "_synth_in_flight", False)
+            and time.monotonic() >= getattr(self, "_play_end_ts", 0.0)
+        )
 
     async def _finish_speaking_turn(self) -> None:
-        """Transition out of SPEAKING once all queued playback has drained."""
-        if self.state != SpeakerState.SPEAKING:
+        """Transition out of SPEAKING or THINKING once all queued playback has drained."""
+        if self.state not in (SpeakerState.SPEAKING, SpeakerState.THINKING):
             return
+        if getattr(self, "_end_turn_after_playback", False):
+            self._end_turn_after_playback = False
+            self._turn_emitted_audio = False
+            logger.info("XiaoAi turn ended via [END] marker -> returning to IDLE immediately")
+            await self._enter_idle()
+            return
+        if self.state == SpeakerState.THINKING and not getattr(self, "_turn_emitted_audio", False):
+            logger.info("XiaoAi turn finished with no spoken audio -> returning to IDLE")
+            await self._enter_idle()
+            return
+        self._turn_emitted_audio = False
         if self.config.continuous_listen_sec > 0:
             self.pipeline.reset_vad()
+            self._is_continuous_followup = True
             await self._set_state(SpeakerState.LISTENING)
             self._listen_deadline = time.monotonic() + self.config.continuous_listen_sec
         else:
@@ -991,12 +1075,7 @@ class XiaoAiChatbot(Chatbot):
                 try:
                     gen, pcm = await asyncio.wait_for(self._play_queue.get(), timeout=0.15)
                 except TimeoutError:
-                    if (
-                        self._play_queue.empty()
-                        and self._tts_queue.empty()
-                        and not self._synth_in_flight
-                        and time.monotonic() >= self._play_end_ts
-                    ):
+                    if self._is_playback_drained():
                         if getattr(self, "_turn_in_progress", False):
                             await self._set_state(SpeakerState.THINKING)
                         else:
