@@ -10,11 +10,13 @@ from kesoku.gateway.chatbot.xiaoai.tts import (
     SentenceChunker,
     VoiceCueBank,
     clean_text_for_speech,
+    contains_end_marker,
     detect_tts_lang_code,
     float32_to_pcm16,
     make_wakeup_chime,
     normalize_pcm16_rms,
     split_tts_language_segments,
+    strip_end_marker,
     trim_pcm16_silence,
 )
 from kesoku.gateway.chatbot.xiaoai.ws_server import OpenXiaoAiServer, decode_a113_s32_to_s16
@@ -1374,3 +1376,205 @@ async def test_led_feedback_syncs_native_effects_with_state():
     bot.config = XiaoAiConfig(enabled=True, led_feedback=False)
     await bot._set_state(SpeakerState.LISTENING, force_led=True)
     assert shell_cmds == []
+
+
+def test_end_marker_detection_and_speech_cleaning():
+    assert contains_end_marker("[END]") is True
+    assert contains_end_marker("好的，有需要再叫我。[END]") is True
+    assert contains_end_marker("没问题 [[end]]") is True
+    assert contains_end_marker("好的【END】") is True
+    assert contains_end_marker("今天天气不错") is False
+
+    assert strip_end_marker("好的，拜拜。[END]").strip() == "好的，拜拜。"
+    assert clean_text_for_speech("[END]") == ""
+    assert clean_text_for_speech("[END]。") == ""
+    assert clean_text_for_speech("[[END]]\n") == ""
+    assert clean_text_for_speech("好的，有需要再叫我。[END]") == "好的，有需要再叫我。"
+    assert clean_text_for_speech("不客气【END】") == "不客气"
+
+    # Streaming across partial marker chunks never emits [END]
+    chunker = SentenceChunker(soft_min_chars=12)
+    assert chunker.feed_accumulated("好的，有需要再叫我。") == ["好的，有需要再叫我。"]
+    assert chunker.feed_accumulated("好的，有需要再叫我。[EN") == []
+    assert chunker.feed_accumulated("好的，有需要再叫我。[END]") == []
+    assert chunker.flush("好的，有需要再叫我。[END]") == []
+
+    # Pure [END] with trailing newline emits nothing
+    chunker.reset()
+    assert chunker.feed_accumulated("[EN") == []
+    assert chunker.feed_accumulated("[END]\n") == []
+    assert chunker.flush("[END]\n") == []
+
+
+async def test_silent_end_marker_returns_idle_without_audio():
+    from kesoku.constants import MessageRole, MessageStatus, MessageType
+    from kesoku.db import Message
+    from kesoku.gateway.chatbot.xiaoai.adapter import SpeakerState
+
+    shell_cmds: list[str] = []
+
+    async def fake_run_shell(cmd: str) -> None:
+        shell_cmds.append(cmd)
+
+    bot = _make_stub_xiaoai_bot()
+    bot.config = XiaoAiConfig(enabled=True, continuous_listen_sec=3.0, led_feedback=True)
+    bot.ws_server.run_shell = fake_run_shell
+    await bot._set_state(SpeakerState.THINKING)
+    shell_cmds.clear()
+
+    bot._turn_in_progress = True
+    bot._active_turn_channel_id = "xiaoai:default"
+    bot._active_turn_id = "turn_noise_1"
+
+    await bot._handle_stream_update("xiaoai:default", "s1", "turn_noise_1", "[END]")
+    assert bot._tts_queue.empty()
+    assert bot._end_turn_after_playback is True
+
+    final_msg = Message(
+        id="msg_noise_1",
+        session_id="s1",
+        chatbot_id="xiaoai",
+        channel_id="xiaoai:default",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="[END]",
+        parent_id="turn_noise_1",
+    )
+    await bot.handle_message(final_msg)
+
+    assert bot._tts_queue.empty()
+    assert bot._play_queue.empty()
+    assert bot._test_state.played_pcms == []
+    assert bot._turn_in_progress is False
+    assert bot.state == SpeakerState.IDLE
+    assert bot._end_turn_after_playback is False
+    assert bot._test_state.delivered == [("msg_noise_1", MessageStatus.DELIVERED)]
+    assert shell_cmds == [
+        "/bin/shut_led 1 >/dev/null 2>&1; /bin/shut_led 2 >/dev/null 2>&1; /bin/shut_led 3 >/dev/null 2>&1"
+    ]
+
+
+async def test_brief_reply_with_end_marker_skips_continuous_listening():
+    import asyncio
+
+    from kesoku.constants import MessageRole, MessageType
+    from kesoku.db import Message
+    from kesoku.gateway.chatbot.xiaoai.adapter import SpeakerState
+
+    bot = _make_stub_xiaoai_bot()
+    bot.config = XiaoAiConfig(enabled=True, continuous_listen_sec=3.0)
+    bot.state = SpeakerState.THINKING
+    bot._turn_in_progress = True
+    bot._active_turn_channel_id = "xiaoai:default"
+    bot._active_turn_id = "turn_bye_1"
+
+    # Streamed brief reply followed by [END]
+    await bot._handle_stream_update("xiaoai:default", "s1", "turn_bye_1", "好的，有需要再叫我。")
+    await bot._handle_stream_update("xiaoai:default", "s1", "turn_bye_1", "好的，有需要再叫我。[END]")
+    assert bot._tts_queue.qsize() == 1
+    gen, voice, spoken, pre_pcm = bot._tts_queue.get_nowait()
+    assert spoken == "好的，有需要再叫我。"
+    assert "[END]" not in spoken
+    bot._tts_queue.task_done()
+
+    # Simulate _play_worker playing the brief reply while final message arrives
+    worker = asyncio.create_task(bot._play_worker())
+    await bot._play_queue.put((0, b"\x00\x00" * 240))
+    await asyncio.sleep(0.05)
+    assert bot.state == SpeakerState.SPEAKING
+
+    final_msg = Message(
+        id="msg_bye_1",
+        session_id="s1",
+        chatbot_id="xiaoai",
+        channel_id="xiaoai:default",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="好的，有需要再叫我。[END]",
+        parent_id="turn_bye_1",
+    )
+    await bot.handle_message(final_msg)
+    await asyncio.sleep(0.25)
+
+    # Immediately transitioned to IDLE instead of LISTENING (skipping 3s window)
+    assert bot.state == SpeakerState.IDLE
+    assert bot._end_turn_after_playback is False
+    worker.cancel()
+    try:
+        await worker
+    except asyncio.CancelledError:
+        pass
+
+
+async def test_fast_playback_race_with_end_marker_transitions_to_idle():
+    from kesoku.constants import MessageRole, MessageType
+    from kesoku.db import Message
+    from kesoku.gateway.chatbot.xiaoai.adapter import SpeakerState
+
+    bot = _make_stub_xiaoai_bot()
+    bot.config = XiaoAiConfig(enabled=True, continuous_listen_sec=3.0)
+    # Simulate playback finishing while turn was still in progress -> back to THINKING
+    bot.state = SpeakerState.THINKING
+    bot._turn_in_progress = True
+    bot._turn_emitted_audio = True
+    bot._active_turn_channel_id = "xiaoai:default"
+    bot._active_turn_id = "turn_race_1"
+    bot._active_stream_turn_id = "turn_race_1"
+    bot._streamed_any_sentence = True
+    bot._chunker.feed_accumulated("好。")
+
+    final_msg = Message(
+        id="msg_race_1",
+        session_id="s1",
+        chatbot_id="xiaoai",
+        channel_id="xiaoai:default",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="好。[END]",
+        parent_id="turn_race_1",
+    )
+    await bot.handle_message(final_msg)
+    assert bot.state == SpeakerState.IDLE
+    assert bot._turn_in_progress is False
+    assert bot._end_turn_after_playback is False
+
+
+async def test_continuous_followup_prompt_hint_and_stop_commands():
+    from types import SimpleNamespace
+
+    from kesoku.gateway.chatbot.xiaoai.adapter import SpeakerState
+
+    bot = _make_stub_xiaoai_bot()
+    bot.config = XiaoAiConfig(enabled=True, continuous_listen_sec=3.0)
+    bot._wake_word_to_role = {"小张小张": "xiaozhang"}
+    bot._all_wake_words = ["小张小张"]
+    bot._personas = {"xiaozhang": object()}
+    bot._persona_cues["xiaozhang"] = VoiceCueBank()
+    bot.tts = SimpleNamespace(set_active_voice=lambda r: None)
+
+    # 1. Explicit wakeup -> not a continuous followup
+    await bot._handle_wakeup("小张小张")
+    assert bot._is_continuous_followup is False
+    wakeup_prompt = await bot._compile_custom_prompt()
+    assert "[END]" in wakeup_prompt
+    assert "连续监听窗口" not in wakeup_prompt
+
+    # 2. Normal turn finishes speaking -> enters LISTENING with continuous_followup=True
+    bot.state = SpeakerState.SPEAKING
+    bot._end_turn_after_playback = False
+    await bot._finish_speaking_turn()
+    assert bot.state == SpeakerState.LISTENING
+    assert bot._is_continuous_followup is True
+    followup_prompt = await bot._compile_custom_prompt()
+    assert "连续监听窗口" in followup_prompt
+    assert "[END]" in followup_prompt
+
+    # 3. Stop command matches '结束'/'结束对话'/'结束了' without false-matching normal sentences
+    assert bot._is_stop_utterance("结束") is True
+    assert bot._is_stop_utterance("结束了") is True
+    assert bot._is_stop_utterance("结束对话") is True
+    assert bot._is_stop_utterance("电影什么时候结束") is False
+    assert bot._is_stop_utterance("会议结束了吗") is False

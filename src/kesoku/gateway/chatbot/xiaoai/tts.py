@@ -24,9 +24,12 @@ _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
 _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _TAG_RE = re.compile(r"\[(file|voice|question):[^\]]+\]")
+_END_MARKER_RE = re.compile(r"(?:\[\[\s*END\s*\]\]|\[\s*END\s*\]|【\s*END\s*】)", re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r"</?[^>]+>")
 _MD_SYMBOLS_RE = re.compile(r"[*_~#>]+")
 _MULTI_SPACE_RE = re.compile(r"\s+")
+
+END_CONVERSATION_MARKER = "[END]"
 
 _HARD_BREAK_CHARS = frozenset("。！？!?；;\n")
 _SOFT_BREAK_CHARS = frozenset("，,、：:")
@@ -109,22 +112,35 @@ def split_tts_language_segments(text: str) -> list[tuple[str, str]]:
     return merged or [(cleaned, detect_tts_lang_code(cleaned))]
 
 
+def contains_end_marker(text: str) -> bool:
+    """Return True if `text` contains the end-of-conversation control marker (`[END]`)."""
+    return bool(_END_MARKER_RE.search(text))
+
+
+def strip_end_marker(text: str) -> str:
+    """Remove all end-of-conversation control markers (`[END]`) from `text`."""
+    return _END_MARKER_RE.sub("", text)
+
+
 def clean_text_for_speech(text: str) -> str:
-    """Strip Markdown, code blocks, and Kesoku media tags for natural speech output.
+    """Strip Markdown, code blocks, control markers, and Kesoku media tags for natural speech output.
 
     Args:
         text: Raw assistant response text.
 
     Returns:
-        Plain spoken-friendly text.
+        Plain spoken-friendly text, or an empty string if no speakable characters remain.
     """
     cleaned = _CODE_BLOCK_RE.sub("，代码内容请在屏幕查看。", text)
+    cleaned = _END_MARKER_RE.sub("", cleaned)
     cleaned = _TAG_RE.sub("", cleaned)
     cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
     cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
     cleaned = _HTML_TAG_RE.sub("", cleaned)
     cleaned = _MD_SYMBOLS_RE.sub("", cleaned)
     cleaned = _MULTI_SPACE_RE.sub(" ", cleaned).strip()
+    if cleaned and not _SPEAKABLE_RE.search(cleaned):
+        return ""
     return cleaned
 
 
