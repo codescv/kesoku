@@ -136,6 +136,54 @@ def test_bilingual_ruby_dict_annotates_every_occurrence_longest_first() -> None:
     assert seg["ruby"] == {"日本": "にほん", "日本語": "にほんご"}
 
 
+def test_bilingual_html_ruby_and_aozora_notation() -> None:
+    """`<ruby>漢字<rt>かな</rt></ruby>` & Aozora `｜base《rt》` fill `ruby_parts`, even on partial mismatch."""
+    seg = parse_bilingual_block_body(
+        "ja: ちょっと、山の上は寒い\n"
+        "ruby: ちょっと、<ruby>山<rt>やま</rt></ruby>の"
+        "<ruby>上<rp>(</rp><rt>うえ</rt><rp>)</rp></ruby>は<ruby>寒<rt>さむ</rt></ruby>い\n"
+    )
+    assert seg is not None
+    assert seg["ja_plain"] == "ちょっと、山の上は寒い"
+    assert seg["ruby_parts"] == [
+        {"base": "ちょっと、"},
+        {"base": "山", "rt": "やま"},
+        {"base": "の"},
+        {"base": "上", "rt": "うえ"},
+        {"base": "は"},
+        {"base": "寒", "rt": "さむ"},
+        {"base": "い"},
+    ]
+
+    mismatch = parse_bilingual_block_body(
+        "ja: 暖かい……シャオジャン、足、冷たい？\n"
+        "ruby: <ruby>暖<rt>あたた</rt></ruby>かい……<ruby>小張<rt>シャオジャン</rt></ruby>、"
+        "<ruby>足<rt>あし</rt></ruby>、<ruby>冷<rt>つめ</rt></ruby>たい？\n"
+    )
+    assert mismatch is not None
+    assert mismatch["ja_plain"] == "暖かい……シャオジャン、足、冷たい？"
+    assert mismatch["ruby_parts"] == [
+        {"base": "暖", "rt": "あたた"},
+        {"base": "かい……シャオジャン、"},
+        {"base": "足", "rt": "あし"},
+        {"base": "、"},
+        {"base": "冷", "rt": "つめ"},
+        {"base": "たい？"},
+    ]
+
+    in_ja = parse_bilingual_block_body("ja: <ruby>今日<rt>きょう</rt></ruby>は｜飛鳥《あすか》と出(で)かける\n")
+    assert in_ja is not None
+    assert in_ja["ja_plain"] == "今日は飛鳥と出かける"
+    assert in_ja["ruby_parts"] == [
+        {"base": "今日", "rt": "きょう"},
+        {"base": "は"},
+        {"base": "飛鳥", "rt": "あすか"},
+        {"base": "と"},
+        {"base": "出", "rt": "で"},
+        {"base": "かける"},
+    ]
+
+
 def test_bilingual_ja_html_escapes_markup() -> None:
     """ja_html only contains <ruby>/<rt> markup; everything else, including readings, is escaped."""
     body = "ja: '<script>alert(1)</script>&{\"x\"|<b>}'\n"

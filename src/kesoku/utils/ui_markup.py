@@ -681,10 +681,18 @@ CARD_KIND_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MEDIA_TAG_RE = re.compile(r"^\s*\[(?P<kind>file|voice):\s*(?P<path>[^\]]+?)\s*\]\s*$")
 # Inline ruby notations: `漢字(かな)` / `漢字（かな）` (base = preceding kanji run) and `{base|reading}`.
 _KANJI_CLASS = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3005\u3006\u30f6\u30f5"
+_STRAY_RUBY_RP_RE = re.compile(r"<rp>[^<]*</rp>", re.IGNORECASE)
+_STRAY_RUBY_TAG_RE = re.compile(r"</?(?:ruby|rt|rp|rb)\b[^>]*>", re.IGNORECASE)
+_RUBY_KANA = rf"[{_KANA}ー・\uFF66-\uFF9F\t ]"
 _INLINE_RUBY_RE = re.compile(
     r"\{(?P<b1>[^{}|\n]+)\|(?P<r1>[^{}|\n]+)\}"
-    rf"|(?P<b3>[{_KANJI_CLASS}]+(?P<oku>[\u3041-\u3096]{{1,3}}))[(（](?P<r3>[\u3040-\u309f\u30a0-\u30ffー・\s]+?(?P=oku))[)）]"
-    rf"|(?P<b2>[{_KANJI_CLASS}]+(?:[\u3041-\u3096]{{1,2}}[{_KANJI_CLASS}]+)*)[(（](?P<r2>[\u3040-\u309f\u30a0-\u30ffー・\s]+)[)）]"
+    rf"|(?P<b3>[{_KANJI_CLASS}]+(?P<oku>[\u3041-\u3096]{{1,3}}))[(（](?P<r3>{_RUBY_KANA}+?(?P=oku))[)）]"
+    rf"|(?P<b2>[{_KANJI_CLASS}]+(?:[\u3041-\u3096]{{1,2}}[{_KANJI_CLASS}]+)*)[(（](?P<r2>{_RUBY_KANA}+)[)）]"
+    r"|<ruby>\s*(?P<b4>[^<>]+?)\s*(?:<rp>[^<]*</rp>\s*)?<rt>\s*(?P<r4>[^<>]*?)\s*</rt>"
+    r"\s*(?:<rp>[^<]*</rp>\s*)?</ruby>"
+    rf"|[｜|](?P<b5>[^｜|《》()（）\n]+?)《(?P<r5>{_RUBY_KANA}+)》"
+    rf"|(?P<b6>[{_KANJI_CLASS}]+)《(?P<r6>{_RUBY_KANA}+)》",
+    re.IGNORECASE,
 )
 CARD_FALLBACK_MAX_LINES = 12
 CARD_FALLBACK_VALUE_MAX_CHARS = 200
@@ -697,19 +705,52 @@ def _html_escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
+def _strip_stray_ruby_tags(text: str) -> str:
+    """Drop stray/unclosed ruby/rt/rp/rb tags from plain runs without altering other markup."""
+    if not text or "<" not in text:
+        return text
+    cleaned = _STRAY_RUBY_RP_RE.sub("", text)
+    return _STRAY_RUBY_TAG_RE.sub("", cleaned)
+
+
 def _parts_from_inline(text: str) -> list[dict[str, str]]:
     """Split inline ruby notation into `[{base, rt?}]` parts (plain runs have no `rt`)."""
     parts: list[dict[str, str]] = []
     last = 0
     for m in _INLINE_RUBY_RE.finditer(text):
         if m.start() > last:
-            parts.append({"base": text[last : m.start()]})
-        base = m.group("b1") or m.group("b3") or m.group("b2")
-        rt = m.group("r1") or m.group("r3") or m.group("r2")
-        parts.append({"base": base, "rt": rt.strip()})
+            plain = _strip_stray_ruby_tags(text[last : m.start()])
+            if plain:
+                parts.append({"base": plain})
+        base = (
+            m.group("b1")
+            or m.group("b3")
+            or m.group("b2")
+            or m.group("b4")
+            or m.group("b5")
+            or m.group("b6")
+            or ""
+        )
+        if m.group("b4") is not None or m.group("b5") is not None or m.group("b6") is not None:
+            base = base.strip()
+        rt = (
+            m.group("r1")
+            or m.group("r3")
+            or m.group("r2")
+            or m.group("r4")
+            or m.group("r5")
+            or m.group("r6")
+            or ""
+        ).strip()
+        if rt:
+            parts.append({"base": base, "rt": rt})
+        elif base:
+            parts.append({"base": base})
         last = m.end()
     if last < len(text):
-        parts.append({"base": text[last:]})
+        tail = _strip_stray_ruby_tags(text[last:])
+        if tail:
+            parts.append({"base": tail})
     return parts
 
 
