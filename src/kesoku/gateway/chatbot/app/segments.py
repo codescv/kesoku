@@ -639,6 +639,33 @@ def user_attachments(msg: Message) -> list[dict[str, Any]]:
     return out
 
 
+def extract_user_pick_fields(meta: dict[str, Any]) -> dict[str, Any]:
+    """Extract optional `picked_choices` and `reply_to_question` wire fields from user message metadata.
+
+    Args:
+        meta: Stored or live user message metadata dictionary.
+
+    Returns:
+        Dict containing `"picked_choices"` when `meta["ui_pick"]["choices"]` is a non-empty list
+        and `"reply_to_question"` when a non-empty question message id is present.
+    """
+    fields: dict[str, Any] = {}
+    ui_pick = meta.get("ui_pick")
+    qid: Any = None
+    if isinstance(ui_pick, dict):
+        choices = ui_pick.get("choices")
+        if isinstance(choices, list) and choices:
+            cleaned = [str(c) for c in choices if str(c).strip()]
+            if cleaned:
+                fields["picked_choices"] = cleaned
+        qid = ui_pick.get("question_message_id")
+    if not (isinstance(qid, str) and qid.strip()):
+        qid = meta.get("reply_to_question")
+    if isinstance(qid, str) and qid.strip():
+        fields["reply_to_question"] = qid.strip()
+    return fields
+
+
 def message_to_record(
     msg: Message,
     app_chatbot_id: str,
@@ -675,6 +702,7 @@ def message_to_record(
             record["client_msg_id"] = meta["client_msg_id"]
         if isinstance(meta.get("app_seq"), int):
             record["seq"] = meta["app_seq"]
+        record.update(extract_user_pick_fields(meta))
         return record
     segments, _ = to_wire_segments(
         parse_message_content(msg.content or "", rich_blocks=True),

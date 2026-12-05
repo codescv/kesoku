@@ -41,7 +41,13 @@ from kesoku.gateway.chatbot.app.protocol import (
     make_error,
     reply_type_for,
 )
-from kesoku.gateway.chatbot.app.segments import MediaJob, media_file_rev, new_placeholder_id, to_wire_segments
+from kesoku.gateway.chatbot.app.segments import (
+    MediaJob,
+    extract_user_pick_fields,
+    media_file_rev,
+    new_placeholder_id,
+    to_wire_segments,
+)
 from kesoku.gateway.chatbot.app.state_watcher import StateWatcher
 from kesoku.gateway.chatbot.base import (
     Chatbot,
@@ -611,6 +617,7 @@ class AppChatbot(Chatbot):
                         if llm_text.strip()
                         else TRANSLATOR_PURE_AUDIO_PROMPT
                     )
+            pending_events = await asyncio.to_thread(self.sync_db.pop_pending_session_events, session_id)
             metadata: dict[str, Any] = {
                 **(extra_metadata or {}),
                 "client_msg_id": client_msg_id,
@@ -619,6 +626,8 @@ class AppChatbot(Chatbot):
                 "display_text": text,
                 "attachments": [a.model_dump() | {"object": o, "bytes": n} for a, o, n in saved],
             }
+            if pending_events:
+                metadata["client_events"] = pending_events
             eff_override = llm_override if llm_override is not None else prefs.get("llm_override")
             if eff_override:
                 metadata["llm_override"] = eff_override
@@ -652,20 +661,22 @@ class AppChatbot(Chatbot):
                 status=MessageStatus.PENDING_AGENT,
                 metadata=metadata,
             )
+            user_event_payload: dict[str, Any] = {
+                "message_id": msg.id,
+                "client_msg_id": client_msg_id,
+                "text": text,
+                "attachments": [
+                    {"ref": a.path, "mime": a.mime_type, "filename": a.filename, "object": o, "bytes": n}
+                    for a, o, n in saved
+                ],
+                "ts": msg.timestamp,
+                "sender": {"kind": "user", "id": device_id, "name": sender_name, "device_id": device_id},
+            }
+            user_event_payload.update(extract_user_pick_fields(metadata))
             seq = await self.emit_session_event(
                 session_id,
                 "message.user",
-                {
-                    "message_id": msg.id,
-                    "client_msg_id": client_msg_id,
-                    "text": text,
-                    "attachments": [
-                        {"ref": a.path, "mime": a.mime_type, "filename": a.filename, "object": o, "bytes": n}
-                        for a, o, n in saved
-                    ],
-                    "ts": msg.timestamp,
-                    "sender": {"kind": "user", "id": device_id, "name": sender_name, "device_id": device_id},
-                },
+                user_event_payload,
             )
             msg.metadata["app_seq"] = seq
             # Register the turn as in-flight right away so every device (and snapshots / resumes) can show a

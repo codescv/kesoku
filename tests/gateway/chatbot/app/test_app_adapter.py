@@ -13,6 +13,7 @@ import pytest
 import kesoku.config
 import kesoku.gateway.chatbot.app.commands as commands_mod
 import kesoku.gateway.chatbot.app.media as media_mod
+from kesoku.agent.history import prepare_history_for_llm
 from kesoku.agent.turn_executor import TurnExecutor
 from kesoku.config import AppConfig, AppModeConfig, KesokuConfig, WorkspaceConfig
 from kesoku.constants import MessageRole, MessageStatus, MessageType
@@ -4124,3 +4125,246 @@ async def test_media_rev_omitted_when_file_mutated_mid_upload(env, monkeypatch) 
     ready = [e for e in link.of_type("media.ready") if e["payload"].get("placeholder_id") == "ph_race"][-1]
     assert "rev" not in ready["payload"]
     assert ready["payload"].get("rev") != media_file_rev(str(f_live))
+
+
+async def test_message_send_picked_choices_persistence_broadcast_history_and_validation(env) -> None:
+    """`message.send` validates `picked_choices`, persists `ui_pick`, and emits it live and in history."""
+    sid = await create_session(env)
+
+    # 1. Valid `reply_to_question` + `picked_choices` (whitespace trimmed) persists `ui_pick` and emits on wire.
+    ack = await rpc(
+        env,
+        "message.send",
+        {
+            "session_id": sid,
+            "client_msg_id": "pick-send-1",
+            "text": "选择：选项A；选项B\n\n附言",
+            "reply_to_question": "q-msg-42",
+            "picked_choices": ["  选项A  ", "选项B"],
+        },
+    )
+    assert ack["type"] == "message.ack", ack
+    msg_id = ack["payload"]["message_id"]
+
+    stored = await env["gw"].db.get_message(msg_id)
+    assert stored is not None
+    assert stored.metadata["reply_to_question"] == "q-msg-42"
+    assert stored.metadata["ui_pick"] == {"question_message_id": "q-msg-42", "choices": ["选项A", "选项B"]}
+
+    user_evt = [e for e in env["link"].of_type("message.user") if e["payload"].get("message_id") == msg_id][-1]
+    assert user_evt["payload"]["picked_choices"] == ["选项A", "选项B"]
+    assert user_evt["payload"]["reply_to_question"] == "q-msg-42"
+
+    hist = await rpc(env, "history.page", {"session_id": sid, "limit": 20})
+    assert hist["type"] == "history.page.result"
+    rec = next(m for m in hist["payload"]["messages"] if m["message_id"] == msg_id)
+    assert rec["picked_choices"] == ["选项A", "选项B"]
+    assert rec["reply_to_question"] == "q-msg-42"
+
+    snap = await rpc(env, "session.open", {"session_id": sid})
+    snap_rec = next(m for m in snap["payload"]["last_messages"] if m["message_id"] == msg_id)
+    assert snap_rec["picked_choices"] == ["选项A", "选项B"]
+    assert snap_rec["reply_to_question"] == "q-msg-42"
+
+    # 2. `ui.pick` also emits `picked_choices` & `reply_to_question` in live `message.user` and history.
+    pick_ack = await rpc(
+        env,
+        "ui.pick",
+        {"session_id": sid, "question_message_id": "q-msg-99", "choices": ["甲", "乙"]},
+    )
+    assert pick_ack["type"] == "message.ack"
+    pick_id = pick_ack["payload"]["message_id"]
+    pick_evt = [e for e in env["link"].of_type("message.user") if e["payload"].get("message_id") == pick_id][-1]
+    assert pick_evt["payload"]["picked_choices"] == ["甲", "乙"]
+    assert pick_evt["payload"]["reply_to_question"] == "q-msg-99"
+
+    # 3. `picked_choices` without non-empty `reply_to_question` does NOT write `ui_pick`.
+    no_qid_ack = await rpc(
+        env,
+        "message.send",
+        {"session_id": sid, "client_msg_id": "pick-send-no-qid", "text": "hello", "picked_choices": ["A"]},
+    )
+    assert no_qid_ack["type"] == "message.ack"
+    no_qid_msg = await env["gw"].db.get_message(no_qid_ack["payload"]["message_id"])
+    assert no_qid_msg is not None and "ui_pick" not in no_qid_msg.metadata
+    no_qid_evt = [
+        e for e in env["link"].of_type("message.user") if e["payload"].get("message_id") == no_qid_msg.id
+    ][-1]
+    assert "picked_choices" not in no_qid_evt["payload"]
+
+    # 4. Invalid `picked_choices` rejected with BAD_REQUEST (even without `reply_to_question`).
+    for idx, bad_choices in enumerate(
+        (
+            [],
+            "not-a-list",
+            [123],
+            ["   "],
+            ["a" * 501],
+            [f"opt-{i}" for i in range(21)],
+        )
+    ):
+        err = await rpc(
+            env,
+            "message.send",
+            {
+                "session_id": sid,
+                "client_msg_id": f"pick-bad-{idx}",
+                "text": "hello",
+                "reply_to_question": "q-1",
+                "picked_choices": bad_choices,
+            },
+        )
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_choices
+        assert "picked_choices must be a non-empty list of strings" in err["payload"]["message"]
+
+
+async def test_party_update_pending_events_drain_and_delivery_report(env) -> None:
+    """Non-noop `party.update` queues pending events, drains once into `client_events`, and renders report."""
+    tmp = env["tmp"]
+    db: DatabaseManager = env["bot"].sync_db
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    (staging / "game" / "party.json").write_text(
+        json.dumps(
+            {
+                "members": {
+                    "Lead": {"name": "Lead", "role": "player"},
+                    "Ally1": {"name": "Ally1", "role": "active"},
+                    "Ally2": {"name": "Ally2", "role": "active"},
+                    "Reserve1": {"name": "Reserve1", "role": "reserve"},
+                    "Support<1>\nX": {"name": "Support<1>\nX", "role": "support"},
+                },
+                "enemies": {},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. deploy -> queued
+    r_dep = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Reserve1"})
+    assert r_dep["type"] == "party.update.result"
+    # 2. idempotent no-op deploy -> NOT queued
+    r_noop = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Ally1"})
+    assert r_noop["type"] == "party.update.result"
+    # 3. swap -> queued (with sanitized member name)
+    r_swap = await rpc(
+        env,
+        "party.update",
+        {
+            "session_id": sid,
+            "action": "swap",
+            "member": "Support<1>\nX",
+            "replace_member": "Ally2",
+            "to_role": "support",
+        },
+    )
+    assert r_swap["type"] == "party.update.result"
+    # 4. bench -> queued
+    r_bench = await rpc(env, "party.update", {"session_id": sid, "action": "bench", "member": "Reserve1"})
+    assert r_bench["type"] == "party.update.result"
+    # 5. idempotent no-op bench -> NOT queued
+    r_bench_noop = await rpc(env, "party.update", {"session_id": sid, "action": "bench", "member": "Reserve1"})
+    assert r_bench_noop["type"] == "party.update.result"
+
+    prefs_before = db.get_app_session_prefs(sid)
+    assert prefs_before is not None
+    queued = prefs_before["pending_events"]
+    assert isinstance(queued, list) and len(queued) == 3
+    assert [e["kind"] for e in queued] == ["party.update", "party.update", "party.update"]
+    assert queued[0]["summary"] == "party.update: deployed Reserve1 (active)"
+    assert queued[1]["summary"] == "party.update: swapped Support＜1＞ X (active) in for Ally2 (support)"
+    assert queued[2]["summary"] == "party.update: benched Reserve1 (reserve)"
+
+    # 6. Next `message.send` drains pending_events ONCE without touching display_text or bubble text.
+    ack1 = await rpc(
+        env,
+        "message.send",
+        {"session_id": sid, "client_msg_id": "pu-msg-1", "text": "继续探索"},
+    )
+    assert ack1["type"] == "message.ack"
+    msg1 = await env["gw"].db.get_message(ack1["payload"]["message_id"])
+    assert msg1 is not None
+    assert msg1.content == "继续探索"
+    assert msg1.metadata["display_text"] == "继续探索"
+    assert len(msg1.metadata["client_events"]) == 3
+    assert db.get_app_session_prefs(sid)["pending_events"] is None
+
+    # Bubble text in live event and history.page stays completely clean.
+    evt1 = [e for e in env["link"].of_type("message.user") if e["payload"].get("message_id") == msg1.id][-1]
+    assert evt1["payload"]["text"] == "继续探索"
+    hist = await rpc(env, "history.page", {"session_id": sid, "limit": 20})
+    rec1 = next(m for m in hist["payload"]["messages"] if m["message_id"] == msg1.id)
+    assert rec1["text"] == "继续探索"
+
+    # 7. `prepare_history_for_llm` renders `<delivery_report>` from `metadata["client_events"]`.
+    prepared = prepare_history_for_llm([msg1])
+    assert len(prepared) == 1
+    assert (
+        "<delivery_report>client state updates before this message: "
+        "party.update: deployed Reserve1 (active); "
+        "party.update: swapped Support＜1＞ X (active) in for Ally2 (support); "
+        "party.update: benched Reserve1 (reserve)</delivery_report>"
+    ) in prepared[0].content
+    assert "继续探索" in prepared[0].content
+
+    # 8. Subsequent `message.send` has NO `client_events` (drained once).
+    ack2 = await rpc(
+        env,
+        "message.send",
+        {"session_id": sid, "client_msg_id": "pu-msg-2", "text": "第二句"},
+    )
+    msg2 = await env["gw"].db.get_message(ack2["payload"]["message_id"])
+    assert msg2 is not None and "client_events" not in msg2.metadata
+
+    # 9. `party.update` followed by `ui.pick` also drains into `ui.pick` message's `metadata["client_events"]`.
+    r_dep2 = await rpc(env, "party.update", {"session_id": sid, "action": "deploy", "member": "Reserve1"})
+    assert r_dep2["type"] == "party.update.result"
+    pick_ack = await rpc(
+        env,
+        "ui.pick",
+        {"session_id": sid, "question_message_id": "q-after-party", "choices": ["出发"]},
+    )
+    assert pick_ack["type"] == "message.ack"
+    pick_msg = await env["gw"].db.get_message(pick_ack["payload"]["message_id"])
+    assert pick_msg is not None
+    assert pick_msg.metadata["display_text"] == "出发"
+    assert [e["summary"] for e in pick_msg.metadata["client_events"]] == ["party.update: deployed Reserve1 (active)"]
+    assert db.get_app_session_prefs(sid)["pending_events"] is None
+
+    # 10. `append_pending_session_event` respects `max_events` FIFO cap and `pop` clears atomically.
+    for i in range(5):
+        db.append_pending_session_event(sid, {"kind": "test", "summary": f"ev-{i}", "ts": float(i)}, max_events=3)
+    popped = db.pop_pending_session_events(sid)
+    assert [e["summary"] for e in popped] == ["ev-2", "ev-3", "ev-4"]
+    assert db.pop_pending_session_events(sid) == []
+
+
+def test_app_session_prefs_pending_events_idempotent_migration(tmp_path) -> None:
+    """Legacy DB missing `pending_events` column on `app_session_prefs` migrates cleanly and idempotently."""
+    db_path = str(tmp_path / "legacy_prefs.db")
+    db = DatabaseManager(db_path)
+    db.init_tables()
+    with db.connection_provider.connection() as conn:
+        with conn:
+            conn.execute("DROP TABLE app_session_prefs")
+            conn.execute(
+                """
+                CREATE TABLE app_session_prefs (
+                    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                    llm_override TEXT,
+                    mode_prefs TEXT,
+                    origin_channel TEXT,
+                    created_by_device TEXT,
+                    updated_at REAL NOT NULL
+                )
+                """
+            )
+    # Re-running init_tables must add both pending_mode and pending_events without error.
+    db.init_tables()
+    db.init_tables()
+    with db.connection_provider.connection() as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(app_session_prefs)").fetchall()}
+    assert "pending_mode" in cols
+    assert "pending_events" in cols
