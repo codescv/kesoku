@@ -208,6 +208,34 @@ def _is_thinking_unsupported_error(err: BaseException) -> bool:
     return "thinking" in msg and any(k in msg for k in ("400", "invalid", "not supported", "unsupported", "budget"))
 
 
+def _validate_choices_list(raw: Any, field_name: str) -> list[str]:
+    """Validate a non-empty list of 1..20 choice strings (each non-empty and <= 500 chars after stripping).
+
+    Args:
+        raw: Untrusted payload field value.
+        field_name: Field name used in the `ProtocolError` message.
+
+    Returns:
+        List of stripped choice strings.
+    """
+    if not isinstance(raw, list) or not raw or len(raw) > 20:
+        raise ProtocolError("BAD_REQUEST", f"{field_name} must be a non-empty list of strings")
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ProtocolError("BAD_REQUEST", f"{field_name} must be a non-empty list of strings")
+        stripped = item.strip()
+        if not stripped or len(stripped) > 500:
+            raise ProtocolError("BAD_REQUEST", f"{field_name} must be a non-empty list of strings")
+        cleaned.append(stripped)
+    return cleaned
+
+
+def _sanitize_event_label(value: str) -> str:
+    """Collapse CR/LF and neutralize angle brackets in a pending client-event label."""
+    return re.sub(r"[\r\n]+", " ", value).replace("<", "＜").replace(">", "＞").strip()
+
+
 class RequestHandlers:
     """Core request handlers bound to an `AppChatbot`."""
 
@@ -736,7 +764,7 @@ class RequestHandlers:
 
     # ------------------------------------------------------------------ messages & turns
     async def handle_message_send(self, ctx: RequestContext, payload: dict[str, Any]) -> Reply:
-        """`message.send{client_msg_id, session_id, text, attachments, llm_override?, reply_to_question?}`."""
+        """Handle `message.send` with optional `llm_override`, `reply_to_question`, and `picked_choices`."""
         session_id = require_session_id(payload)
         client_msg_id = require_str(payload, "client_msg_id", max_len=64)
         text = payload.get("text", "")
@@ -750,9 +778,17 @@ class RequestHandlers:
         llm_override = payload.get("llm_override")
         if llm_override is not None and validate_llm_override(llm_override, self.app.app_config.allowed_models) is None:
             raise ProtocolError("BAD_REQUEST", "llm_override is invalid or not in allowed_models")
+        raw_picked = payload.get("picked_choices")
+        cleaned_choices: list[str] | None = None
+        if raw_picked is not None:
+            cleaned_choices = _validate_choices_list(raw_picked, "picked_choices")
         extra: dict[str, Any] = {}
-        if isinstance(payload.get("reply_to_question"), str):
-            extra["reply_to_question"] = payload["reply_to_question"][:64]
+        raw_rtq = payload.get("reply_to_question")
+        qid = raw_rtq.strip()[:64] if isinstance(raw_rtq, str) else ""
+        if qid:
+            extra["reply_to_question"] = qid
+            if cleaned_choices:
+                extra["ui_pick"] = {"question_message_id": qid, "choices": cleaned_choices}
         result = await self.app.ingest_app_message(
             session_id=session_id,
             device_id=ctx.device_id,
@@ -768,15 +804,8 @@ class RequestHandlers:
         """`ui.pick{session_id, question_message_id, choices}` == sending the formatted selection text."""
         session_id = require_session_id(payload)
         qid = require_str(payload, "question_message_id", max_len=64)
-        choices = payload.get("choices")
-        if (
-            not isinstance(choices, list)
-            or not choices
-            or len(choices) > 20
-            or not all(isinstance(c, str) and c.strip() and len(c) <= 500 for c in choices)
-        ):
-            raise ProtocolError("BAD_REQUEST", "choices must be a non-empty list of strings")
-        text = choices[0].strip() if len(choices) == 1 else format_multi_selection([c.strip() for c in choices])
+        cleaned_choices = _validate_choices_list(payload.get("choices"), "choices")
+        text = cleaned_choices[0] if len(cleaned_choices) == 1 else format_multi_selection(cleaned_choices)
         result = await self.app.ingest_app_message(
             session_id=session_id,
             device_id=ctx.device_id,
@@ -784,7 +813,7 @@ class RequestHandlers:
             text=text,
             attachments=[],
             llm_override=None,
-            extra_metadata={"ui_pick": {"question_message_id": qid, "choices": choices}},
+            extra_metadata={"ui_pick": {"question_message_id": qid, "choices": cleaned_choices}},
         )
         return Reply("message.ack", result, session_id=session_id)
 
@@ -1616,7 +1645,7 @@ class RequestHandlers:
         lock_path = os.path.join(game_dir, ".gm.lock")
         gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
 
-        def _precheck() -> tuple[bool, str | None]:
+        def _precheck() -> tuple[bool, str | None, dict[str, Any]]:
             if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
                 raise ProtocolError("BAD_REQUEST", "invalid session staging path")
             if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
@@ -1629,11 +1658,12 @@ class RequestHandlers:
                 raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
             if replace_member is not None and not isinstance(members.get(replace_member), dict):
                 raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
+            before_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
             has_gm_script = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
             awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
-            return has_gm_script, awd_dir
+            return has_gm_script, awd_dir, before_roles
 
-        has_gm, awd_cwd = await asyncio.to_thread(_precheck)
+        has_gm, awd_cwd, before_roles = await asyncio.to_thread(_precheck)
         if has_gm:
             await _run_party_gm_command(
                 self.app.awd,
@@ -1660,6 +1690,21 @@ class RequestHandlers:
 
         await self.app.state_watcher.scan(session_id)
         members = updated_data["members"]
+        after_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
+        if before_roles != after_roles:
+            safe_member = _sanitize_event_label(member)
+            if action == "swap":
+                safe_replace = _sanitize_event_label(replace_member or "")
+                summary = f"party.update: swapped {safe_member} (active) in for {safe_replace} ({to_role})"
+            elif action == "deploy":
+                summary = f"party.update: deployed {safe_member} (active)"
+            else:
+                summary = f"party.update: benched {safe_member} ({to_role})"
+            await asyncio.to_thread(
+                self.db.append_pending_session_event,
+                session_id,
+                {"kind": "party.update", "summary": summary, "ts": time.time()},
+            )
         active_party = [
             str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") in PARTY_COMBAT_ROLES
         ]

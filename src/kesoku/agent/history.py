@@ -253,6 +253,44 @@ def failed_deferred_report(turn: list[Message]) -> str:
     return f"<delivery_report>previous reply attachments NOT delivered: {'; '.join(items)}</delivery_report>"
 
 
+def client_events_report(turn: list[Message]) -> str:
+    """Build a user-side ``<delivery_report>`` listing client state updates recorded on a turn.
+
+    Inspects USER messages in ``turn`` and collects every non-empty ``summary`` from
+    ``metadata['client_events']`` in order, folding newlines and neutralizing angle brackets
+    so event payloads cannot inject XML tags.
+
+    Args:
+        turn: Logical turn message list.
+
+    Returns:
+        A single ``<delivery_report>...</delivery_report>`` element if any client events were
+        recorded, otherwise an empty string.
+    """
+    items: list[str] = []
+    for m in turn:
+        if m.role != MessageRole.USER:
+            continue
+        metadata = m.metadata if isinstance(m.metadata, dict) else None
+        if not metadata:
+            continue
+        events = metadata.get("client_events")
+        if not isinstance(events, list):
+            continue
+        for entry in events:
+            if not isinstance(entry, dict):
+                continue
+            raw_summary = entry.get("summary")
+            if not isinstance(raw_summary, str):
+                continue
+            cleaned = re.sub(r"[\r\n]+", " ", raw_summary).replace("<", "＜").replace(">", "＞").strip()
+            if cleaned:
+                items.append(cleaned)
+    if not items:
+        return ""
+    return f"<delivery_report>client state updates before this message: {'; '.join(items)}</delivery_report>"
+
+
 def _insert_delivery_report_into_current_message(content: str, report: str) -> str:
     """Insert ``report`` immediately after the last ``<current_message ...>`` opening tag.
 
@@ -439,10 +477,13 @@ def prepare_history_for_llm(
                 clean_turn.append(m)
             cleaned_turns.append(clean_turn)
 
-    # 3. Flatten turns and add user headers (plus previous-turn deferred delivery reports on the first USER message).
+    # 3. Flatten turns and add user headers (plus previous-turn deferred delivery reports and current-turn
+    # client state update reports on the first USER message).
     final_history = []
     for turn_idx, turn in enumerate(cleaned_turns):
-        pending_report = turn_delivery_reports[turn_idx - 1] if turn_idx > 0 else ""
+        prev_deferred = turn_delivery_reports[turn_idx - 1] if turn_idx > 0 else ""
+        curr_events = client_events_report(turn)
+        pending_report = "\n".join(part for part in (prev_deferred, curr_events) if part)
         report_injected = False
         for m in turn:
             if m.role == MessageRole.USER:

@@ -81,6 +81,7 @@ _V4_STATEMENTS: tuple[tuple[str, str], ...] = (
             llm_override TEXT,
             mode_prefs TEXT,
             pending_mode TEXT,
+            pending_events TEXT,
             origin_channel TEXT,
             created_by_device TEXT,
             updated_at REAL NOT NULL
@@ -223,8 +224,11 @@ class AppTablesMixin:
             if "pending_mode" not in cols:
                 with conn:
                     conn.execute("ALTER TABLE app_session_prefs ADD COLUMN pending_mode TEXT")
+            if "pending_events" not in cols:
+                with conn:
+                    conn.execute("ALTER TABLE app_session_prefs ADD COLUMN pending_events TEXT")
         except Exception as e:
-            logger.warning(f"Failed adding pending_mode column to app_session_prefs: {e}")
+            logger.warning(f"Failed adding migration columns to app_session_prefs: {e}")
         if ok:
             try:
                 current = int(conn.execute("PRAGMA user_version").fetchone()[0])
@@ -618,6 +622,7 @@ class AppTablesMixin:
             "llm_override": _loads(row["llm_override"]),
             "mode_prefs": _loads(row["mode_prefs"]),
             "pending_mode": row["pending_mode"] if "pending_mode" in row.keys() else None,
+            "pending_events": _loads(row["pending_events"]) if "pending_events" in row.keys() else None,
             "origin_channel": row["origin_channel"],
             "created_by_device": row["created_by_device"],
             "updated_at": float(row["updated_at"]),
@@ -649,6 +654,80 @@ class AppTablesMixin:
                         f"UPDATE app_session_prefs SET {key} = ?, updated_at = ? WHERE session_id = ?",
                         (value, now, session_id),
                     )
+
+    def append_pending_session_event(
+        self, session_id: str, event: dict[str, Any], *, max_events: int = 10
+    ) -> None:
+        """Atomically append a pending client state event to `app_session_prefs.pending_events`.
+
+        Args:
+            session_id: Target session identifier.
+            event: JSON-serializable event dictionary (e.g. `{kind, summary, ts}`).
+            max_events: Maximum number of queued events retained per session (oldest dropped first).
+        """
+        now = time.time()
+        cap = max(1, int(max_events))
+        with self.connection_provider.connection() as conn:
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT OR IGNORE INTO app_session_prefs (session_id, updated_at) VALUES (?, ?)",
+                    (session_id, now),
+                )
+                row = conn.execute(
+                    "SELECT pending_events FROM app_session_prefs WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                existing = _loads(row["pending_events"], []) if row else []
+                events = [dict(e) for e in existing if isinstance(e, dict)] if isinstance(existing, list) else []
+                events.append(dict(event))
+                if len(events) > cap:
+                    events = events[-cap:]
+                conn.execute(
+                    "UPDATE app_session_prefs SET pending_events = ?, updated_at = ? WHERE session_id = ?",
+                    (_json_or_none(events), now, session_id),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def pop_pending_session_events(self, session_id: str) -> list[dict[str, Any]]:
+        """Atomically read and clear all pending client state events for `session_id`.
+
+        Args:
+            session_id: Target session identifier.
+
+        Returns:
+            List of queued event dicts in FIFO order (empty list when none were pending).
+        """
+        now = time.time()
+        with self.connection_provider.connection() as conn:
+            conn.isolation_level = None
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT pending_events FROM app_session_prefs WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+                raw = row["pending_events"] if row else None
+                if raw is None or raw == "":
+                    conn.execute("COMMIT")
+                    return []
+                parsed = _loads(raw, [])
+                events = [dict(e) for e in parsed if isinstance(e, dict)] if isinstance(parsed, list) else []
+                conn.execute(
+                    "UPDATE app_session_prefs SET pending_events = NULL, updated_at = ? WHERE session_id = ?",
+                    (now, session_id),
+                )
+                conn.execute("COMMIT")
+                return events
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     # ------------------------------------------------------------------ mode memory prefs
     def seed_app_mode_memory_prefs(self, defaults: Mapping[str, str], ts: float | None = None) -> int:
