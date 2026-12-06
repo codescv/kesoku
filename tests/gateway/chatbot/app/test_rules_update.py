@@ -239,6 +239,8 @@ async def test_rules_update_fallback_full_lifecycle_sync_and_delivery_report(env
     assert rev_add["payload"]["rule"]["id"] == "R2"
     assert rev_add["payload"]["rule"]["status"] == "active"
     assert rev_add["payload"]["rule"]["version"] == 4
+    assert "retire_reason" not in rev_add["payload"]["rule"]
+    assert "retired_at" not in rev_add["payload"]["rule"]
 
     cnt_before_already = len(db.get_app_session_prefs(sid)["pending_events"])
     rev_already = await rpc(env, "rules.update", {"session_id": sid, "action": "revive", "rule_id": "R2"})
@@ -256,6 +258,8 @@ async def test_rules_update_fallback_full_lifecycle_sync_and_delivery_report(env
     assert rev_act["payload"]["rule"]["text"] == "rule two v5"
     assert rev_act["payload"]["rule"]["scope"] == "story"
     assert rev_act["payload"]["rule"]["version"] == 5
+    assert "retire_reason" not in rev_act["payload"]["rule"]
+    assert "retired_at" not in rev_act["payload"]["rule"]
 
     # 7. Next user message drains pending_events into `<delivery_report>` cleanly.
     ack = await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "ru-msg-1", "text": "继续"})
@@ -299,6 +303,43 @@ async def test_rules_update_fallback_full_lifecycle_sync_and_delivery_report(env
     sym_err = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "nope"})
     assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "BAD_REQUEST"
     assert json.loads(outside_rules.read_text(encoding="utf-8")) == {"counter": 1, "rules": []}
+
+
+async def test_rules_update_fallback_polish_edge_cases(env) -> None:  # noqa: F811
+    """Fallback clears retired fields on force-revive, dedups active matches, and escapes cells identically."""
+    tmp = env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+
+    added = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "pipe | line1\r\nline2"})
+    assert added["type"] == "rules.update.result"
+    md = (staging / "context" / "50-rules.md").read_text(encoding="utf-8")
+    assert "pipe ｜ line1 line2" in md
+    assert "\r" not in md
+
+    await rpc(env, "rules.update", {"session_id": sid, "action": "retire", "rule_id": "R1", "reason": "pause"})
+    rev_upd = await rpc(
+        env,
+        "rules.update",
+        {"session_id": sid, "action": "update", "rule_id": "R1", "text": "clean active", "force_revive": True},
+    )
+    assert rev_upd["payload"]["revived"] is True
+    assert "retire_reason" not in rev_upd["payload"]["rule"]
+    assert "retired_at" not in rev_upd["payload"]["rule"]
+
+    # If a retired tombstone and active rule share normalized text, add with force_revive=True returns duplicate.
+    rules_path = staging / "game" / "rules.json"
+    data = json.loads(rules_path.read_text(encoding="utf-8"))
+    data["rules"].append(
+        {"id": "R9", "version": 1, "scope": "global", "status": "retired", "text": "clean active"}
+    )
+    rules_path.write_text(json.dumps(data), encoding="utf-8")
+    dup = await rpc(
+        env, "rules.update", {"session_id": sid, "action": "add", "text": "clean active", "force_revive": True}
+    )
+    assert dup["payload"]["duplicate"] is True and dup["payload"]["rule"]["id"] == "R1"
+    after = json.loads(rules_path.read_text(encoding="utf-8"))["rules"]
+    assert sum(1 for r in after if r["status"] == "active" and r["text"] == "clean active") == 1
 
 
 async def test_rules_update_gm_delegation_argv_tombstone_and_symlink_jail(env) -> None:  # noqa: F811

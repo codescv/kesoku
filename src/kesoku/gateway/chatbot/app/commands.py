@@ -3650,6 +3650,16 @@ def _read_scene_turn(staging: str) -> int:
     return 1
 
 
+def _escape_rule_cell(value: Any) -> str:
+    """Escape a rule cell for `50-rules.md` matching `gm.render._escape_cell` (`|` -> `｜`, CR/LF -> space)."""
+    if value is None:
+        return "-"
+    text = re.sub(r"[\r\n]+", " ", str(value)).strip()
+    if not text:
+        return "-"
+    return text.replace("|", "｜")
+
+
 def _render_rules_markdown(staging: str, data: dict[str, Any]) -> str:
     """Render `context/50-rules.md` with pinned rules sorted first and capped to 40 lines."""
     visible = _visible_rule_scopes(staging)
@@ -3675,8 +3685,8 @@ def _render_rules_markdown(staging: str, data: dict[str, Any]) -> str:
             id_cell = f"📌 {rid}" if r.get("pinned") else rid
             r_scope = str(r.get("scope") or "global").strip() or "global"
             ver = r.get("version", 1)
-            text_cell = _escape_roster_cell(r.get("text"))
-            lines.append(f"| {_escape_roster_cell(id_cell)} | v{ver} | {_escape_roster_cell(r_scope)} | {text_cell} |")
+            text_cell = _escape_rule_cell(r.get("text"))
+            lines.append(f"| {_escape_rule_cell(id_cell)} | v{ver} | {_escape_rule_cell(r_scope)} | {text_cell} |")
     else:
         lines.append("- **当前生效规则 (Active Rules)**: （无）")
 
@@ -3687,10 +3697,10 @@ def _render_rules_markdown(staging: str, data: dict[str, Any]) -> str:
         for r in retired[-10:]:
             r_scope = str(r.get("scope") or "global").strip() or "global"
             reason = str(r.get("retire_reason") or "用户废除")
-            rid_cell = _escape_roster_cell(r.get("id"))
-            scope_cell = _escape_roster_cell(r_scope)
-            text_cell = _escape_roster_cell(r.get("text"))
-            reason_cell = _escape_roster_cell(reason)
+            rid_cell = _escape_rule_cell(r.get("id"))
+            scope_cell = _escape_rule_cell(r_scope)
+            text_cell = _escape_rule_cell(r.get("text"))
+            reason_cell = _escape_rule_cell(reason)
             lines.append(f"| {rid_cell} | {scope_cell} | {text_cell} | {reason_cell} |")
     else:
         lines.append("- （无已废弃规则）")
@@ -3842,24 +3852,32 @@ def _apply_rules_update_fallback(
 
         if action == "add":
             clean_text = str(text or "")
+            dup = _reject_dup(clean_text)
             tomb = _find_tombstone_rule(rules, clean_text)
-            if tomb is not None and not force_revive:
-                raise ProtocolError(
-                    "RULE_TOMBSTONE_CONFLICT",
-                    f"rule conflicts with retired tombstone {tomb['id']}",
-                    details={"tombstone_id": str(tomb.get("id") or ""), "tombstone_text": str(tomb.get("text") or "")},
-                )
-            if tomb is not None and force_revive:
+            if tomb is not None:
+                if not force_revive:
+                    raise ProtocolError(
+                        "RULE_TOMBSTONE_CONFLICT",
+                        f"rule conflicts with retired tombstone {tomb['id']}",
+                        details={
+                            "tombstone_id": str(tomb.get("id") or ""),
+                            "tombstone_text": str(tomb.get("text") or ""),
+                        },
+                    )
+                if dup is not None:
+                    meta["duplicate"] = True
+                    return data, dup, meta
                 tomb["status"] = "active"
                 tomb["version"] = _party_int(tomb.get("version") or 1) + 1
                 tomb["text"] = clean_text
                 tomb["scope"] = scope or "global"
                 tomb["revived_at"] = now_iso
+                tomb.pop("retire_reason", None)
+                tomb.pop("retired_at", None)
                 meta["revived"] = True
                 _persist()
                 return data, tomb, meta
 
-            dup = _reject_dup(clean_text)
             if dup is not None:
                 meta["duplicate"] = True
                 return data, dup, meta
@@ -3915,6 +3933,8 @@ def _apply_rules_update_fallback(
             target["updated_at"] = now_iso
             if was_retired:
                 target["revived_at"] = now_iso
+                target.pop("retire_reason", None)
+                target.pop("retired_at", None)
                 meta["revived"] = True
             _persist()
             return data, target, meta
@@ -3952,6 +3972,8 @@ def _apply_rules_update_fallback(
             target["status"] = "active"
             target["version"] = _party_int(target.get("version") or 1) + 1
             target["revived_at"] = now_iso
+            target.pop("retire_reason", None)
+            target.pop("retired_at", None)
             meta["revived"] = True
             _persist()
             return data, target, meta
