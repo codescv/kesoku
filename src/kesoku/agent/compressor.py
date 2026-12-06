@@ -686,7 +686,11 @@ class HistoryCompressor:
                 nodes_created += 1
 
             await self._consolidate_forest_locked(
-                session_id, llm, agent.context_consolidation_k, directive=directive
+                session_id,
+                llm,
+                agent.context_consolidation_k,
+                directive=directive,
+                keep_recent=agent.context_consolidation_keep_recent,
             )
             return nodes_created
 
@@ -775,7 +779,12 @@ class HistoryCompressor:
             compacted_occurred = True
 
         if compacted_occurred:
-            await self._consolidate_forest_locked(session_id, llm, agent.context_consolidation_k)
+            await self._consolidate_forest_locked(
+                session_id,
+                llm,
+                agent.context_consolidation_k,
+                keep_recent=agent.context_consolidation_keep_recent,
+            )
         return compacted_occurred
 
     async def _summarize_chunk(
@@ -861,17 +870,27 @@ class HistoryCompressor:
         K: int,
         staging_dir: str | None = None,
         directive: str | None = None,
+        keep_recent: int | None = None,
     ) -> None:
-        """Consolidate root summary nodes hierarchically when they accumulate to 2K nodes.
+        """Consolidate root summary nodes hierarchically when they accumulate (see `consolidation_trigger`).
 
         Holds the per-session compaction lock. Only the oldest K nodes are merged. The merged summary's
         length budget scales with the children's total length. `directive` (manual `/compact` focus) only
         steers ordering/emphasis of the merge.
         """
         async with _locked(session_id):
-            await self._consolidate_forest_locked(
-                session_id, llm, K, directive=directive
-            )
+            await self._consolidate_forest_locked(session_id, llm, K, directive=directive, keep_recent=keep_recent)
+
+    @staticmethod
+    def consolidation_trigger(K: int, keep_recent: int | None = None) -> int:
+        """Number of roots on a level that triggers merging its oldest K roots.
+
+        `keep_recent=None` keeps the legacy `2 * K` trigger; `keep_recent=n` triggers at `K + n`, so at least the `n`
+        newest roots of a level always stay unmerged.
+        """
+        if keep_recent is None:
+            return 2 * K
+        return K + max(0, keep_recent)
 
     async def _consolidate_forest_locked(
         self,
@@ -879,25 +898,33 @@ class HistoryCompressor:
         llm: BaseLLM,
         K: int,
         directive: str | None = None,
+        keep_recent: int | None = None,
     ) -> None:
         """Body of consolidate_forest; the caller must hold the session's compaction lock."""
+        if K < 2:
+            # Merging fewer than 2 nodes never shrinks a level (K=0 would never advance), so the cascade could not
+            # terminate.
+            logger.warning(f"Skipping summary consolidation for session {session_id}: K={K} < 2.")
+            return
+        trigger = self.consolidation_trigger(K, keep_recent)
         directive_text = _directive_block(CONSOLIDATE_DIRECTIVE_TEMPLATE, directive)
         level = 0
         while True:
             roots = await self.db.get_root_summary_nodes(session_id, level)
 
             # Check trigger condition
-            if len(roots) < 2 * K:
+            if len(roots) < trigger:
                 break
 
             logger.info(
                 f"Consolidating Level-{level} root summary nodes for session {session_id} "
-                f"({len(roots)} roots found, merging oldest {K} into Level-{level + 1})."
+                f"({len(roots)} roots found, trigger {trigger}, merging oldest {K} into Level-{level + 1})."
             )
 
-            # Merge the oldest K roots
+            # Merge the oldest K roots while at least `trigger` roots remain (every merge folds K roots into one
+            # parent, so the loop always advances and the total root count strictly shrinks).
             i = 0
-            while len(roots) - i >= 2 * K:
+            while len(roots) - i >= trigger:
                 chunk = roots[i : i + K]
                 start_ts = min(nd.start_timestamp for nd in chunk)
                 end_ts = max(nd.end_timestamp for nd in chunk)

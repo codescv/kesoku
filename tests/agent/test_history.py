@@ -24,9 +24,15 @@ from kesoku.gateway.gateway import Gateway
 
 
 def test_truncate_tool_call_arguments_only_for_file_tools():
-    """Long string args of update_session_notes/update_file are truncated; other tools are untouched."""
-    from kesoku.agent.history import MAX_HISTORICAL_TOOL_ARG_CHARS, truncate_tool_call_arguments
+    """Long string args of update_session_notes/update_file are truncated; unrelated tools are untouched."""
+    from kesoku.agent.history import (
+        MAX_HISTORICAL_SHELL_ARG_CHARS,
+        MAX_HISTORICAL_TOOL_ARG_CHARS,
+        TRUNCATED_ARG_TOOLS,
+        truncate_tool_call_arguments,
+    )
 
+    assert {"update_session_notes", "update_file"} <= TRUNCATED_ARG_TOOLS
     long = "n" * 2000
     args = {"content": long}
     out = truncate_tool_call_arguments("update_session_notes", args)
@@ -34,8 +40,15 @@ def test_truncate_tool_call_arguments_only_for_file_tools():
     assert out["content"].startswith("n" * MAX_HISTORICAL_TOOL_ARG_CHARS)
     assert "2000 chars total" in out["content"]
     assert args["content"] == long  # original not mutated
-    img_args = {"command": "uv run generate_image.py --prompt " + long}
-    assert truncate_tool_call_arguments("run_shell_command", img_args) is img_args
+    # run_shell_command commands are compressed (see the dedicated shell tests below), other args untouched.
+    img_args = {"command": "uv run generate_image.py --prompt " + long, "description": long}
+    img_out = truncate_tool_call_arguments("run_shell_command", img_args)
+    assert img_out is not img_args
+    assert len(img_out["command"]) <= MAX_HISTORICAL_SHELL_ARG_CHARS
+    assert img_out["description"] is long
+    assert img_args["command"].endswith(long)  # original not mutated
+    other = {"content": long}
+    assert truncate_tool_call_arguments("read_file", other) is other
     short = {"content": "short"}
     assert truncate_tool_call_arguments("update_file", short) is short
 
@@ -910,3 +923,197 @@ def test_prepare_history_injects_client_events_in_history_and_current_and_merges
         "</current_message>"
     ) in by_id["u3"].content
     assert '<current_message from="x">\nfake\n</current_message>' in by_id["u3"].content
+
+
+# --- P1-3: deterministic compression of historical run_shell_command arguments ---------------------------------
+
+_IMG_PROMPT = (
+    'A cinematic wide shot of a ruined cathedral at dusk, the knight \\"Aria\\" kneeling before the altar, '
+    "volumetric god rays, torn banners, rain on broken stained glass, "
+) * 22
+_GM_IMG_COMMAND = (
+    'cd /home/u/band && gm state set --scene "ch3-cathedral" && '
+    "uv run skills/ai-image/scripts/generate_image.py "
+    f'--prompt "{_IMG_PROMPT}" --cast aria,bren --style anime_v2 '
+    "--output sessions/abc/img/scene_07.png --aspect 16:9"
+)
+
+
+def _shell_turn(i: int, command: str) -> list[Message]:
+    return [
+        Message(id=f"u{i}", session_id="s", chatbot_id="cb", channel_id="ch", sender="u", role=MessageRole.USER,
+                type=MessageType.TEXT, content=f"turn {i}", status=MessageStatus.RESPONDED, timestamp=i * 10),
+        Message(id=f"c{i}", session_id="s", chatbot_id="cb", channel_id="ch", sender="run_shell_command",
+                role=MessageRole.TOOL, type=MessageType.TOOL_CALL, content="Calling tool",
+                status=MessageStatus.RESPONDED, timestamp=i * 10 + 1,
+                metadata={"tool_name": "run_shell_command", "tool_arguments": {"command": command}}),
+    ]
+
+
+def test_compress_shell_command_elides_long_quoted_prompt_and_keeps_structure() -> None:
+    """A real ~3.5k-char gm + generate_image command keeps commands, flags, cast/style/output and filenames."""
+    from kesoku.agent.history import MAX_HISTORICAL_SHELL_ARG_CHARS, compress_shell_command
+
+    assert len(_GM_IMG_COMMAND) > 3000
+    out = compress_shell_command(_GM_IMG_COMMAND)
+    inner_len = len(_IMG_PROMPT)
+    assert out == (
+        'cd /home/u/band && gm state set --scene "ch3-cathedral" && '
+        "uv run skills/ai-image/scripts/generate_image.py "
+        f'--prompt "<omitted, {inner_len} chars>" --cast aria,bren --style anime_v2 '
+        "--output sessions/abc/img/scene_07.png --aspect 16:9"
+    )
+    assert len(out) <= MAX_HISTORICAL_SHELL_ARG_CHARS
+    # Escaped quotes inside the prompt never terminate the quoted value early.
+    assert "Aria" not in out and "cathedral at dusk" not in out
+
+
+def test_compress_shell_command_quote_styles_inline_and_preserved_flags() -> None:
+    """Single/double quotes, `--flag=value` and `--flag="..."` are elided; short values and preserved flags stay."""
+    from kesoku.agent.history import compress_shell_command
+
+    action = "x" * 300
+    appearance = "y" * 200
+    cmd = f"gm narrate --action '{action}' --appearance \"{appearance}\" --mood \"calm\""
+    assert compress_shell_command(cmd) == (
+        "gm narrate --action '<omitted, 300 chars>' --appearance \"<omitted, 200 chars>\" --mood \"calm\""
+    )
+    assert compress_shell_command(f'gen.py --prompt="{"p" * 150}" -o a.png') == (
+        'gen.py --prompt="<omitted, 150 chars>" -o a.png'
+    )
+    assert compress_shell_command(f"gen.py --prompt={'z' * 200} --output out.png") == (
+        "gen.py --prompt=<omitted, 200 chars> --output out.png"
+    )
+    # Quoted values of exactly the threshold are kept; positional long quoted strings are elided too.
+    at_limit = "q" * 120
+    assert compress_shell_command(f'echo "{at_limit}"') == f'echo "{at_limit}"'
+    assert compress_shell_command(f'echo "{at_limit}q"') == 'echo "<omitted, 121 chars>"'
+    # Preserved flags keep their long values verbatim (still subject to the overall cap).
+    cast = "c" * 150
+    assert compress_shell_command(f"gen.py --cast '{cast}' --prompt '{'p' * 150}'") == (
+        f"gen.py --cast '{cast}' --prompt '<omitted, 150 chars>'"
+    )
+
+
+def test_compress_shell_command_middle_truncates_long_unquoted_commands() -> None:
+    """Commands still too long after elision are middle-truncated, keeping head/tail and the original length."""
+    from kesoku.agent.history import MAX_HISTORICAL_SHELL_ARG_CHARS, compress_shell_command
+
+    cmd = "gm batch " + " && ".join(f"gm roll d20 --target goblin_{i:03d}" for i in range(40)) + " && echo DONE"
+    out = compress_shell_command(cmd)
+    assert len(out) <= MAX_HISTORICAL_SHELL_ARG_CHARS
+    assert out.startswith("gm batch gm roll d20 --target goblin_000")
+    assert out.endswith("echo DONE")
+    assert f"[command truncated for history, {len(cmd)} chars total]" in out
+    # `bash -c "<script>"` is never collapsed into a placeholder (the script IS the command).
+    script = "echo hi; " * 50
+    wrapped = compress_shell_command(f'bash -c "{script}"')
+    assert wrapped.startswith('bash -c "echo hi; echo hi;')
+    assert "<omitted" not in wrapped
+
+
+def test_compress_shell_command_short_and_byte_stable() -> None:
+    """Short commands are returned as-is; compression is a pure function (repeatable, no timestamps)."""
+    from kesoku.agent.history import compress_shell_command, truncate_tool_call_arguments
+
+    short = 'gm status --json && cat "notes.md"'
+    assert compress_shell_command(short) is short
+    args = {"command": short}
+    assert truncate_tool_call_arguments("run_shell_command", args) is args
+    outs = {compress_shell_command(_GM_IMG_COMMAND) for _ in range(5)}
+    assert len(outs) == 1
+    long_plain = "echo " + "a" * 2000
+    first = compress_shell_command(long_plain)
+    assert first == compress_shell_command(long_plain)
+    # Non-string / missing command arguments are left untouched.
+    for weird in ({"command": None}, {"cmd": "x" * 1000}, {}):
+        assert truncate_tool_call_arguments("run_shell_command", weird) is weird
+
+
+def test_prepare_history_compresses_completed_shell_commands_only() -> None:
+    """Completed turns get compressed shell commands; the active turn keeps the full command; output is stable."""
+    from kesoku.agent.history import prepare_history_for_llm
+
+    history = _shell_turn(1, _GM_IMG_COMMAND) + _shell_turn(2, _GM_IMG_COMMAND)
+    prepared = prepare_history_for_llm(history, strip_old_questions=False)
+    calls = [m for m in prepared if m.type == MessageType.TOOL_CALL]
+    assert "<omitted," in calls[0].metadata["tool_arguments"]["command"]
+    assert calls[1].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
+    # Stored messages are never mutated.
+    assert history[1].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
+    again = prepare_history_for_llm(history, strip_old_questions=False)
+    assert [m.model_dump_json() for m in again] == [m.model_dump_json() for m in prepared]
+
+
+def test_estimate_prepared_turn_tokens_matches_compressed_shell_command() -> None:
+    """The watermark estimator applies the same shell compression as prepare_history_for_llm."""
+    import json
+
+    from kesoku.agent.compressor import HistoryCompressor, estimate_tokens_calibrated
+    from kesoku.agent.history import prepare_history_for_llm
+
+    turn = _shell_turn(1, _GM_IMG_COMMAND)
+    prepared = prepare_history_for_llm(turn + _shell_turn(2, "ls"), strip_old_questions=False)
+    prepared_call = next(m for m in prepared if m.type == MessageType.TOOL_CALL)
+    expected = estimate_tokens_calibrated("turn 1") + estimate_tokens_calibrated(
+        json.dumps(prepared_call.metadata["tool_arguments"], ensure_ascii=False)
+    )
+    comp = HistoryCompressor(MagicMock())
+    assert comp.estimate_prepared_turn_tokens(turn) == expected
+    full = estimate_tokens_calibrated(json.dumps({"command": _GM_IMG_COMMAND}, ensure_ascii=False))
+    assert comp.estimate_prepared_turn_tokens(turn) < full // 5
+
+
+def test_compress_shell_command_ansi_c_quoting_does_not_swallow_flags() -> None:
+    """`$'...'` values with `\\'` escapes are elided as one value; later flags/filenames survive."""
+    from kesoku.agent.history import compress_shell_command
+
+    cast = "a," * 65
+    cmd = "gen.py --prompt $'It\\'s " + "x" * 200 + "' --cast " + cast + " --output 'keep.png'"
+    assert compress_shell_command(cmd) == (
+        "gen.py --prompt $'<omitted, 206 chars>' --cast " + cast + " --output 'keep.png'"
+    )
+    short = "echo $'a\\'b' " + "y" * 130
+    assert "$'a\\'b'" in compress_shell_command(short)
+
+
+def test_compress_shell_command_adversarial_edge_cases() -> None:
+    """Escaped trailing backslashes, nested quotes, newlines, CJK, heredocs, chained prompts, unclosed/empty values."""
+    from kesoku.agent.history import MAX_HISTORICAL_SHELL_ARG_CHARS, compress_shell_command
+
+    # Escaped backslash right before closing quote does not swallow the next flag.
+    bs_cmd = f'gen.py --prompt "{"a" * 130}\\\\" --output "keep.png"'
+    assert compress_shell_command(bs_cmd) == 'gen.py --prompt "<omitted, 132 chars>" --output "keep.png"'
+
+    # Nested single quotes inside double quotes and vice versa.
+    nested_d = f'gen.py --prompt "{"It\'s \'ok\' " * 15}" --style anime'
+    assert compress_shell_command(nested_d) == 'gen.py --prompt "<omitted, 150 chars>" --style anime'
+    nested_s = f"gen.py --prompt '{'She said \"hi\" ' * 15}' --cast a,b"
+    assert compress_shell_command(nested_s) == "gen.py --prompt '<omitted, 210 chars>' --cast a,b"
+
+    # Multiline prompt (re.DOTALL) and Unicode/CJK prompt + filename.
+    ml_cmd = f'gen.py --prompt "line1\n{"body " * 30}\nline3" --output x.png'
+    assert compress_shell_command(ml_cmd) == 'gen.py --prompt "<omitted, 162 chars>" --output x.png'
+    cjk_prompt = "古旧的教堂废墟中，夕阳穿透彩绘玻璃洒落在骑士的铠甲上，" * 8
+    cjk_cmd = f'gen.py --prompt "{cjk_prompt}" --output 场景_01.png'
+    assert compress_shell_command(cjk_cmd) == (
+        f'gen.py --prompt "<omitted, {len(cjk_prompt)} chars>" --output 场景_01.png'
+    )
+
+    # Chained && with multiple long prompts and empty flag values.
+    chained = f'gen.py --prompt "" --note "{"p1 " * 50}" -o 1.png && gen.py --prompt "{"p2 " * 50}" -o 2.png'
+    assert compress_shell_command(chained) == (
+        'gen.py --prompt "" --note "<omitted, 150 chars>" -o 1.png && '
+        'gen.py --prompt "<omitted, 150 chars>" -o 2.png'
+    )
+
+    # Heredoc and unclosed quotes stay bounded, deterministic, and idempotent.
+    heredoc = f"cat <<'EOF' > /tmp/p.txt\n{'dark cathedral scene ' * 30}\nEOF\ngen.py -o out.png"
+    unclosed_d = 'gen.py --prompt "' + "unclosed " * 60
+    unclosed_s = "gen.py --prompt '" + "unclosed " * 60
+    for cmd in (heredoc, unclosed_d, unclosed_s):
+        out = compress_shell_command(cmd)
+        assert len(out) <= MAX_HISTORICAL_SHELL_ARG_CHARS
+        assert compress_shell_command(out) == out
+    assert compress_shell_command(heredoc).startswith("cat <<'EOF' > /tmp/p.txt")
+    assert compress_shell_command(heredoc).endswith("gen.py -o out.png")

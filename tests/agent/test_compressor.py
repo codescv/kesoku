@@ -1,5 +1,6 @@
 """Unit tests for HistoryCompressor in kesoku.agent.compressor."""
 
+import asyncio
 import os
 import time
 from unittest.mock import AsyncMock, MagicMock
@@ -535,3 +536,203 @@ async def test_auto_compact_prompt_has_no_directive_and_new_sections_persist(tmp
     assert "Compaction focus" not in prompt
     inserted: SummaryNode = db_mock.insert_summary_node.call_args[0][0]
     assert inserted.summary == GOLDEN_SUMMARY
+
+
+# --- P1-4: configurable consolidation trigger (context_consolidation_keep_recent) --------------------------------
+
+
+class _FakeForestDB:
+    """In-memory summary forest: roots of a level are nodes without a parent, oldest first."""
+
+    def __init__(self, n_leaves: int) -> None:
+        self.nodes: dict[str, SummaryNode] = {}
+        for i in range(n_leaves):
+            self.nodes[f"l0_{i:02d}"] = SummaryNode(
+                id=f"l0_{i:02d}", session_id="s", level=0, summary=f"Summary {i}",
+                start_timestamp=1000 + i * 10, end_timestamp=1005 + i * 10, token_count=50, source_token_count=100,
+            )
+
+    async def get_root_summary_nodes(self, session_id: str, level: int | None = None) -> list[SummaryNode]:
+        roots = [n for n in self.nodes.values() if n.parent_id is None and (level is None or n.level == level)]
+        return sorted(roots, key=lambda n: n.start_timestamp)
+
+    async def insert_summary_node(self, node: SummaryNode) -> None:
+        self.nodes[node.id] = node
+
+    async def update_summary_node_parent(self, node_id: str, parent_id: str) -> None:
+        self.nodes[node_id] = self.nodes[node_id].model_copy(update={"parent_id": parent_id})
+
+    def roots_by_level(self) -> dict[int, int]:
+        out: dict[int, int] = {}
+        for n in self.nodes.values():
+            if n.parent_id is None:
+                out[n.level] = out.get(n.level, 0) + 1
+        return out
+
+
+def _forest_llm() -> AsyncMock:
+    llm = AsyncMock()
+    llm.estimate_tokens_fallback = MagicMock(return_value=10)
+    llm.generate.return_value = LLMResponse(content='{"timeline": ["merged"], "learnings": "None"}')
+    return llm
+
+
+def test_context_consolidation_keep_recent_config_default_and_validation() -> None:
+    """Default None keeps the legacy 2*K trigger; negative values are rejected."""
+    from pydantic import ValidationError
+
+    from kesoku.config import AgentConfig
+
+    assert AgentConfig().context_consolidation_keep_recent is None
+    assert AgentConfig(context_consolidation_keep_recent=1).context_consolidation_keep_recent == 1
+    with pytest.raises(ValidationError):
+        AgentConfig(context_consolidation_keep_recent=-1)
+    assert HistoryCompressor.consolidation_trigger(4) == 8
+    assert HistoryCompressor.consolidation_trigger(4, None) == 8
+    assert HistoryCompressor.consolidation_trigger(4, 1) == 5
+    assert HistoryCompressor.consolidation_trigger(4, 0) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("n_leaves", "expected_roots", "expected_merges"), [(7, {0: 7}, 0), (8, {0: 4, 1: 1}, 1),
+                                                                             (11, {0: 7, 1: 1}, 1)])
+async def test_consolidate_forest_default_keeps_legacy_two_k_trigger(
+    n_leaves: int, expected_roots: dict[int, int], expected_merges: int
+) -> None:
+    """keep_recent=None: nothing merges below 2*K roots, and up to 2K-1 roots can stay unmerged (legacy)."""
+    db = _FakeForestDB(n_leaves)
+    llm = _forest_llm()
+    await HistoryCompressor(db).consolidate_forest("s", llm, K=4)
+    assert db.roots_by_level() == expected_roots
+    assert llm.generate.await_count == expected_merges
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("n_leaves", "expected_roots", "expected_merges"), [(4, {0: 4}, 0), (5, {0: 1, 1: 1}, 1),
+                                                                             (8, {0: 4, 1: 1}, 1),
+                                                                             (9, {0: 1, 1: 2}, 2)])
+async def test_consolidate_forest_keep_recent_one_triggers_at_k_plus_one(
+    n_leaves: int, expected_roots: dict[int, int], expected_merges: int
+) -> None:
+    """keep_recent=1: K+1=5 roots trigger a merge of the oldest K, always leaving >= 1 newest root unmerged."""
+    db = _FakeForestDB(n_leaves)
+    llm = _forest_llm()
+    await HistoryCompressor(db).consolidate_forest("s", llm, K=4, keep_recent=1)
+    assert db.roots_by_level() == expected_roots
+    assert llm.generate.await_count == expected_merges
+    newest = max(db.nodes.values(), key=lambda n: (n.level == 0, n.start_timestamp))
+    assert newest.parent_id is None and newest.level == 0
+
+
+@pytest.mark.asyncio
+async def test_consolidate_forest_keep_recent_one_cascades_l0_l1_l2() -> None:
+    """21 leaves with K=4, keep_recent=1: 5 L1 parents (1 leaf left) then 1 L2 parent (1 L1 left)."""
+    db = _FakeForestDB(21)
+    llm = _forest_llm()
+    await HistoryCompressor(db).consolidate_forest("s", llm, K=4, keep_recent=1)
+    assert db.roots_by_level() == {0: 1, 1: 1, 2: 1}
+    assert llm.generate.await_count == 6
+    l2 = next(n for n in db.nodes.values() if n.level == 2)
+    l2_children = sorted((n for n in db.nodes.values() if n.parent_id == l2.id), key=lambda n: n.start_timestamp)
+    assert len(l2_children) == 4 and all(c.level == 1 for c in l2_children)
+    assert l2.start_timestamp == 1000 and l2.end_timestamp == l2_children[-1].end_timestamp
+    # The newest leaf and the newest L1 node stay as verbatim-recent roots.
+    assert db.nodes["l0_20"].parent_id is None
+    # Re-running on a settled forest is a no-op (loop terminates, no extra merges).
+    await HistoryCompressor(db).consolidate_forest("s", llm, K=4, keep_recent=1)
+    assert llm.generate.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_consolidate_forest_degenerate_k_terminates() -> None:
+    """K < 2 never merges (K=0 / K=1 could not shrink a level), so consolidation always terminates."""
+    for k, keep in ((0, None), (1, None), (1, 0), (0, 0)):
+        db = _FakeForestDB(6)
+        llm = _forest_llm()
+        await asyncio.wait_for(HistoryCompressor(db).consolidate_forest("s", llm, K=k, keep_recent=keep), 2)
+        assert db.roots_by_level() == {0: 6}
+        llm.generate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_force_compact_passes_keep_recent_from_config() -> None:
+    """Compaction wires `config.agent.context_consolidation_keep_recent` into forest consolidation."""
+    cfg = KesokuConfig()
+    cfg.agent.context_consolidation_keep_recent = 1
+    cfg.agent.watermark_chunk_min_turns = 1
+    comp = HistoryCompressor(AsyncMock())
+    history = []
+    for i in range(3):
+        history.append(Message(id=f"u{i}", session_id="s", chatbot_id="cb", channel_id="ch", sender="u",
+                               role=MessageRole.USER, type=MessageType.TEXT, content=f"q{i}",
+                               status=MessageStatus.RESPONDED, timestamp=1000 + i))
+    comp._apply_known_links = AsyncMock()
+    comp._summarize_chunk = AsyncMock(return_value=MagicMock(summary="s"))
+    comp._consolidate_forest_locked = AsyncMock()
+    created = await comp.force_compact_session(
+        "s", history, _forest_llm(), cfg, protect_front_turns=0, protect_tail_turns=0
+    )
+    assert created >= 1
+    assert comp._consolidate_forest_locked.await_args.kwargs["keep_recent"] == 1
+
+
+@pytest.mark.asyncio
+async def test_consolidate_forest_keep_recent_zero_and_k_two_terminate() -> None:
+    """keep_recent=0 (and negative defensive input) with K=2/K=4 cascades cleanly and terminates."""
+    db4 = _FakeForestDB(4)
+    llm4 = _forest_llm()
+    await asyncio.wait_for(HistoryCompressor(db4).consolidate_forest("s", llm4, K=4, keep_recent=0), 2)
+    assert db4.roots_by_level() == {1: 1}
+    assert llm4.generate.await_count == 1
+
+    db2 = _FakeForestDB(4)
+    llm2 = _forest_llm()
+    await asyncio.wait_for(HistoryCompressor(db2).consolidate_forest("s", llm2, K=2, keep_recent=0), 2)
+    assert db2.roots_by_level() == {2: 1}
+    assert llm2.generate.await_count == 3
+
+    # Negative keep_recent passed directly is clamped to 0 and still terminates cleanly.
+    db_neg = _FakeForestDB(4)
+    llm_neg = _forest_llm()
+    await asyncio.wait_for(HistoryCompressor(db_neg).consolidate_forest("s", llm_neg, K=4, keep_recent=-3), 2)
+    assert db_neg.roots_by_level() == {1: 1}
+
+
+@pytest.mark.asyncio
+async def test_auto_compact_watermark_passes_keep_recent_from_config() -> None:
+    """Watermark auto-compaction wires `config.agent.context_consolidation_keep_recent` into consolidation."""
+    cfg = KesokuConfig()
+    cfg.agent.context_consolidation_keep_recent = 1
+    cfg.agent.protect_front_turns = 0
+    cfg.agent.protect_tail_turns = 1
+    cfg.agent.protect_tail_min_tokens = 1
+    cfg.agent.context_high_watermark = 100
+    cfg.agent.context_low_watermark = 50
+    cfg.agent.watermark_chunk_tokens = 50
+    cfg.agent.watermark_chunk_min_turns = 1
+
+    db = AsyncMock()
+    db.get_root_summary_nodes.return_value = []
+    comp = HistoryCompressor(db)
+    history = [
+        Message(
+            id=f"u{i}",
+            session_id="s",
+            chatbot_id="cb",
+            channel_id="ch",
+            sender="u",
+            role=MessageRole.USER,
+            type=MessageType.TEXT,
+            content="word " * 80,
+            status=MessageStatus.RESPONDED,
+            timestamp=1000 + i,
+        )
+        for i in range(4)
+    ]
+    comp._apply_known_links = AsyncMock()
+    comp._summarize_chunk = AsyncMock(return_value=MagicMock(summary="short"))
+    comp._consolidate_forest_locked = AsyncMock()
+
+    compacted = await comp.auto_compact_session("s", history, _forest_llm(), cfg, overhead_tokens=0)
+    assert compacted is True
+    assert comp._consolidate_forest_locked.await_args.kwargs["keep_recent"] == 1

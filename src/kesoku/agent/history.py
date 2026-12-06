@@ -25,6 +25,29 @@ logger = logging.getLogger(__name__)
 TRUNCATED_ARG_TOOLS = frozenset({"update_session_notes", "update_file"})
 MAX_HISTORICAL_TOOL_ARG_CHARS = 300
 
+# Shell tools whose `command` argument is compressed once their turn is completed. Long image/LLM prompts inlined in
+# shell commands (`generate_image.py --prompt "..."`) are re-sent every turn otherwise. The compression is a pure
+# function of the command string (no timestamps / randomness), so the prepared history stays byte-stable and the
+# implicit prefix cache keeps hitting.
+SHELL_COMMAND_TOOLS = frozenset({"run_shell_command"})
+SHELL_COMMAND_ARG = "command"
+# Quoted (or `--flag=`) values longer than this are replaced by `"<omitted, N chars>"`.
+MAX_HISTORICAL_SHELL_QUOTED_CHARS = 120
+# After value elision, commands longer than this are middle-truncated (head + tail + original length).
+MAX_HISTORICAL_SHELL_ARG_CHARS = 360
+# Flags whose values identify what was produced / who was involved; kept verbatim even when long.
+SHELL_PRESERVED_VALUE_FLAGS = frozenset({"--cast", "--output", "--out", "-o", "--style"})
+# A quoted string (double quotes with backslash escapes, ANSI-C `$'...'` with backslash escapes, or plain single
+# quotes), optionally preceded by the flag it is the value of (`--prompt "..."`, `--prompt='...'`). An escaped quote
+# (`\"`) never opens a string.
+_SHELL_QUOTED_ARG_RE = re.compile(
+    r"""(?P<flag>(?<![\w-])--?[A-Za-z][\w.-]*(?:=|[ \t]+))?(?<!\\)"""
+    r"""(?P<quoted>"(?:[^"\\]|\\.)*"|\$'(?:[^'\\]|\\.)*'|'[^']*')""",
+    re.DOTALL,
+)
+# Unquoted inline flag value (`--prompt=very-long-token`).
+_SHELL_INLINE_FLAG_RE = re.compile(r"""(?<![\w-])(?P<flag>--?[A-Za-z][\w.-]*)=(?P<value>[^\s'"]+)""")
+
 # run_shell_command's own truncation banner ("Output truncated (total length N bytes). Full output saved to ...
 # Preview (...):\n"). Stripped before building the history preview so its head budget shows real output.
 _SHELL_TRUNCATION_BANNER_RE = re.compile(
@@ -101,11 +124,75 @@ def _hist_archive_path(target_dir: str, kind: str, tool_name: str, msg: Message)
     return path, os.path.exists(path)
 
 
+def _shell_flag_name(flag: str | None) -> str:
+    """Bare flag name of a `_SHELL_QUOTED_ARG_RE` flag group (`--prompt=` / `--prompt ` -> `--prompt`)."""
+    return (flag or "").rstrip("= \t")
+
+
+def compress_shell_command(command: str) -> str:
+    """Deterministically compress a historical shell command string.
+
+    1. Quoted values (and unquoted `--flag=value` values) longer than `MAX_HISTORICAL_SHELL_QUOTED_CHARS` become
+       `"<omitted, N chars>"` (N = length of the value). Command names, subcommands, flags, short values, filenames
+       and the values of `SHELL_PRESERVED_VALUE_FLAGS` (and `-c` scripts) are kept verbatim.
+    2. If the result is still longer than `MAX_HISTORICAL_SHELL_ARG_CHARS`, it is middle-truncated (head + tail),
+       recording the original length.
+
+    Pure: the same input always yields the same output (no timestamps / randomness), so the prepared history stays
+    byte-stable across rounds and turns.
+
+    Args:
+        command: The shell command as stored in the tool call arguments.
+
+    Returns:
+        The compressed command (the input itself when nothing needed compression).
+    """
+    if len(command) <= MAX_HISTORICAL_SHELL_QUOTED_CHARS:
+        return command
+
+    def _elide_quoted(m: re.Match[str]) -> str:
+        flag = m.group("flag") or ""
+        quoted = m.group("quoted")
+        open_q = "$'" if quoted.startswith("$'") else quoted[0]
+        close_q = quoted[-1]
+        inner_len = len(quoted) - len(open_q) - len(close_q)
+        name = _shell_flag_name(flag)
+        if inner_len <= MAX_HISTORICAL_SHELL_QUOTED_CHARS or name in SHELL_PRESERVED_VALUE_FLAGS or name == "-c":
+            return m.group(0)
+        return f"{flag}{open_q}<omitted, {inner_len} chars>{close_q}"
+
+    def _elide_inline(m: re.Match[str]) -> str:
+        flag = m.group("flag")
+        value = m.group("value")
+        if len(value) <= MAX_HISTORICAL_SHELL_QUOTED_CHARS or flag in SHELL_PRESERVED_VALUE_FLAGS:
+            return m.group(0)
+        return f"{flag}=<omitted, {len(value)} chars>"
+
+    compressed = _SHELL_QUOTED_ARG_RE.sub(_elide_quoted, command)
+    compressed = _SHELL_INLINE_FLAG_RE.sub(_elide_inline, compressed)
+    if len(compressed) > MAX_HISTORICAL_SHELL_ARG_CHARS:
+        placeholder = f" …[command truncated for history, {len(command)} chars total]… "
+        compressed = truncate_middle(compressed, MAX_HISTORICAL_SHELL_ARG_CHARS, placeholder)
+    return compressed
+
+
 def truncate_tool_call_arguments(tool_name: str | None, args: dict) -> dict:
-    """Truncate long string arguments of historical file/notes tool calls.
+    """Truncate long string arguments of historical (completed-turn) tool calls.
+
+    File/notes tools (`TRUNCATED_ARG_TOOLS`) get every long string argument head-truncated; shell tools
+    (`SHELL_COMMAND_TOOLS`) get their `command` compressed by `compress_shell_command`. Deterministic, so the prepared
+    history (and the watermark estimate built from it) stays byte-stable across rounds.
 
     Returns the original dict unchanged when nothing needs truncation, otherwise a truncated copy.
     """
+    if tool_name in SHELL_COMMAND_TOOLS:
+        command = args.get(SHELL_COMMAND_ARG)
+        if not isinstance(command, str):
+            return args
+        compressed = compress_shell_command(command)
+        if compressed == command:
+            return args
+        return {**args, SHELL_COMMAND_ARG: compressed}
     if tool_name not in TRUNCATED_ARG_TOOLS:
         return args
     if not any(isinstance(v, str) and len(v) > MAX_HISTORICAL_TOOL_ARG_CHARS for v in args.values()):

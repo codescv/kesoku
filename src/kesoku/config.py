@@ -145,6 +145,14 @@ class AgentConfig(BaseModel):
         default=4,
         description="Branching factor K to merge K Level-n nodes into Level-n+1",
     )
+    context_consolidation_keep_recent: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Newest root summary nodes per level left unmerged by consolidation. None keeps the legacy trigger "
+            "(merge the oldest K once 2*K roots accumulate); n merges the oldest K whenever K + n roots exist"
+        ),
+    )
     recent_user_messages_limit: int = Field(
         default=100,
         description="Max number of verbatim user messages from compressed turns kept in the scaffold (0 disables)",

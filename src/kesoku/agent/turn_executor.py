@@ -554,6 +554,19 @@ class _StreamPreviewPublisher:
             await self._publish(None)
 
 
+@dataclass(frozen=True)
+class _FrozenContextPrefix:
+    """Rendered per-turn prefixes of the wrapped latest user message, frozen on R1 of a turn."""
+
+    key: tuple[str, str, str]
+    is_bootstrap: bool
+    instructions_prefix: str
+    context_blocks_prefix: str
+    # `<current_message>` user-clock attributes (user_clock_file can be rewritten by a tool mid-turn); None until the
+    # first round of the turn has rendered them.
+    extra_clock_attrs: str | None = None
+
+
 @dataclass
 class _TurnState:
     """Single source of truth for TurnExecutor's per-turn mutable fields and their defaults.
@@ -591,6 +604,12 @@ class _TurnState:
     _turn_reply_marker: str | None = None
     # User-message count of the session, queried once per turn (not per round / metrics build).
     _turn_count_cache: int | None = None
+    # Per-turn frozen rendered prefixes of the latest user message (bootstrap flag, `<instructions>` from
+    # preferences.md, `<context>` blocks from notes.md + context/*.md + state snapshot + mode_prefs). Built on R1 and
+    # reused verbatim on R2..RN so the wrapped user message stays byte-identical and the implicit prefix cache keeps
+    # hitting. Context policy is still re-resolved from disk every round (see
+    # `_inject_context_and_trigger_consolidation`).
+    _frozen_context_prefix: _FrozenContextPrefix | None = None
 
 
 class TurnExecutor:
@@ -641,6 +660,7 @@ class TurnExecutor:
         self._last_round_tool_errors: int
         self._turn_reply_marker: str | None
         self._turn_count_cache: int | None
+        self._frozen_context_prefix: _FrozenContextPrefix | None
         self._reset_turn_state()
         self._repo_rules_manager: RepoRulesManager | None = None
         self._turn_context_policy: str = "full"
@@ -1885,31 +1905,14 @@ class TurnExecutor:
                 last_assistant_text = prev.content
                 break
 
-        # 1. Calculate if this is a Bootstrap Turn (first turn of session or idle > 30 mins)
-        is_bootstrap = await self._is_bootstrap_turn(history, current_msg)
+        # Rendered prefixes are frozen on R1 of the turn and reused on R2..RN (byte-identical wrapped user message,
+        # implicit prefix cache keeps hitting). Keyed defensively on the user message / role in case the
+        # turn state was not reset.
+        frozen_key = (latest_user_msg.id, current_msg.id, active_role or "")
+        frozen = self._frozen_context_prefix
+        if frozen is not None and frozen.key != frozen_key:
+            frozen = None
 
-        # 2. Read role-based preferences.md every turn
-        inject_preferences = True
-        instructions_prefix = ""
-        if active_role:
-            roles_dir = self.context.config.workspace.roles_dir
-            if not os.path.isabs(roles_dir) and self.context.config.agent_working_dir:
-                roles_dir = os.path.join(self.context.config.agent_working_dir, roles_dir)
-            if inject_preferences:
-                pref_path = os.path.join(roles_dir, active_role, "preferences.md")
-                if await async_exists(pref_path):
-                    try:
-                        role_prefs_content = await async_read_text_file(pref_path)
-                        role_prefs_content = role_prefs_content.strip()
-                        if role_prefs_content:
-                            instructions_prefix = f"<instructions>\n{role_prefs_content}\n</instructions>\n"
-                    except Exception as e:
-                        logger.warning(f"Failed to read preferences.md for role '{active_role}': {e}")
-
-        # 2.2. Read per-turn context blocks every turn: pinned notes ($STAGING_DIR/notes.md) first, then
-        # every $STAGING_DIR/context/*.md in filename order, each rendered as <context name="...">.
-        context_blocks_prefix = ""
-        raw_context_entries: list[ContextEntry] = []
         target_staging_dir = session_staging_dir
         if not target_staging_dir and self.context and self.context.config:
             sessions_dir = self.context.config.workspace.sessions_dir
@@ -1917,26 +1920,71 @@ class TurnExecutor:
                 sessions_dir = os.path.join(self.context.config.agent_working_dir, sessions_dir)
             target_staging_dir = os.path.join(sessions_dir, self.session_id)
 
-        if target_staging_dir:
-            try:
-                raw_context_entries = await collect_context_entries(target_staging_dir, include_policy_only=True)
-                renderable_entries = [e for e in raw_context_entries if e.content]
-                # Generic per-message filter (e.g. a cross-channel plain-chat fallback skipping some blocks).
-                # Policy resolution below still sees ALL blocks.
-                renderable_entries = filter_ignored_context_entries(
-                    renderable_entries, (current_msg.metadata or {}).get("ignore_context_globs")
-                )
-                combined_entries = insert_extra_entries(
-                    renderable_entries,
-                    await self._get_state_snapshot_entries(target_staging_dir),
-                )
-                context_blocks_prefix = render_context_blocks(
-                    apply_total_budget(combined_entries, self.context.config.agent.context_dir_max_chars)
-                )
-            except Exception as e:
-                logger.warning(f"Failed to build context blocks for session '{self.session_id}': {e}")
+        raw_context_entries: list[ContextEntry] = []
+        if frozen is not None:
+            is_bootstrap = frozen.is_bootstrap
+            instructions_prefix = frozen.instructions_prefix
+            context_blocks_prefix = frozen.context_blocks_prefix
+            # Still re-read context entries every round for policy resolution only: a mid-turn `isolated` /
+            # `confirm_only` context file must be enforced immediately even though its content is not rendered
+            # until the next turn.
+            if target_staging_dir:
+                try:
+                    raw_context_entries = await collect_context_entries(target_staging_dir, include_policy_only=True)
+                except Exception as e:
+                    logger.warning(f"Failed to read context policy entries for session '{self.session_id}': {e}")
+        else:
+            # 1. Calculate if this is a Bootstrap Turn (first turn of session or idle > 30 mins)
+            is_bootstrap = await self._is_bootstrap_turn(history, current_msg)
 
-        context_blocks_prefix += render_mode_prefs_block((current_msg.metadata or {}).get("mode_prefs"))
+            # 2. Read role-based preferences.md (R1 of each turn; frozen afterwards)
+            inject_preferences = True
+            instructions_prefix = ""
+            if active_role:
+                roles_dir = self.context.config.workspace.roles_dir
+                if not os.path.isabs(roles_dir) and self.context.config.agent_working_dir:
+                    roles_dir = os.path.join(self.context.config.agent_working_dir, roles_dir)
+                if inject_preferences:
+                    pref_path = os.path.join(roles_dir, active_role, "preferences.md")
+                    if await async_exists(pref_path):
+                        try:
+                            role_prefs_content = await async_read_text_file(pref_path)
+                            role_prefs_content = role_prefs_content.strip()
+                            if role_prefs_content:
+                                instructions_prefix = f"<instructions>\n{role_prefs_content}\n</instructions>\n"
+                        except Exception as e:
+                            logger.warning(f"Failed to read preferences.md for role '{active_role}': {e}")
+
+            # 2.2. Read per-turn context blocks (R1 of each turn; frozen afterwards): pinned notes
+            # ($STAGING_DIR/notes.md) first, then every $STAGING_DIR/context/*.md in filename order, each rendered as
+            # <context name="...">.
+            context_blocks_prefix = ""
+            if target_staging_dir:
+                try:
+                    raw_context_entries = await collect_context_entries(target_staging_dir, include_policy_only=True)
+                    renderable_entries = [e for e in raw_context_entries if e.content]
+                    # Generic per-message filter (e.g. a cross-channel plain-chat fallback skipping some blocks).
+                    # Policy resolution below still sees ALL blocks.
+                    renderable_entries = filter_ignored_context_entries(
+                        renderable_entries, (current_msg.metadata or {}).get("ignore_context_globs")
+                    )
+                    combined_entries = insert_extra_entries(
+                        renderable_entries,
+                        await self._get_state_snapshot_entries(target_staging_dir),
+                    )
+                    context_blocks_prefix = render_context_blocks(
+                        apply_total_budget(combined_entries, self.context.config.agent.context_dir_max_chars)
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to build context blocks for session '{self.session_id}': {e}")
+
+            context_blocks_prefix += render_mode_prefs_block((current_msg.metadata or {}).get("mode_prefs"))
+            self._frozen_context_prefix = _FrozenContextPrefix(
+                key=frozen_key,
+                is_bootstrap=is_bootstrap,
+                instructions_prefix=instructions_prefix,
+                context_blocks_prefix=context_blocks_prefix,
+            )
 
         cfg = self.context.config
         static_policy = resolve_context_policy(
@@ -2081,9 +2129,15 @@ class TurnExecutor:
         except Exception:
             tz_name = msg_time.tzname() or "UTC"
 
-        extra_clock_attrs = ""
+        frozen_after = self._frozen_context_prefix
+        frozen_clock = (
+            frozen_after.extra_clock_attrs
+            if frozen_after is not None and frozen_after.key == frozen_key
+            else None
+        )
+        extra_clock_attrs = frozen_clock or ""
         raw_clock_file = (cfg.agent.user_clock_file or "").strip() if cfg and cfg.agent else ""
-        if raw_clock_file:
+        if frozen_clock is None and raw_clock_file:
             clock_path = raw_clock_file
             if not os.path.isabs(clock_path) and cfg.agent_working_dir:
                 clock_path = os.path.join(cfg.agent_working_dir, clock_path)
@@ -2101,6 +2155,9 @@ class TurnExecutor:
                     gap_str = humanize_gap(max(0.0, float(copied_msg.timestamp) - prev_user_ts))
                     attr_parts.append(f'since_prev_user_msg="{gap_str}"')
                 extra_clock_attrs = " " + " ".join(attr_parts)
+        if frozen_clock is None and frozen_after is not None and frozen_after.key == frozen_key:
+            # Freeze the rendered clock attributes for R2..RN of this turn (byte-identical wrapped user message).
+            self._frozen_context_prefix = dataclasses.replace(frozen_after, extra_clock_attrs=extra_clock_attrs)
 
         copied_msg.content = (
             f"{instructions_prefix}"
