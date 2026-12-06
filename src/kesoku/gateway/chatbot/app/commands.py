@@ -3083,12 +3083,16 @@ def _session_in_combat_phase(staging: str) -> bool:
     insts = raw.get("instances") if isinstance(raw, dict) else raw
     if not isinstance(insts, list):
         return False
+
+    def _phase(inst: dict[str, Any]) -> str:
+        slots = inst.get("slots")
+        raw = slots.get("phase") if isinstance(slots, dict) else None
+        if isinstance(raw, dict):  # typed slot shape `{"value": ...}`
+            raw = raw.get("value")
+        return str(raw or "").strip().lower() if isinstance(raw, str) else ""
+
     return any(
-        isinstance(i, dict)
-        and i.get("active", True) is not False
-        and not i.get("archived")
-        and isinstance(i.get("slots"), dict)
-        and str(i["slots"].get("phase") or "").strip().lower() == "combat"
+        isinstance(i, dict) and i.get("active", True) is not False and not i.get("archived") and _phase(i) == "combat"
         for i in insts
     )
 

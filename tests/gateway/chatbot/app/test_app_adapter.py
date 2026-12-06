@@ -3479,6 +3479,12 @@ async def test_party_update_dismiss_fallback_sells_gear_and_queues_event(env) ->
     err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1"})
     assert err["type"] == "error" and "combat" in err["payload"]["message"]
     games_path.write_text(
+        json.dumps({"instances": [{"id": "g#1", "game": "g", "slots": {"phase": {"value": "Combat"}}}]}),
+        encoding="utf-8",
+    )
+    err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1"})
+    assert err["type"] == "error" and "combat" in err["payload"]["message"]
+    games_path.write_text(
         json.dumps({"instances": [{"id": "g#1", "game": "g", "slots": {"phase": "camp"}}]}), encoding="utf-8"
     )
     assert "Sup1" in json.loads(party_path.read_text(encoding="utf-8"))["members"]
