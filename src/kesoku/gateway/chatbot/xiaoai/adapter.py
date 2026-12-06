@@ -82,6 +82,14 @@ _STOP_COMMANDS = frozenset(
         "结束",
         "结束了",
         "结束对话",
+        "暂停",
+        "暂停播放",
+        "别放了",
+        "不听了",
+        "别唱了",
+        "关掉音乐",
+        "关闭音乐",
+        "停止音乐",
     }
 )
 _CLEAR_COMMANDS = frozenset(
@@ -117,6 +125,20 @@ _LED_EFFECT_BY_STATE: dict[SpeakerState, int | None] = {
     SpeakerState.SPEAKING: 3,  # native LX06 TTS speaking breathing ring
 }
 _MANAGED_LED_EFFECTS: tuple[int, ...] = (1, 2, 3)
+
+# Native XiaoAi media coordination via the LX06 `mphelper` helper. The hold flag lives on the speaker so that
+# external helpers (e.g. an agent-run script that asks native XiaoAi to stop playback) can cancel the pending
+# auto-resume simply by deleting the file.
+NATIVE_MEDIA_HOLD_FLAG = "/tmp/kesoku_native_media_hold"
+_NATIVE_MEDIA_HOLD_CMD = (
+    f"rm -f {NATIVE_MEDIA_HOLD_FLAG}; "
+    'if [ "$(mphelper mute_stat 2>/dev/null)" = "1" ]; then '
+    f"mphelper pause >/dev/null 2>&1; touch {NATIVE_MEDIA_HOLD_FLAG}; fi"
+)
+_NATIVE_MEDIA_RESUME_CMD = (
+    f"if [ -f {NATIVE_MEDIA_HOLD_FLAG} ]; then rm -f {NATIVE_MEDIA_HOLD_FLAG}; mphelper play >/dev/null 2>&1; fi"
+)
+_NATIVE_MEDIA_STOP_CMD = f"rm -f {NATIVE_MEDIA_HOLD_FLAG}; mphelper pause >/dev/null 2>&1"
 
 
 def _resolve_awd_path(raw_path: str, awd: str | None) -> str:
@@ -237,6 +259,7 @@ class XiaoAiChatbot(Chatbot):
         self._mic_mute_task: asyncio.Task[None] | None = None
         self._mic_muted = False
         self._active_led: int | None = None
+        self._native_media_held = False
         self._last_tool_hint_ts = 0.0
         self._turn_start_ts = 0.0
         self._vad_unmute_ts = 0.0
@@ -370,8 +393,12 @@ class XiaoAiChatbot(Chatbot):
         self.state = new_state
         await self._sync_led(new_state, force=force_led)
 
-    async def _enter_idle(self) -> None:
-        """Transition speaker to IDLE, reset pipelines, and stop recording when using local KWS."""
+    async def _enter_idle(self, *, resume_native_media: bool = True) -> None:
+        """Transition speaker to IDLE, reset pipelines, and stop recording when using local KWS.
+
+        Args:
+            resume_native_media: Resume native XiaoAi playback paused at wake-up; False keeps it paused.
+        """
         self._end_turn_after_playback = False
         self._turn_emitted_audio = False
         self._is_continuous_followup = False
@@ -380,9 +407,39 @@ class XiaoAiChatbot(Chatbot):
         self.pipeline.reset_vad()
         if self.config.local_kws and self.ws_server.connected:
             await self.ws_server.stop_recording()
+        await self._release_native_media(resume=resume_native_media)
+
+    async def _run_native_media_cmd(self, cmd: str) -> bool:
+        """Send a native media-control shell command to the speaker; return True if it was dispatched."""
+        if not getattr(self.config, "native_media_control", True):
+            return False
+        ws = getattr(self, "ws_server", None)
+        run_shell = getattr(ws, "run_shell", None) if ws is not None else None
+        if ws is None or not getattr(ws, "connected", False) or not callable(run_shell):
+            return False
+        try:
+            await run_shell(cmd)
+        except Exception as e:
+            logger.debug(f"Failed to send XiaoAi native media command: {e}")
+            return False
+        return True
+
+    async def _hold_native_media(self) -> None:
+        """Pause native XiaoAi playback on a fresh wake-up and remember to resume it once back in IDLE."""
+        self._native_media_held = await self._run_native_media_cmd(_NATIVE_MEDIA_HOLD_CMD)
+
+    async def _release_native_media(self, *, resume: bool) -> None:
+        """Resume native playback paused at wake-up, or keep it paused after an explicit stop command."""
+        held = getattr(self, "_native_media_held", False)
+        self._native_media_held = False
+        if not resume:
+            await self._run_native_media_cmd(_NATIVE_MEDIA_STOP_CMD)
+        elif held:
+            await self._run_native_media_cmd(_NATIVE_MEDIA_RESUME_CMD)
 
     async def _on_speaker_connected(self) -> None:
         """Reset speaker audio pipeline state silently when the LX06 connects."""
+        self._native_media_held = False
         self._end_turn_after_playback = False
         self._turn_emitted_audio = False
         self._is_continuous_followup = False
@@ -402,6 +459,7 @@ class XiaoAiChatbot(Chatbot):
         self._turn_emitted_audio = False
         self._is_continuous_followup = False
         await self._cancel_playback()
+        self._native_media_held = False
         self._active_led = None
         self.state = SpeakerState.IDLE
 
@@ -493,7 +551,7 @@ class XiaoAiChatbot(Chatbot):
             f"Stop command detected ('{trigger}', prev_state={self.state}) -> halting playback and active turn"
         )
         await self._interrupt_active_turns(suppress=True)
-        await self._enter_idle()
+        await self._enter_idle(resume_native_media=False)
         if self.ws_server.connected:
             await self.ws_server.play_pcm(self._sleep_chime)
 
@@ -534,6 +592,7 @@ class XiaoAiChatbot(Chatbot):
                     ):
                         await self._interrupt_active_turns(suppress=True)
                     await self._set_state(SpeakerState.IDLE, force_led=True)
+                    await self._release_native_media(resume=True)
                     self.pipeline.reset_kws()
                     self.pipeline.reset_vad()
                     if self.ws_server.connected:
@@ -606,6 +665,9 @@ class XiaoAiChatbot(Chatbot):
             role = self._active_role
 
         logger.info(f"Wake word detected: '{keyword}' -> role='{role}' (prev_state={self.state})")
+        if self.state == SpeakerState.IDLE:
+            # Fresh wake-up (not a barge-in): pause native XiaoAi music/stories so they don't drown the dialogue.
+            await self._hold_native_media()
         if (
             self.state in (SpeakerState.SPEAKING, SpeakerState.THINKING)
             or getattr(self, "_turn_in_progress", False)

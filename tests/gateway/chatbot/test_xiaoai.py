@@ -379,6 +379,7 @@ def _make_stub_xiaoai_bot(*, progress_feedback: str = "status"):
         enabled=True,
         progress_feedback=progress_feedback,
         continuous_listen_sec=8.0,
+        native_media_control=False,
     )
     bot.state = SpeakerState.IDLE
     bot._personas = {"leijun": object()}
@@ -1578,3 +1579,67 @@ async def test_continuous_followup_prompt_hint_and_stop_commands():
     assert bot._is_stop_utterance("结束对话") is True
     assert bot._is_stop_utterance("电影什么时候结束") is False
     assert bot._is_stop_utterance("会议结束了吗") is False
+
+
+async def test_native_media_hold_resume_and_stop():
+    from types import SimpleNamespace
+
+    from kesoku.gateway.chatbot.xiaoai import adapter as adapter_mod
+    from kesoku.gateway.chatbot.xiaoai.adapter import SpeakerState
+
+    assert XiaoAiConfig().native_media_control is True
+
+    shell_cmds: list[str] = []
+
+    async def fake_run_shell(cmd: str) -> None:
+        shell_cmds.append(cmd)
+
+    bot = _make_stub_xiaoai_bot()
+    bot.config = XiaoAiConfig(enabled=True, continuous_listen_sec=8.0, led_feedback=False)
+    bot._wake_word_to_role = {"小张小张": "xiaozhang"}
+    bot._all_wake_words = ["小张小张"]
+    bot._personas = {"xiaozhang": object()}
+    bot._persona_cues["xiaozhang"] = VoiceCueBank()
+    bot.tts = SimpleNamespace(set_active_voice=lambda r: None)
+    bot.ws_server.run_shell = fake_run_shell
+
+    # Fresh wake-up from IDLE pauses native media and arms the resume flag
+    await bot._handle_wakeup("小张小张")
+    assert shell_cmds == [adapter_mod._NATIVE_MEDIA_HOLD_CMD]
+    assert bot._native_media_held is True
+
+    # Barge-in wake-up while already active must not re-arm (it would drop the resume flag)
+    shell_cmds.clear()
+    bot.state = SpeakerState.SPEAKING
+    await bot._handle_wakeup("小张小张")
+    assert shell_cmds == []
+    assert bot._native_media_held is True
+
+    # Returning to IDLE resumes native media exactly once
+    await bot._enter_idle()
+    assert shell_cmds == [adapter_mod._NATIVE_MEDIA_RESUME_CMD]
+    assert bot._native_media_held is False
+    shell_cmds.clear()
+    await bot._enter_idle()
+    assert shell_cmds == []
+
+    # Stop command keeps native media paused and cancels the pending resume
+    await bot._handle_wakeup("小张小张")
+    shell_cmds.clear()
+    await bot._handle_stop_command("停止播放")
+    assert shell_cmds == [adapter_mod._NATIVE_MEDIA_STOP_CMD]
+    assert bot._native_media_held is False
+    assert bot.state == SpeakerState.IDLE
+
+    # Media stop phrases are handled locally without the LLM
+    for phrase in ("暂停", "别放了", "关掉音乐"):
+        assert bot._is_stop_utterance(phrase) is True
+    assert bot._is_stop_utterance("帮我暂停一下洗衣机的预约") is False
+
+    # Disabled via config -> no native media shell commands at all
+    shell_cmds.clear()
+    bot.config = XiaoAiConfig(enabled=True, led_feedback=False, native_media_control=False)
+    await bot._handle_wakeup("小张小张")
+    await bot._handle_stop_command("停下")
+    await bot._enter_idle()
+    assert shell_cmds == []
