@@ -949,6 +949,13 @@ class XiaoAiConfig(BaseModel):
         default=True,
         description="Sync LX06 hardware LED ring effects with speaker state (listening/thinking/speaking)",
     )
+    native_media_control: bool = Field(
+        default=True,
+        description=(
+            "Pause native XiaoAi media playback (music/stories) on wake-up and resume it when the speaker "
+            "returns to IDLE; stop commands keep it paused"
+        ),
+    )
     allowed_tools: list[str] | None = Field(
         default=None,
         description=(
