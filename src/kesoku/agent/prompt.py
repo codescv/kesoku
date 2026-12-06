@@ -36,7 +36,7 @@ place these syntax blocks at the most contextually relevant place in your final 
   `{name, subtitle?, value?, group?, badge?, badge_tone?, mutex_group?}`: `name` is the short
   scannable label; `subtitle` carries the secondary detail (cost, risk, trade-off); `value` is the
   text sent back as the answer (default `name（subtitle）`) - set a concise, unique `value` whenever
-  that default would be long.
+  that default would be long, keeping key actor/target/detail so `value` is never ambiguous on its own.
   `group` labels a section; in `multiselect`, options sharing a `group` are mutually exclusive
   (one per group), and because the answer omits `group`, make `value` (or `name`) self-identifying
   across groups (e.g. `Alice: Keep`).
