@@ -90,6 +90,26 @@ def test_multi_selection_round_trip() -> None:
     assert parse_multi_selection(None) is None
 
 
+def test_parse_multi_selection_respects_parentheses_and_separate_stacks() -> None:
+    """Semicolons inside balanced () or （） subtitles do not split choices; stray ASCII parens do not hijack （）."""
+    assert parse_multi_selection("选择：选项A（效果：回血；消耗：10MP）；选项B（普通）") == [
+        "选项A（效果：回血；消耗：10MP）",
+        "选项B（普通）",
+    ]
+    assert parse_multi_selection("选择：选项A（开心 :)；好感+2）；选项B") == [
+        "选项A（开心 :)；好感+2）",
+        "选项B",
+    ]
+    assert parse_multi_selection("选择：选项A（先看这里；详情 (未闭合）；选项B") == [
+        "选项A（先看这里；详情 (未闭合）",
+        "选项B",
+    ]
+    assert parse_multi_selection("选择：Plan A (step 1；step 2)；Plan B") == [
+        "Plan A (step 1；step 2)",
+        "Plan B",
+    ]
+
+
 def test_collapse_ui_blocks() -> None:
     """Valid blocks collapse to plain prompt text (stripping fences and options); invalid blocks stay."""
     first = "```ui\ntype: select\nprompt: A?\noptions: [x, y]\n```"

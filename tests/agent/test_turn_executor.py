@@ -2411,6 +2411,41 @@ def test_is_clicked_option_ui_blocks(user_text: str, reply: str, expected: bool)
     assert is_clicked_option(user_text, reply) is expected
 
 
+def test_is_clicked_option_structured_subtitle_single_and_multi() -> None:
+    """Structured ```ui options sent as `value（subtitle）` are recognized as clicked options."""
+    select_reply = (
+        "```ui\n"
+        "type: select\n"
+        "prompt: 怎么办？\n"
+        "options:\n"
+        "  - name: 拿十年前的薄荷喷雾现场试毒\n"
+        "    subtitle: 整活豪赌｜当场对小笨鸟或自己喷一口\n"
+        "    value: 拧开过期十年的薄荷喷雾当场试喷一口\n"
+        "  - name: 稳妥收好\n"
+        "    value: 先把喷雾收进背包\n"
+        "```"
+    )
+    assert is_clicked_option("拧开过期十年的薄荷喷雾当场试喷一口（整活豪赌｜当场对小笨鸟或自己喷一口）", select_reply)
+    assert is_clicked_option("拧开过期十年的薄荷喷雾当场试喷一口", select_reply)
+    assert not is_clicked_option("拧开过期十年的薄荷喷雾当场试喷一口（随便编的详情）", select_reply)
+
+    multi_reply = (
+        "```ui\n"
+        "type: multiselect\n"
+        "prompt: 分配行动\n"
+        "options:\n"
+        "  - name: 掩护\n"
+        "    subtitle: 防御+2；开心 :)\n"
+        "    value: 前排掩护\n"
+        "  - name: 侦查\n"
+        "    value: 后排侦查\n"
+        "```"
+    )
+    assert is_clicked_option("选择：前排掩护（防御+2；开心 :)）；后排侦查", multi_reply)
+    assert is_clicked_option("选择：前排掩护；后排侦查", multi_reply)
+    assert not is_clicked_option("选择：前排掩护（防御+2；开心 :)）；改主意了", multi_reply)
+
+
 def test_sanitize_rag_snippet_line_collapses_ui_block() -> None:
     """Retrieved snippets lose ```ui options and fences, keeping only the plain prompt."""
     out = sanitize_rag_snippet_line("Agent", UI_REPLY)

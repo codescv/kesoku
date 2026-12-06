@@ -609,6 +609,45 @@ def format_multi_selection(choices: list[str]) -> str:
     return MULTI_SELECT_PREFIX + MULTI_SELECT_SEPARATOR.join(choices)
 
 
+def _split_outside_parens(body: str, sep: str) -> list[str]:
+    """Split `body` on `sep` only outside balanced `(...)` and `（...）` parentheses."""
+    ascii_stack: list[int] = []
+    full_stack: list[int] = []
+    openers: set[int] = set()
+    closers: set[int] = set()
+    for idx, ch in enumerate(body):
+        if ch == "(":
+            ascii_stack.append(idx)
+        elif ch == ")" and ascii_stack:
+            openers.add(ascii_stack.pop())
+            closers.add(idx)
+        elif ch == "（":
+            full_stack.append(idx)
+        elif ch == "）" and full_stack:
+            openers.add(full_stack.pop())
+            closers.add(idx)
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(body):
+        if idx in openers:
+            depth += 1
+            continue
+        if idx in closers:
+            if depth > 0:
+                depth -= 1
+            continue
+        if ch == sep and depth == 0:
+            part = body[start:idx].strip()
+            if part:
+                parts.append(part)
+            start = idx + 1
+    tail = body[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
 def parse_multi_selection(text: str | None) -> list[str] | None:
     """Parse a `选择：A；B` multiselect answer into its parts (None when the text is not in that format)."""
     if not text:
@@ -616,8 +655,7 @@ def parse_multi_selection(text: str | None) -> list[str] | None:
     stripped = text.strip()
     if not stripped.startswith(MULTI_SELECT_PREFIX):
         return None
-    parts = [p.strip() for p in stripped[len(MULTI_SELECT_PREFIX) :].split(MULTI_SELECT_SEPARATOR)]
-    parts = [p for p in parts if p]
+    parts = _split_outside_parens(stripped[len(MULTI_SELECT_PREFIX) :], MULTI_SELECT_SEPARATOR)
     return parts or None
 
 

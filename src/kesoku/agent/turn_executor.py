@@ -66,7 +66,7 @@ from kesoku.utils.async_fs import async_exists, async_read_text_file, async_writ
 from kesoku.utils.path import PathResolver
 from kesoku.utils.text import strip_injected_blocks, truncate_middle
 from kesoku.utils.time_utils import humanize_gap, load_user_clock, user_local_stamp
-from kesoku.utils.ui_markup import collapse_ui_blocks, extract_ui_options, parse_multi_selection
+from kesoku.utils.ui_markup import collapse_ui_blocks, extract_ui_options, find_first_ui_block, parse_multi_selection
 
 if TYPE_CHECKING:
     from kesoku.agent.agent import SessionWorker
@@ -216,6 +216,13 @@ def is_clicked_option(user_text: str | None, last_assistant_text: str | None) ->
     if not normalized_user:
         return False
     options = {_normalize_choice(opt) for opt in extract_question_options(last_assistant_text)}
+    _, question = find_first_ui_block(last_assistant_text)
+    if question is not None and question.option_items:
+        for item in question.option_items:
+            val = str(item.get("value") or "").strip()
+            sub = str(item.get("subtitle") or "").strip()
+            if val and sub:
+                options.add(_normalize_choice(f"{val}（{sub}）"))
     if normalized_user in options:
         return True
     parts = parse_multi_selection(user_text)
