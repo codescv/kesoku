@@ -3414,6 +3414,200 @@ print(json.dumps({{"ok": True}}))
     assert sys.executable  # keeps import used cleanly
 
 
+async def test_party_update_dismiss_fallback_sells_gear_and_queues_event(env) -> None:
+    """`party.update{action: dismiss}` fallback: off-field only, sells gear into `gold`, removes member + combos."""
+    tmp = env["tmp"]
+    db: DatabaseManager = env["bot"].sync_db
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    party_path = staging / "game" / "party.json"
+
+    def write_party(extra: dict[str, Any] | None = None) -> None:
+        data: dict[str, Any] = {
+            "members": {
+                "Lead": {"name": "Lead", "role": "player"},
+                "Ally1": {"name": "Ally1", "role": "active"},
+                "Hero2": {"name": "Hero2", "role": "reserve", "protagonist": True},
+                "Host": {"name": "Host", "role": "narrator"},
+                "Res<1>": {
+                    "name": "Res<1>",
+                    "role": "reserve",
+                    "level": 3,
+                    "equip": {
+                        "accessory": {"name": "Charm", "hit": 1, "on_crit": "sparkle"},
+                        "weapon": {"name": "Blade", "dmg": "1d8+2", "cost": 120},
+                        "armor": {"name": "Coat", "ac": "2"},
+                        "trinket": {"name": ""},
+                    },
+                },
+                "Sup1": {"name": "Sup1", "role": "support"},
+            },
+            "enemies": {},
+            "combos": [
+                {"name": "Twin Strike", "members": ["Lead", "Res<1>"]},
+                {"name": "Pair Guard", "members": ["Lead", "Ally1"]},
+            ],
+            "gold": 30,
+        }
+        data.update(extra or {})
+        party_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    write_party()
+    # Rejections: player, protagonist flag, on-field member, narrator, unknown member, stray replace_member.
+    for bad, code in (
+        ("Lead", "BAD_REQUEST"),
+        ("Hero2", "BAD_REQUEST"),
+        ("Ally1", "BAD_REQUEST"),
+        ("Host", "BAD_REQUEST"),
+        ("Ghost", "NOT_FOUND"),
+    ):
+        err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": bad})
+        assert err["type"] == "error" and err["payload"]["code"] == code, bad
+    stray = await rpc(
+        env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1", "replace_member": "Ally1"}
+    )
+    assert stray["type"] == "error" and stray["payload"]["code"] == "BAD_REQUEST"
+
+    # Combat guards: a living enemy, or an active instance in `phase=combat`.
+    write_party({"enemies": {"Slime": {"name": "Slime", "hp": 3}}})
+    err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1"})
+    assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST" and "combat" in err["payload"]["message"]
+    write_party({"enemies": {"Slime": {"name": "Slime", "hp": 0}}})
+    games_path = staging / "game" / "games.json"
+    games_path.write_text(json.dumps([{"id": "g#1", "game": "g", "slots": {"phase": "combat"}}]), encoding="utf-8")
+    err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1"})
+    assert err["type"] == "error" and "combat" in err["payload"]["message"]
+    games_path.write_text(
+        json.dumps({"instances": [{"id": "g#1", "game": "g", "slots": {"phase": "camp"}}]}), encoding="utf-8"
+    )
+    assert "Sup1" in json.loads(party_path.read_text(encoding="utf-8"))["members"]
+    assert db.get_app_session_prefs(sid) is None or not db.get_app_session_prefs(sid).get("pending_events")
+
+    # Success: gear sold (cost 120 -> 60, Coat (20+10*2)*2 = 80, Charm (20+10*3)*2 = 100), credited once.
+    ok = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Res<1>"})
+    assert ok["type"] == "party.update.result", ok
+    pl = ok["payload"]
+    assert pl["action"] == "dismiss" and pl["member"] == "Res<1>"
+    assert pl["sold_items"] == [
+        {"slot": "weapon", "name": "Blade", "price": 60},
+        {"slot": "armor", "name": "Coat", "price": 80},
+        {"slot": "accessory", "name": "Charm", "price": 100},
+    ]
+    assert pl["gold_gained"] == 240 and pl["gold_total"] == 270
+    assert "Res<1>" not in pl["members"] and "Res<1>" not in pl["reserve_party"]
+    assert pl["reserve_party"] == ["Hero2"] and pl["support_party"] == ["Sup1"]
+    saved = json.loads(party_path.read_text(encoding="utf-8"))
+    assert saved["gold"] == 270 and "Res<1>" not in saved["members"]
+    assert [c["name"] for c in saved["combos"]] == ["Pair Guard"]
+    syncs = [e for e in env["link"].of_type("state.sync") if e["session_id"] == sid]
+    assert syncs and "Res<1>" not in syncs[-1]["payload"]["files"]["game/party.json"]["members"]
+
+    # Gear-less support member: nothing credited, `gold` unchanged.
+    ok2 = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sup1"})
+    assert ok2["type"] == "party.update.result"
+    assert ok2["payload"]["sold_items"] == [] and ok2["payload"]["gold_gained"] == 0
+    assert ok2["payload"]["gold_total"] == 270
+
+    queued = db.get_app_session_prefs(sid)["pending_events"]
+    assert [e["summary"] for e in queued] == [
+        "party.update: dismissed Res＜1＞ (sold Blade 60, Coat 80, Charm 100 for +240 gold, total 270,"
+        " already credited).",
+        "party.update: dismissed Sup1 (no equipped gear to sell).",
+    ]
+
+    # No `gold` key and no gear: the field is not invented.
+    party_path.write_text(json.dumps({"members": {"Solo": {"name": "Solo", "role": "support"}}}), encoding="utf-8")
+    ok3 = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Solo"})
+    assert ok3["payload"]["gold_total"] is None
+    assert "gold" not in json.loads(party_path.read_text(encoding="utf-8"))
+
+
+async def test_party_update_dismiss_delegates_to_gm_and_relays_receipt(env) -> None:
+    """With `skills/gm/gm.py` present, dismiss delegates to `party dismiss --no-image --no-flip` and relays the sale."""
+    tmp = env["tmp"]
+    db: DatabaseManager = env["bot"].sync_db
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    party_path = staging / "game" / "party.json"
+    party_path.write_text(
+        json.dumps(
+            {
+                "members": {
+                    "Lead": {"name": "Lead", "role": "player"},
+                    "Sub1": {"name": "Sub1", "role": "reserve", "equip": {"weapon": {"name": "Rod", "cost": 10}}},
+                    "Odd": {"name": "Odd", "role": "support"},
+                    "FailMe": {"name": "FailMe", "role": "reserve"},
+                },
+                "enemies": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    record_file = tmp / "gm_dismiss_calls.jsonl"
+    (gm_dir / "gm.py").write_text(
+        f"""
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with Path({json.dumps(str(record_file))}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args) + "\\n")
+staging = Path(args[args.index("--staging-dir") + 1])
+party_file = staging / "game" / "party.json"
+data = json.loads(party_file.read_text(encoding="utf-8"))
+name = args[args.index("--") + 1]
+if name == "FailMe":
+    print(json.dumps({{"ok": False, "error": "simulated engine refusal"}}))
+    sys.exit(2)
+data["members"].pop(name)
+party_file.write_text(json.dumps(data), encoding="utf-8")
+if name == "Odd":
+    print(json.dumps({{"ok": True, "sold_items": "bad", "gold_gained": float("nan"), "gold_total": True}}))
+else:
+    print(json.dumps({{
+        "ok": True,
+        "sold_items": [{{"slot": "weapon", "name": "Rod;x", "price": 5}}, {{"name": ""}}, "junk"],
+        "gold_gained": 5,
+        "gold_total": 105,
+        "currency": "coin",
+        "gm_note": "engine-provided note;\\nkeep short",
+    }}))
+""",
+        encoding="utf-8",
+    )
+
+    res = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Sub1"})
+    assert res["type"] == "party.update.result", res
+    pl = res["payload"]
+    assert pl["sold_items"] == [{"slot": "weapon", "name": "Rod;x", "price": 5}]
+    assert pl["gold_gained"] == 5 and pl["gold_total"] == 105 and pl["currency"] == "coin"
+    assert "note" not in pl and "Sub1" not in pl["members"]
+    calls = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert calls[-1][calls[-1].index("party") :] == ["party", "dismiss", "--no-image", "--no-flip", "--", "Sub1"]
+
+    # Malformed receipt fields are normalized safely (no NaN / bool totals leak to the client).
+    odd = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "Odd"})
+    assert odd["type"] == "party.update.result"
+    assert odd["payload"]["sold_items"] == [] and odd["payload"]["gold_gained"] == 0
+    assert odd["payload"]["gold_total"] is None
+
+    # Engine refusal surfaces as BAD_REQUEST and queues nothing.
+    err = await rpc(env, "party.update", {"session_id": sid, "action": "dismiss", "member": "FailMe"})
+    assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST"
+    assert "simulated engine refusal" in err["payload"]["message"]
+
+    queued = db.get_app_session_prefs(sid)["pending_events"]
+    assert [e["summary"] for e in queued] == [
+        "party.update: dismissed Sub1 (sold Rod,x 5 for +5 coin, total 105, already credited)."
+        " note: engine-provided note, keep short",
+        "party.update: dismissed Odd (no equipped gear to sell).",
+    ]
+
+
 def test_set_app_mode_defaults_preserves_begin_immediate_error(tmp_path) -> None:
     import sqlite3
 

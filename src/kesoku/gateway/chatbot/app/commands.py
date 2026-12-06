@@ -14,6 +14,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -124,6 +125,21 @@ PARTY_JSON_MAX_BYTES = 512 * 1024
 PARTY_GM_TIMEOUT_SECONDS = 15.0
 PARTY_COMBAT_ROLES = frozenset({"player", "active"})
 PARTY_MAX_COMBATANTS = 4
+# `party.update{action: "dismiss"}`: only off-field members can be dismissed; their equipped gear is sold on the spot.
+PARTY_DISMISSIBLE_ROLES = frozenset({"reserve", "support"})
+PARTY_ACTIONS = ("deploy", "bench", "swap", "dismiss")
+# Fallback resale rule (mirrors the reference `gm.py party dismiss`): a recorded purchase `cost` sells at 50%;
+# otherwise `(base + per_point * points) * tier` with `points` from the item's numeric bonuses and triggers.
+PARTY_RESALE_RATIO_PCT = 50
+PARTY_SALE_BASE = 20
+PARTY_SALE_PER_POINT = 10
+PARTY_SALE_TRIGGER_FIELDS = ("on_miss", "on_crit", "combo_gain", "exclusive")
+PARTY_SALE_SLOT_ORDER = ("weapon", "armor", "accessory")
+PARTY_SALE_MAX_ITEMS = 16
+PARTY_EVENT_MAX_ITEMS = 4
+PARTY_EVENT_NOTE_MAX_CHARS = 200
+_PARTY_DMG_MOD_RE = re.compile(r"([+-])\s*(\d+)\s*$")
+_PARTY_DICE_RE = re.compile(r"\d*\s*[dD]\s*\d+")
 TRANSLATOR_PREFS_KEYS = ("native_lang", "foreign_langs", "src_lang", "dst_lang", "formality")
 WORKSPACE_LIST_MAX = 500
 WORKSPACE_TEXT_MAX_BYTES = 256 * 1024
@@ -1610,11 +1626,15 @@ class RequestHandlers:
         return {"session_id": session_id, "key": key, "member": updated_card}
 
     async def handle_party_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`party.update{session_id, action, member, replace_member?, to_role?}` -> update `game/party.json`."""
+        """`party.update{session_id, action, member, replace_member?, to_role?}` -> update `game/party.json`.
+
+        `action: "dismiss"` removes an off-field (`reserve` / `support`) member outside combat, selling their
+        equipped gear on the spot; the result then carries `sold_items` / `gold_gained` / `gold_total`.
+        """
         session_id = require_session_id(payload)
         action = require_str(payload, "action", max_len=16)
-        if action not in ("deploy", "bench", "swap"):
-            raise ProtocolError("BAD_REQUEST", "'action' must be 'deploy', 'bench', or 'swap'")
+        if action not in PARTY_ACTIONS:
+            raise ProtocolError("BAD_REQUEST", "'action' must be 'deploy', 'bench', 'swap', or 'dismiss'")
 
         member = require_str(payload, "member", max_len=PARTY_KEY_MAX_CHARS)
         if "\x00" in member:
@@ -1658,14 +1678,17 @@ class RequestHandlers:
                 raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
             if replace_member is not None and not isinstance(members.get(replace_member), dict):
                 raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
+            if action == "dismiss":
+                _check_party_dismissible(staging, data, member)
             before_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
             has_gm_script = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
             awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
             return has_gm_script, awd_dir, before_roles
 
         has_gm, awd_cwd, before_roles = await asyncio.to_thread(_precheck)
+        sale: dict[str, Any] = {}
         if has_gm:
-            await _run_party_gm_command(
+            receipt = await _run_party_gm_command(
                 self.app.awd,
                 awd_cwd,
                 gm_py,
@@ -1676,8 +1699,10 @@ class RequestHandlers:
                 to_role,
             )
             updated_data = await asyncio.to_thread(_read_validated_party_json, staging, party_path)
+            if action == "dismiss":
+                sale = _normalize_party_sale(receipt)
         else:
-            updated_data = await asyncio.to_thread(
+            updated_data, sale = await asyncio.to_thread(
                 _apply_party_update_fallback,
                 staging,
                 party_path,
@@ -1698,6 +1723,8 @@ class RequestHandlers:
                 summary = f"party.update: swapped {safe_member} (active) in for {safe_replace} ({to_role})"
             elif action == "deploy":
                 summary = f"party.update: deployed {safe_member} (active)"
+            elif action == "dismiss":
+                summary = _party_dismiss_summary(safe_member, sale)
             else:
                 summary = f"party.update: benched {safe_member} ({to_role})"
             await asyncio.to_thread(
@@ -1710,14 +1737,19 @@ class RequestHandlers:
         ]
         reserve_party = [str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") == "reserve"]
         support_party = [str(k) for k, v in members.items() if isinstance(v, dict) and v.get("role") == "support"]
-        return {
+        result: dict[str, Any] = {
             "ok": True,
             "session_id": session_id,
+            "action": action,
+            "member": member,
             "members": members,
             "active_party": active_party,
             "reserve_party": reserve_party,
             "support_party": support_party,
         }
+        if action == "dismiss":
+            result.update({k: v for k, v in sale.items() if k != "note"})
+        return result
 
     async def _hydrate_upload(self, path: str, session_id: str | None) -> dict[str, Any]:
         """Upload `path` for `media.hydrate`, reusing a recent upload of the same unchanged file.
@@ -2946,8 +2978,8 @@ async def _run_party_gm_command(
     member: str,
     replace_member: str | None,
     to_role: str,
-) -> None:
-    """Delegate `party.update` to `<awd>/skills/gm/gm.py` without shell interpolation."""
+) -> dict[str, Any]:
+    """Delegate `party.update` to `<awd>/skills/gm/gm.py` without shell interpolation; return its JSON receipt."""
     argv: list[str] = [
         sys.executable,
         gm_py,
@@ -2964,6 +2996,8 @@ async def _run_party_gm_command(
         if to_role == "support":
             argv.append("--support")
         argv.extend(["--", member])
+    elif action == "dismiss":
+        argv.extend(["dismiss", "--no-image", "--no-flip", "--", member])
     else:
         argv.append("swap")
         if to_role == "support":
@@ -3005,6 +3039,159 @@ async def _run_party_gm_command(
             err_lines = (stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
             err_msg = " ".join(err_lines[-3:]).strip() or f"party update failed (exit {proc.returncode})"
         raise ProtocolError("BAD_REQUEST", err_msg)
+    out_text = (stdout or b"").decode("utf-8", errors="replace").strip()
+    try:
+        parsed_ok = json.loads(out_text) if out_text else {}
+    except ValueError:
+        return {}
+    return parsed_ok if isinstance(parsed_ok, dict) else {}
+
+
+def _party_int(raw: Any) -> int:
+    """`int(raw)` for finite numbers / numeric strings, else 0 (bools and NaN are ignored)."""
+    if isinstance(raw, bool):
+        return 0
+    if isinstance(raw, float):
+        return int(raw) if math.isfinite(raw) else 0
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str) and re.fullmatch(r"\s*-?\d+\s*", raw):
+        return int(raw)
+    return 0
+
+
+def _party_living_enemies(data: dict[str, Any]) -> bool:
+    """True when `party.json` lists an enemy with `hp > 0`."""
+    enemies = data.get("enemies")
+    if not isinstance(enemies, dict):
+        return False
+    return any(isinstance(e, dict) and _party_int(e.get("hp")) > 0 for e in enemies.values())
+
+
+def _session_in_combat_phase(staging: str) -> bool:
+    """True when an active instance in `game/games.json` has `slots.phase == "combat"` (best effort)."""
+    path = os.path.join(staging, "game", "games.json")
+    if os.path.islink(path) or not os.path.isfile(path) or not realpath_within(staging, path):
+        return False
+    try:
+        if os.path.getsize(path) > PARTY_JSON_MAX_BYTES:
+            return False
+        with open(path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        return False
+    insts = raw.get("instances") if isinstance(raw, dict) else raw
+    if not isinstance(insts, list):
+        return False
+    return any(
+        isinstance(i, dict)
+        and i.get("active", True) is not False
+        and not i.get("archived")
+        and isinstance(i.get("slots"), dict)
+        and str(i["slots"].get("phase") or "").strip().lower() == "combat"
+        for i in insts
+    )
+
+
+def _check_party_dismissible(staging: str, data: dict[str, Any], member: str) -> None:
+    """Reject dismissing a protagonist / on-field member, a non off-field role, or anyone during combat."""
+    target = data["members"].get(member)
+    if not isinstance(target, dict):
+        raise ProtocolError("NOT_FOUND", f"party member '{member}' not found")
+    role = target.get("role")
+    if role == "player" or target.get("protagonist") is True:
+        raise ProtocolError("BAD_REQUEST", f"player '{member}' cannot be dismissed")
+    if role in PARTY_COMBAT_ROLES:
+        raise ProtocolError("BAD_REQUEST", f"'{member}' is on the field; bench them before dismissing")
+    if role not in PARTY_DISMISSIBLE_ROLES:
+        raise ProtocolError("BAD_REQUEST", f"'{member}' is not off-field (reserve / support) and cannot be dismissed")
+    if _party_living_enemies(data) or _session_in_combat_phase(staging):
+        raise ProtocolError("BAD_REQUEST", "cannot dismiss party members during combat")
+
+
+def _party_item_sale_price(item: dict[str, Any], level: Any) -> int:
+    """Resale price (>= 1) of an equipped item: 50% of a recorded `cost`, else a stat-based estimate."""
+    cost = _party_int(item.get("cost"))
+    if cost > 0:
+        return max(1, cost * PARTY_RESALE_RATIO_PCT // 100)
+    points = abs(_party_int(item.get("hit"))) + abs(_party_int(item.get("ac")))
+    dmg = str(item.get("dmg") or "").strip()
+    if dmg:
+        if dmg.isdigit():
+            points += int(dmg)
+        else:
+            mod = _PARTY_DMG_MOD_RE.search(dmg)
+            if mod:
+                points += int(mod.group(2))
+            if _PARTY_DICE_RE.search(dmg):
+                points += 1
+    points += 2 * sum(1 for f in PARTY_SALE_TRIGGER_FIELDS if item.get(f))
+    tier = 1 + (max(1, _party_int(level) or 1) - 1) // 2
+    return max(1, (PARTY_SALE_BASE + PARTY_SALE_PER_POINT * points) * tier)
+
+
+def _party_member_sale(member: dict[str, Any]) -> list[dict[str, Any]]:
+    """`[{slot, name, price}]` for every named item in the member's `equip` map (known slots first)."""
+    equip = member.get("equip") if isinstance(member.get("equip"), dict) else {}
+    slots = [s for s in PARTY_SALE_SLOT_ORDER if s in equip] + [s for s in equip if s not in PARTY_SALE_SLOT_ORDER]
+    sold: list[dict[str, Any]] = []
+    for slot in slots:
+        item = equip.get(slot)
+        name = str(item.get("name") or "").strip() if isinstance(item, dict) else ""
+        if name:
+            sold.append({"slot": str(slot), "name": name, "price": _party_item_sale_price(item, member.get("level"))})
+    return sold
+
+
+def _normalize_party_sale(receipt: dict[str, Any]) -> dict[str, Any]:
+    """Sanitize a dismissal receipt into `{sold_items, gold_gained, gold_total, currency?}` for the client."""
+    items: list[dict[str, Any]] = []
+    raw_items = receipt.get("sold_items") if isinstance(receipt.get("sold_items"), list) else []
+    for it in raw_items[:PARTY_SALE_MAX_ITEMS]:
+        if not isinstance(it, dict):
+            continue
+        name = _clip_one_line(it.get("name"), PARTY_KEY_MAX_CHARS)
+        if not name:
+            continue
+        items.append(
+            {"slot": _clip_one_line(it.get("slot"), 32), "name": name, "price": max(0, _party_int(it.get("price")))}
+        )
+    raw_total = receipt.get("gold_total")
+    has_total = isinstance(raw_total, (int, float, str)) and not isinstance(raw_total, bool)
+    gold_total = _party_int(raw_total) if has_total else None
+    out: dict[str, Any] = {
+        "sold_items": items,
+        "gold_gained": max(0, _party_int(receipt.get("gold_gained"))),
+        "gold_total": gold_total,
+    }
+    currency = _clip_one_line(receipt.get("currency"), 24)
+    if currency:
+        out["currency"] = currency
+    note = _clip_one_line(receipt.get("gm_note"), PARTY_EVENT_NOTE_MAX_CHARS)
+    if note:
+        out["note"] = note
+    return out
+
+
+def _party_dismiss_summary(safe_member: str, sale: dict[str, Any]) -> str:
+    """Game-agnostic `pending_events` line for a dismissal.
+
+    Lists the sale (already applied; at most `PARTY_EVENT_MAX_ITEMS` items) and relays the engine's own
+    `gm_note` verbatim when the game engine returned one. `;` (the report item separator) is replaced.
+    """
+    items = sale.get("sold_items") or []
+    if not items:
+        detail = "no equipped gear to sell"
+    else:
+        shown = ", ".join(f"{it['name']} {it['price']}" for it in items[:PARTY_EVENT_MAX_ITEMS])
+        if len(items) > PARTY_EVENT_MAX_ITEMS:
+            shown += f", +{len(items) - PARTY_EVENT_MAX_ITEMS} more"
+        total = sale.get("gold_total")
+        tail = f", total {total}" if isinstance(total, int) else ""
+        currency = sale.get("currency") or "gold"
+        detail = f"sold {shown} for +{sale.get('gold_gained', 0)} {currency}{tail}, already credited"
+    note = f" note: {sale['note']}" if sale.get("note") else ""
+    return _sanitize_event_label(f"party.update: dismissed {safe_member} ({detail}).{note}").replace(";", ",")
 
 
 def _apply_party_update_fallback(
@@ -3015,8 +3202,13 @@ def _apply_party_update_fallback(
     member: str,
     replace_member: str | None,
     to_role: str,
-) -> dict[str, Any]:
-    """Fallback `party.update` mutator when `skills/gm/gm.py` is absent in standalone workspaces."""
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fallback `party.update` mutator when `skills/gm/gm.py` is absent in standalone workspaces.
+
+    Returns `(party_data, sale)`; `sale` is `{}` except for `dismiss`, which sells the member's gear into the
+    top-level `party.json` `gold` (created when absent) and removes the member and any combo naming them.
+    """
+    sale: dict[str, Any] = {}
     with _with_gm_lock(lock_path):
         data = _read_validated_party_json(staging, party_path)
         members: dict[str, Any] = data["members"]
@@ -3046,6 +3238,23 @@ def _apply_party_update_fallback(
             if role == "narrator":
                 raise ProtocolError("BAD_REQUEST", f"narrator '{member}' cannot be benched")
             target["role"] = to_role
+        elif action == "dismiss":
+            _check_party_dismissible(staging, data, member)
+            sold = _party_member_sale(target)
+            proceeds = sum(int(it["price"]) for it in sold)
+            gold_total: int | None = None
+            if "gold" in data or proceeds > 0:
+                gold_total = _party_int(data.get("gold")) + proceeds
+                data["gold"] = gold_total
+            members.pop(member, None)
+            combos = data.get("combos")
+            if isinstance(combos, list):
+                data["combos"] = [
+                    c
+                    for c in combos
+                    if not (isinstance(c, dict) and isinstance(c.get("members"), list) and member in c["members"])
+                ]
+            sale = {"sold_items": sold, "gold_gained": proceeds, "gold_total": gold_total}
         else:
             leave_entry = members.get(str(replace_member or ""))
             if not isinstance(leave_entry, dict):
@@ -3063,7 +3272,7 @@ def _apply_party_update_fallback(
             target["role"] = "active"
 
         atomic_write_text(party_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-        return data
+        return data, sale
 
 
 def is_human_user_message(msg: Any) -> bool:
