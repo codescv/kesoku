@@ -102,7 +102,7 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    per-session `seq` for persisted session events (`message.user`, `message.final`, `turn.event`, `media.*`,
    `state.sync`, `session.updated`, `memory.proposal*`); `sync.replay` re-sends them with their original ids, then
    `sync.done` (or `sync.reset` when the cursor predates retention). `StateWatcher` mirrors `$STAGING_DIR/notes.md`
-   (≤ 64 KiB, paired with `session.notes.get` / `session.notes.put`), `game/*.json`, and `context/*.md` into
+   (≤ 64 KiB, paired with `session.notes.get` / `session.notes.put`), `game/rules.json` (prioritized right after `notes.md` so `MAX_STATE_FILES` never starves session house rules), `game/*.json`, and `context/*.md` into
    `session.snapshot` and incremental `state.sync` events. Streaming previews (`stream.delta` / `stream.clear`,
    code-point offsets, per-round buffers) are never sequenced. `stream_min_interval_sec` is registered per chatbot
    (`Gateway.get_stream_min_interval`).
@@ -128,6 +128,10 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
     - `dismiss` removes an off-field member (`role` `reserve` / `support`); the player (`role=player` or `protagonist: true`), on-field members, other roles, and any request while `party.json` lists a living enemy (`hp > 0`) or an active `game/games.json` instance sits on `slots.phase == "combat"` are rejected with `BAD_REQUEST`. The engine runs `party dismiss --no-image --no-flip -- <member>`; its JSON receipt is normalized into `sold_items: [{slot, name, price}]`, `gold_gained`, `gold_total` (null when unknown) and optional `currency` on `party.update.result` (alongside `action` / `member`).
     - The in-process fallback sells every named `equip` item with the same deterministic rule (a recorded `cost` sells at 50%; otherwise `(20 + 10 × points) × (1 + (level − 1) // 2)` from `|hit| + |ac|`, the `dmg` modifier (+1 for dice) and 2 per `on_miss` / `on_crit` / `combo_gain` / `exclusive`), credits the proceeds once to the top-level `gold` (created only when something was sold), drops the member and any `combos` naming them, and writes atomically.
     - The queued `pending_events` line is game-agnostic (`party.update: dismissed <member> (sold <item> <price>, … for +<N> <currency>, total <T>, already credited).`, or `(no equipped gear to sell)`); an engine-provided `gm_note` is relayed verbatim as ` note: …` so game-specific narration rules stay in the game package.
+9. **`rules.update` actions (`gateway/chatbot/app/commands.py`, `protocol.py`, `adapter.py`)**: `add` / `update` / `retire` / `revive` / `pin` on `$STAGING_DIR/game/rules.json` (and rendered `$STAGING_DIR/context/50-rules.md`), delegated to `$AWD/skills/gm/gm.py rules ...` (argv list only, `STAGING_DIR` env, `GM_DIRECTOR=0`, no `USER_TURN`, `--` before positional rule ID/text) when present inside `$AWD`, else applied in-process under `game/.gm.lock`.
+    - Validates `text` (stripped, non-empty, `<= 400` UTF-8 bytes — oversize rejected with `VALIDATION_ERROR`), `scope` (`^[A-Za-z0-9_.-]{1,64}$`), `reason` (`<= 200` chars on `retire`), `pinned` (boolean on `pin`), `force_revive` (boolean on `add`/`update`), and rejects non-app/read-only foreign sessions cleanly.
+    - When `add` or `update` collides with a retired tombstone without `force_revive=True`, `ProtocolError` / `make_error` emits `code="RULE_TOMBSTONE_CONFLICT"` with `details={"tombstone_id": ..., "tombstone_text": ...}` in the error frame payload.
+    - Non-noop mutations trigger `state_watcher.scan(session_id)` (`state.sync`) and enqueue a sanitized `rules.update` summary into `app_session_prefs.pending_events` (skipped for `duplicate`, `already_active`, and unchanged `pin` state).
 
 ### 2.6 Hybrid Session Naming & Character Picker Cards (v0.3.14)
 

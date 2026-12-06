@@ -403,6 +403,7 @@ class AppChatbot(Chatbot):
             "character.list": r.handle_character_list,
             "roster.update": r.handle_roster_update,
             "party.update": r.handle_party_update,
+            "rules.update": r.handle_rules_update,
             "model.set": r.handle_model_set,
             "role.set": r.handle_role_set,
             "memory.list": r.handle_memory_list,
@@ -498,7 +499,9 @@ class AppChatbot(Chatbot):
             result = await handler(ctx, payload)
         except ProtocolError as e:
             logger.warning("App request '%s' rejected (%s): %s", event_type, e.code, e.message)
-            await self.send_raw(make_error(e.code, e.message, reply_to=req_id, device_id=device_id))
+            await self.send_raw(
+                make_error(e.code, e.message, reply_to=req_id, device_id=device_id, details=e.details)
+            )
             return
         except TimeoutError as e:
             # Expected under relay / engine stalls: log one line (no traceback rendering on the event loop). Only

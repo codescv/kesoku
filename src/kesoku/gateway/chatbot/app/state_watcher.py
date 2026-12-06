@@ -22,6 +22,7 @@ logger = setup_logger(__name__)
 STATE_JSON_DIR = "game"
 STATE_TEXT_DIR = "context"
 NOTES_REL = "notes.md"
+RULES_REL = "game/rules.json"
 CONTEXT_TEXT_MAX_BYTES = 8 * 1024
 NOTES_TEXT_MAX_BYTES = 64 * 1024
 STATE_JSON_MAX_BYTES = 512 * 1024
@@ -63,6 +64,14 @@ def _read_state_files_sync(staging_dir: str) -> dict[str, tuple[tuple[int, int],
             out[NOTES_REL] = ((st.st_mtime_ns, st.st_size), notes_path)
     except OSError:
         pass
+    # Prioritize `game/rules.json` right after `notes.md` so `MAX_STATE_FILES` never starves session house rules.
+    rules_path = os.path.join(staging_dir, STATE_JSON_DIR, "rules.json")
+    try:
+        if os.path.isfile(rules_path) and realpath_within(staging_dir, rules_path):
+            st = os.stat(rules_path)
+            out[RULES_REL] = ((st.st_mtime_ns, st.st_size), rules_path)
+    except OSError:
+        pass
     for sub, suffix in ((STATE_JSON_DIR, ".json"), (STATE_TEXT_DIR, ".md")):
         base = os.path.join(staging_dir, sub)
         if not os.path.isdir(base) or not realpath_within(staging_dir, base):
@@ -74,6 +83,9 @@ def _read_state_files_sync(staging_dir: str) -> dict[str, tuple[tuple[int, int],
         for name in names:
             if not name.endswith(suffix) or name.startswith("."):
                 continue
+            rel = f"{sub}/{name}"
+            if rel in out:
+                continue
             path = os.path.join(base, name)
             try:
                 if not os.path.isfile(path) or not realpath_within(staging_dir, path):
@@ -81,7 +93,7 @@ def _read_state_files_sync(staging_dir: str) -> dict[str, tuple[tuple[int, int],
                 st = os.stat(path)
             except OSError:
                 continue
-            out[f"{sub}/{name}"] = ((st.st_mtime_ns, st.st_size), path)
+            out[rel] = ((st.st_mtime_ns, st.st_size), path)
             if len(out) >= MAX_STATE_FILES:
                 return out
     if _MISTAKES_REL not in out and len(out) < MAX_STATE_FILES and any(k in out for k in _MISTAKES_TRIGGERS):

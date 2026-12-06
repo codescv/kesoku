@@ -196,7 +196,9 @@ def test_protocol_envelope_and_binary_frames() -> None:
     assert reply_type_for("character.list") == "character.list.result"
     assert reply_type_for("roster.update") == "roster.update.result"
     assert reply_type_for("party.update") == "party.update.result"
+    assert reply_type_for("rules.update") == "rules.update.result"
     assert LIMITS["MODE_PREFS_MAX_BYTES"] == 4096
+    assert LIMITS["RULE_TEXT_MAX_BYTES"] == 400
 
 
 def test_stream_interval_registration(env) -> None:

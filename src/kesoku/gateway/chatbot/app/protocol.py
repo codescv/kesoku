@@ -61,11 +61,13 @@ ERROR_CODES = frozenset(
         "RATE_LIMITED",
         "BUSY",
         "BAD_REQUEST",
+        "VALIDATION_ERROR",
         "NOT_FOUND",
         "TURN_BUSY",
         "PERSONA_BUILTIN",
         "AVATAR_SOURCE_INVALID",
         "PROPOSAL_NOT_PENDING",
+        "RULE_TOMBSTONE_CONFLICT",
         "INTERNAL",
     }
 )
@@ -99,18 +101,27 @@ LIMITS: dict[str, int] = {
     "REPLAY_LIMIT_MAX": 500,
     "MESSAGE_TEXT_MAX_CHARS": 32000,
     "ATTACHMENTS_MAX": 10,
+    "RULE_TEXT_MAX_BYTES": 400,
+    "RULE_REASON_MAX_CHARS": 200,
 }
 
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
 class ProtocolError(Exception):
-    """A request-level failure mapped to an `error{code, message}` reply."""
+    """A request-level failure mapped to an `error{code, message, details?}` reply."""
 
-    def __init__(self, code: str, message: str = "") -> None:
+    def __init__(
+        self,
+        code: str,
+        message: str = "",
+        *,
+        details: dict[str, Any] | None = None,
+    ) -> None:
         """Initialize with a protocol error code (unknown codes become `INTERNAL`)."""
         self.code = code if code in ERROR_CODES else "INTERNAL"
         self.message = message or self.code
+        self.details = dict(details) if isinstance(details, dict) else None
         super().__init__(f"{self.code}: {self.message}")
 
 
@@ -181,12 +192,21 @@ def make_envelope(
     return env
 
 
-def make_error(code: str, message: str, *, reply_to: str | None = None, device_id: str | None = None) -> dict:
+def make_error(
+    code: str,
+    message: str,
+    *,
+    reply_to: str | None = None,
+    device_id: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> dict:
     """Build an `error` envelope."""
     safe_code = code if code in ERROR_CODES else "INTERNAL"
     payload: dict[str, Any] = {"code": safe_code, "message": message[:500]}
     if reply_to is not None:
         payload["reply_to"] = reply_to
+    if details:
+        payload["details"] = details
     return make_envelope("error", payload, reply_to=reply_to, device_id=device_id)
 
 
