@@ -344,3 +344,11 @@ def test_apply_reply_channel_rule_inserts_after_formatting_rules() -> None:
 
     assert apply_reply_channel_rule("Custom prompt.", REPLY_MARKER) == f"Custom prompt.\n\n{rule}"
     assert apply_reply_channel_rule(None, REPLY_MARKER) == rule
+
+
+def test_output_formatting_teaches_badges_and_mutex_groups() -> None:
+    """Optional `badge` / `badge_tone` tones / `mutex_group` are documented without adding a second ui example."""
+    text = OUTPUT_FORMATTING_INSTRUCTIONS
+    for token in ("badge?", "badge_tone?", "mutex_group?", "accent|warn|danger|primary|muted", "multiselect"):
+        assert token in text
+    assert text.count("```ui") == 1

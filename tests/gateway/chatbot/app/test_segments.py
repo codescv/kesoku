@@ -577,3 +577,62 @@ def test_single_select_structured_options_emit_all_metadata_without_cards(tmp_pa
         {"value": "taxi", "name": "Taxi", "subtitle": "cost: $40", "group": "Fast"},
         {"value": "bus", "name": "Bus", "subtitle": "[note] slow", "group": "Cheap"},
     ]
+
+
+def test_badges_and_mutex_groups_forwarded_in_choice_items(tmp_path: Path) -> None:
+    """`badge`, `badge_tone` and `mutex_group` reach the wire `choice_items` (metadata-only, no forced cards)."""
+    seg_mod._registry_cache.clear()
+    content = (
+        "```ui\ntype: multiselect\nprompt: Pick\noptions:\n"
+        "  - {name: A, badge: new, badge_tone: warn, mutex_group: m}\n"
+        "  - {name: B, mutex: m}\n"
+        "  - C\n```"
+    )
+    q = next(s for s in parse_message_content(content, rich_blocks=True) if s["type"] == "question")
+    wire = _wire(q, tmp_path)
+    assert "layout" not in wire
+    assert wire["choice_items"] == [
+        {"value": "A", "name": "A", "badge": "new", "badge_tone": "warn", "mutex_group": "m"},
+        {"value": "B", "name": "B", "mutex_group": "m"},
+        {"value": "C"},
+    ]
+
+
+def test_badge_only_options_count_as_rich_metadata(tmp_path: Path) -> None:
+    """A badge alone (identical name/value, no subtitle/group) still emits `choice_items`."""
+    seg_mod._registry_cache.clear()
+    content = "```ui\nprompt: Pick\noptions:\n  - {value: A, badge: hot}\n  - B\n```"
+    q = next(s for s in parse_message_content(content, rich_blocks=True) if s["type"] == "question")
+    assert _wire(q, tmp_path)["choice_items"] == [{"value": "A", "badge": "hot"}, {"value": "B"}]
+
+
+def test_explicit_cards_forward_badges_and_mutex_groups(workspace: Path) -> None:
+    """Explicit `layout: cards` keeps badge / mutex metadata next to registry avatars."""
+    content = (
+        "```ui\ntype: multiselect\nprompt: Pick\nlayout: cards\noptions:\n"
+        "  - {name: 星野凛, badge: lead, badge_tone: primary, mutex_group: m}\n"
+        "  - {name: 青木芽衣, mutex_group: m}\n```"
+    )
+    q = next(s for s in parse_message_content(content, rich_blocks=True) if s["type"] == "question")
+    wire = _wire(q, workspace)
+    assert wire["layout"] == "cards"
+    first, second = wire["choice_items"]
+    assert (first["badge"], first["badge_tone"], first["mutex_group"]) == ("lead", "primary", "m")
+    assert second["mutex_group"] == "m" and "badge" not in second
+    assert first["avatar"] == "characters/a_solo/images/rin_solo.jpg"
+
+
+def test_mutex_grouped_character_options_skip_auto_cards(workspace: Path) -> None:
+    """Options with `mutex_group` (and no `group`) matching registered characters skip auto-cards."""
+    content = (
+        "```ui\ntype: multiselect\nprompt: Pick\noptions:\n"
+        "  - {name: 星野凛, mutex_group: m}\n"
+        "  - {name: 青木芽衣, mutex_group: m}\n```"
+    )
+    q = next(s for s in parse_message_content(content, rich_blocks=True) if s["type"] == "question")
+    wire = _wire(q, workspace)
+    assert "layout" not in wire
+    assert wire["choice_items"] == [
+        {"value": "星野凛", "name": "星野凛", "mutex_group": "m"},
+        {"value": "青木芽衣", "name": "青木芽衣", "mutex_group": "m"},
+    ]

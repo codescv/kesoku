@@ -134,6 +134,17 @@ def build_question_spec(
             if labels != options or any(subtitles):
                 spec["labels"] = labels
                 spec["subtitles"] = subtitles
+        # Optional badges / cross-group mutex keys, aligned with `options` (positionally when aligned, else by value).
+        by_value = {
+            str(i.get("value") or "").strip(): i for i in option_items if isinstance(i, dict) and i.get("value")
+        }
+        metas = [option_items[i] if aligned else by_value.get(options[i], {}) for i in range(len(options))]
+        badges = [str(m.get("badge") or "").strip() for m in metas]
+        mutex_groups = [str(m.get("mutex_group") or "").strip() or None for m in metas]
+        if any(badges):
+            spec["badges"] = badges
+        if any(mutex_groups):
+            spec["mutex_groups"] = mutex_groups
     return spec
 
 
@@ -151,6 +162,35 @@ def _spec_subtitles(spec: dict[str, Any], options: list[str]) -> list[str]:
     if isinstance(raw, list) and len(raw) == len(options):
         return [str(sub).strip() if sub is not None else "" for sub in raw]
     return [""] * len(options)
+
+
+def _spec_item_field(spec: dict[str, Any], options: list[str], key: str, field: str) -> list[str]:
+    """Return a per-option string field aligned with `options` from `spec[key]` (or legacy `option_items`)."""
+    raw = spec.get(key)
+    if isinstance(raw, list) and len(raw) == len(options):
+        return [str(x).strip() if x is not None else "" for x in raw]
+    items = spec.get("option_items")
+    if isinstance(items, list):
+        by_value = {
+            str(i.get("value") or "").strip(): str(i.get(field) or "").strip() for i in items if isinstance(i, dict)
+        }
+        return [by_value.get(opt, "") for opt in options]
+    return [""] * len(options)
+
+
+def _spec_badges(spec: dict[str, Any], options: list[str]) -> list[str]:
+    """Return per-option badges aligned with `options` (empty strings for legacy rows without `badges`)."""
+    return _spec_item_field(spec, options, "badges", "badge")
+
+
+def _spec_mutex_groups(spec: dict[str, Any], options: list[str]) -> list[str | None]:
+    """Return per-option mutex group keys aligned with `options` (None when absent, incl. legacy rows)."""
+    return [g or None for g in _spec_item_field(spec, options, "mutex_groups", "mutex_group")]
+
+
+def _with_badge(label: str, badge: str) -> str:
+    """Prefix `label` with `[badge] ` when a badge is present."""
+    return f"[{badge}] {label}" if badge else label
 
 
 def _spec_groups(spec: dict[str, Any]) -> dict[str, str]:
@@ -221,10 +261,11 @@ def build_question_embed(spec: dict[str, Any]) -> discord.Embed:
         color=EMBED_COLOR_ANSWERED if is_closed(spec) else discord.Color.blurple(),
     )
     options = list(spec.get("options", []))
-    labels = _spec_labels(spec, options)
+    badges = _spec_badges(spec, options)
+    labels = [_with_badge(lb, bd) for lb, bd in zip(_spec_labels(spec, options), badges)]
     subtitles = _spec_subtitles(spec, options)
     lettered = uses_short_labels(spec) or (uses_select(spec) and any(len(lb) > MAX_SELECT_LABEL_LEN for lb in labels))
-    if lettered or any(subtitles):
+    if lettered or any(subtitles) or any(badges):
         lines: list[str] = []
         for idx, (label, sub) in enumerate(zip(labels, subtitles)):
             head = f"**{chr(ord('A') + idx)}.** {label}" if lettered else f"**{label}**"
@@ -390,6 +431,8 @@ def build_question_view(
     chosen_list = list(chosen if chosen is not None else spec.get("chosen", []))
     labels = _spec_labels(spec, options)
     if uses_select(spec):
+        badges = _spec_badges(spec, options)
+        labels = [_with_badge(lb, bd) for lb, bd in zip(labels, badges)]
         opt_groups = _spec_option_groups(spec, options)
         subtitles = _spec_subtitles(spec, options)
         view.add_item(
@@ -480,27 +523,27 @@ async def handle_question_answer(
         previously = [i for i in spec.get("chosen", []) if isinstance(i, int) and 0 <= i < len(options)]
         if spec.get("multi"):
             valid = sorted(valid)[: int(spec.get("max", len(options)))]
-            opt_groups = _spec_option_groups(spec, options)
-            if any(opt_groups):
-                seen_groups: dict[str, int] = {}
-                conflicts: list[str] = []
+            # Mutual exclusion: at most one pick per `group` section and per cross-group `mutex_group` key.
+            conflicts: list[str] = []
+            for keys in (_spec_option_groups(spec, options), _spec_mutex_groups(spec, options)):
+                seen: set[str] = set()
                 for i in valid:
-                    grp = opt_groups[i]
-                    if not grp:
+                    key = keys[i]
+                    if not key:
                         continue
-                    if grp in seen_groups:
-                        if grp not in conflicts:
-                            conflicts.append(grp)
+                    if key in seen:
+                        if key not in conflicts:
+                            conflicts.append(key)
                     else:
-                        seen_groups[grp] = i
-                if conflicts:
-                    conflict_list = "、".join(conflicts)
-                    await _notify(
-                        interaction,
-                        acked,
-                        f"⚠️ 同一分组只能选择一项（冲突分组：{conflict_list}），请重新选择。",
-                    )
-                    return
+                        seen.add(key)
+            if conflicts:
+                conflict_list = "、".join(conflicts)
+                await _notify(
+                    interaction,
+                    acked,
+                    f"⚠️ 同一分组只能选择一项（冲突分组：{conflict_list}），请重新选择。",
+                )
+                return
             content = format_multi_selection([options[i] for i in valid])
             chosen, answered, closed = valid, content, True
         elif uses_select(spec):

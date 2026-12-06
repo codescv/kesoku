@@ -142,11 +142,15 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
      `provisional` titles (user still in a menu/setup step) are refined on later turns; `auto` titles are final unless
      a context title appears.
 3. **Structured ```` ```ui ```` options (`utils/ui_markup.py`)**: options of both `select` and `multiselect` may be
-   mappings `{value?, name?, label?, subtitle?, desc?, avatar?, group?}` plus an optional `layout: cards|list`.
+   mappings `{value?, name?, label?, subtitle?, desc?, avatar?, group?, badge?, badge_tone?, mutex_group?}` plus an
+   optional `layout: cards|list`.
    `UiQuestion.options` stays `list[str]` (canonical `value`, else `name（subtitle）`, else `name`) so every platform is
    unaffected; metadata lives in `UiQuestion.option_items` and is only emitted on rich (`rich_blocks=True`) question
    segments. Prompt rule: `name` short, `subtitle` = cost/risk/trade-off, a concise unique `value` when the default
-   would be long; `group` makes `multiselect` options mutually exclusive per group. An unconditional pre-pass quotes
+   would be long; `group` makes `multiselect` options mutually exclusive per group. `badge` is a short label prefix
+   (`[badge] name` on text platforms), `badge_tone` a color hint kept only for `accent|warn|danger|primary|muted`
+   (unknown tones are dropped), and `mutex_group` (alias `mutex`) a cross-group exclusion key enforced by Discord
+   multiselect answers alongside `group`. An unconditional pre-pass quotes
    unquoted option-field scalars YAML would misread (`: `, ` #`, leading indicators incl. `#`/`- `, `Yes`/`off`
    words, half-quoted text; real `|`/`>` block scalars with an indented body are kept), strict parsing falls back
    when a field still loads as a list/mapping/bool/date, and the lenient fallback recognizes block/flow option

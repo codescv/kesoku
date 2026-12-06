@@ -97,9 +97,10 @@ async for msg in self.gateway.listen(
     ```` ```ui ```` YAML 代码块（`type: select|multiselect`、`prompt`、`options`、可选 `max`），或旧的
     `[question: 题干 || a | b]`（`multi=false`）。只有第一个 ```` ```ui ```` 块可交互；其余或无效的块保留为文本
     （记录 warning）。解析工具位于 `kesoku.utils.ui_markup`。`select` 与 `multiselect` 的选项都可以是映射
-    `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`（`choices` 仍为纯字符串，即规范的 `value`，默认
-    `name（subtitle）`）；`rich_blocks=True` 时该 segment 还会附带可选的 `layout`（`cards`/`list`）与 `option_items`。
-    非 rich segment 中，若结构化选项的显示文本与 `value` 不同，会附带 `choice_labels`（`name — subtitle`）：
+    `{value?, name?, label?, subtitle?, desc?, avatar?, group?, badge?, badge_tone?, mutex_group?}`（`choices` 仍为纯字符串，
+    即规范的 `value`，默认 `name（subtitle）`；`badge_tone` 仅保留 `accent|warn|danger|primary|muted`，`mutex` 为
+    `mutex_group` 的别名，`mutex_group` 在 `multiselect` 中跨 `group` 互斥）；`rich_blocks=True` 时该 segment 还会附带可选的 `layout`（`cards`/`list`）与 `option_items`。
+    非 rich segment 中，若结构化选项的显示文本与 `value` 不同，会附带 `choice_labels`（`name — subtitle`，有 `badge` 时前缀 `[badge] `）：
     `question_text_only = True` 的纯文本适配器（微信）改为以 `send_question_as_text(question, choice_labels, ...)`
     发送；交互式适配器仍收到 `choices`（值）；Google Chat（无选项按钮）的多选文本列表与单选问题卡片的选项列表都改用 `choice_labels`。
 *   `{"type": "details", "title": "...", "body": "..."}`：来自 `<details><summary>标题</summary>正文</details>`。

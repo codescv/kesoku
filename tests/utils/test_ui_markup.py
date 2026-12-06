@@ -665,3 +665,74 @@ def test_lenient_top_level_block_prompt_and_dash_only_items() -> None:
     assert q is not None
     assert q.prompt == "Line 1\nLine 2"
     assert q.options == ["Taxi（risk: x）", "Bus（slow）"]
+
+
+# ---------------------------------------------------------------------------
+# Option badges and cross-group mutex keys
+# ---------------------------------------------------------------------------
+
+
+def test_badges_and_mutex_strict_yaml_block_style() -> None:
+    """Block-style options keep `badge`, a known `badge_tone` (lowercased) and `mutex_group`."""
+    q = parse_ui_block_body(
+        "type: multiselect\nprompt: P\noptions:\n"
+        "  - name: Alpha\n    badge: new\n    badge_tone: Accent\n    group: G1\n    mutex_group: m\n"
+        "  - name: Beta\n    group: G2\n    mutex_group: m\n"
+    )
+    assert q is not None
+    assert q.option_items == (
+        {"value": "Alpha", "name": "Alpha", "group": "G1", "badge": "new", "badge_tone": "accent", "mutex_group": "m"},
+        {"value": "Beta", "name": "Beta", "group": "G2", "mutex_group": "m"},
+    )
+    assert q.options == ["Alpha", "Beta"]
+
+
+def test_badge_prepass_quoting_keeps_brackets_colons_and_bool_words() -> None:
+    """Unquoted badges with YAML indicators, `: ` or bool words survive the pre-pass verbatim."""
+    q = parse_ui_block_body(
+        "prompt: P\noptions:\n"
+        "  - name: A\n    badge: [new]\n"
+        "  - name: B\n    badge: risk: high\n"
+        "  - name: C\n    badge: Yes\n"
+        "  - name: D\n    badge: -2\n"
+    )
+    assert q is not None
+    assert [i.get("badge") for i in q.option_items] == ["[new]", "risk: high", "Yes", "-2"]
+
+
+def test_badges_in_flow_options_and_mutex_alias() -> None:
+    """Flow mappings accept badge fields (values verbatim) and `mutex` aliases `mutex_group`."""
+    q = parse_ui_block_body(
+        "type: multiselect\nprompt: P\noptions:\n"
+        "  - {name: A, badge: hot: x, badge_tone: danger, mutex: z}\n"
+        "  - {name: B, mutex: z}\n"
+        "  - Plain\n"
+    )
+    assert q is not None
+    assert q.option_items == (
+        {"value": "A", "name": "A", "badge": "hot: x", "badge_tone": "danger", "mutex_group": "z"},
+        {"value": "B", "name": "B", "mutex_group": "z"},
+        {"value": "Plain"},
+    )
+
+
+def test_unknown_badge_tone_is_dropped_without_failing() -> None:
+    """An unrecognized `badge_tone` is silently ignored; the badge and the question survive."""
+    q = parse_ui_block_body("prompt: P\noptions:\n  - name: A\n    badge: x\n    badge_tone: rainbow\n  - B\n")
+    assert q is not None
+    assert q.option_items[0] == {"value": "A", "name": "A", "badge": "x"}
+    assert q.options == ["A", "B"]
+
+
+def test_display_labels_prefix_badges_and_plain_questions_stay_empty() -> None:
+    """`display_labels()` prefixes `[badge] `; plain questions and badge-free identical labels return []."""
+    q = parse_ui_block_body(
+        "prompt: P\noptions:\n  - {name: A, subtitle: s, badge: new}\n  - {value: B, badge: \"-1\"}\n  - C\n"
+    )
+    assert q is not None
+    assert q.display_labels() == ["[new] A — s", "[-1] B", "C"]
+    assert q.to_segment()["choice_labels"] == ["[new] A — s", "[-1] B", "C"]
+    plain = parse_ui_block_body("prompt: P\noptions:\n  - a\n  - b\n")
+    assert plain is not None and plain.display_labels() == []
+    same = parse_ui_block_body("prompt: P\noptions:\n  - {value: a, mutex_group: m}\n  - b\n")
+    assert same is not None and same.display_labels() == []

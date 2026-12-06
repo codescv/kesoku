@@ -376,7 +376,7 @@ def _explicit_choice_items(
     for idx, choice in enumerate(choices):
         meta = _meta_for_choice(idx, choice, option_items, by_value)
         item: dict[str, Any] = {"value": choice}
-        for field in ("name", "subtitle", "avatar", "group"):
+        for field in ("name", "subtitle", "avatar", "group", "badge", "badge_tone", "mutex_group"):
             if meta.get(field):
                 item[field] = str(meta[field])
         if "avatar" not in item:
@@ -396,13 +396,13 @@ def _metadata_choice_items(
     choices: list[str],
     option_items: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Build `choice_items` from structured `option_items` (`value`, `name?`, `subtitle?`, `group?`)."""
+    """Build `choice_items` from structured `option_items` (`value`, `name?`, `subtitle?`, `group?`, `badge?`, ...)."""
     by_value = {str(i.get("value")): i for i in option_items if isinstance(i, dict) and i.get("value")}
     out: list[dict[str, Any]] = []
     for idx, choice in enumerate(choices):
         meta = _meta_for_choice(idx, choice, option_items, by_value)
         entry: dict[str, Any] = {"value": choice}
-        for field in ("name", "subtitle", "group"):
+        for field in ("name", "subtitle", "group", "badge", "badge_tone", "mutex_group"):
             if meta.get(field):
                 entry[field] = str(meta[field])
         out.append(entry)
@@ -456,8 +456,9 @@ def enrich_question_segment(
 
     Cards are emitted for explicit `layout: cards` / explicit option avatars, or when the plain options are
     auto-detected as a character picker (see `_auto_choice_items`). An explicit `layout: list` disables
-    auto-detection. When structured `option_items` carry rich metadata (`subtitle`, `group`, or a distinct
-    `name`) without `layout: cards` / avatars, `choice_items` is still populated without forcing `cards`.
+    auto-detection (as do `group` / `mutex_group` options). When structured `option_items` carry rich metadata
+    (`subtitle`, `group`, `badge`, `mutex_group`, or a distinct `name`) without `layout: cards` / avatars,
+    `choice_items` is still populated without forcing `cards`.
     """
     choices = [str(c) for c in item.get("choices") or []]
     if not choices:
@@ -465,9 +466,13 @@ def enrich_question_segment(
     layout = seg.get("layout")
     option_items = [i for i in seg.get("option_items") or [] if isinstance(i, dict)]
     explicit_cards = layout == "cards" or any(i.get("avatar") for i in option_items)
-    has_group = any(i.get("group") for i in option_items)
+    has_group = any(i.get("group") or i.get("mutex_group") for i in option_items)
     has_rich_meta = any(
-        i.get("subtitle") or i.get("group") or (i.get("name") and i.get("name") != i.get("value"))
+        i.get("subtitle")
+        or i.get("group")
+        or i.get("badge")
+        or i.get("mutex_group")
+        or (i.get("name") and i.get("name") != i.get("value"))
         for i in option_items
     )
     if layout == "list" and not explicit_cards:

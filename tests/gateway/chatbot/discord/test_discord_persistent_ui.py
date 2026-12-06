@@ -603,3 +603,106 @@ async def test_reroll_marker_in_display_name_closes_card(registered: tuple[objec
     await db.save_ui_prompt("s", "m2", pui.build_question_spec("Q", ["a", "reroll"], False, 1, option_items=items))
     await pui.QuestionButton("s", "m2", 0).callback(_interaction(client))
     assert db.rows[("s", "m2")]["closed"] is True
+
+
+# ---------------------------------------------------------------------------
+# Badges and cross-group mutex keys
+# ---------------------------------------------------------------------------
+
+
+def test_spec_stores_badges_and_mutex_groups_only_when_present() -> None:
+    """`badges` / `mutex_groups` are aligned lists stored only when any entry is set."""
+    items = [
+        {"value": "A", "name": "A", "badge": "new", "mutex_group": "m"},
+        {"value": "B", "name": "B"},
+        {"value": "C", "name": "C", "mutex_group": "m"},
+    ]
+    spec = pui.build_question_spec("Q", ["A", "B", "C"], True, 3, option_items=items)
+    assert spec["badges"] == ["new", "", ""]
+    assert spec["mutex_groups"] == ["m", None, "m"]
+    plain = pui.build_question_spec("Q", ["A", "B"], True, 2, option_items=[{"value": "A"}, {"value": "B"}])
+    assert "badges" not in plain and "mutex_groups" not in plain
+
+
+def test_badges_render_in_embed_and_select_labels() -> None:
+    """Badges prefix embed option lines and select labels (capped at Discord's 100 chars); buttons keep names."""
+    items = [{"value": "A", "name": "Alpha", "badge": "new"}, {"value": "B", "name": "Beta"}]
+    buttons_spec = pui.build_question_spec("Q", ["A", "B"], False, 1, option_items=items)
+    assert [c.item.label for c in pui.build_question_view("s", "m", buttons_spec).children] == ["Alpha", "Beta"]
+    assert pui.build_question_embed(buttons_spec).description == "**[new] Alpha**\n**Beta**"
+
+    long_items = [{"value": "A", "name": "x" * 98, "badge": "hot"}, {"value": "B", "name": "Beta", "badge": "-1"}]
+    select_spec = pui.build_question_spec("Q", ["A", "B"], True, 2, option_items=long_items)
+    (select,) = [c.item for c in pui.build_question_view("s", "m", select_spec).children]
+    labels = [o.label for o in select.options]
+    assert labels[1] == "[-1] Beta"
+    assert labels[0].startswith("A. [hot] ") and len(labels[0]) == pui.MAX_SELECT_LABEL_LEN
+    assert [o.value for o in select.options] == ["0", "1"]
+
+
+def test_legacy_rows_without_badges_or_mutex_groups_fall_back() -> None:
+    """Rows stored before badges/mutex existed (or with mismatched lists) render and resolve as before."""
+    spec = {"type": "question", "prompt": "Q", "options": ["a", "b"], "multi": True, "max": 2}
+    assert pui._spec_badges(spec, ["a", "b"]) == ["", ""]
+    assert pui._spec_mutex_groups(spec, ["a", "b"]) == [None, None]
+    (select,) = [c.item for c in pui.build_question_view("s", "m", spec).children]
+    assert [o.label for o in select.options] == ["a", "b"]
+    assert pui.build_question_embed(spec).description is None
+    spec["badges"] = ["only one"]
+    spec["mutex_groups"] = ["x", "y", "z"]
+    assert pui._spec_badges(spec, ["a", "b"]) == ["", ""]
+    assert pui._spec_mutex_groups(spec, ["a", "b"]) == [None, None]
+    # Older specs carrying raw `option_items` resolve per value.
+    legacy = {"options": ["a", "b"], "option_items": [{"value": "b", "badge": "x", "mutex_group": "k"}]}
+    assert pui._spec_badges(legacy, ["a", "b"]) == ["", "x"]
+    assert pui._spec_mutex_groups(legacy, ["a", "b"]) == [None, "k"]
+
+
+@pytest.mark.asyncio
+async def test_multiselect_mutex_group_is_enforced_across_groups(
+    registered: tuple[object, _MemoryDB, MagicMock],
+) -> None:
+    """Options in different `group`s sharing a `mutex_group` cannot be picked together; groups still apply."""
+    client, db, chatbot = registered
+    option_items = [
+        {"value": "A1", "group": "Alice", "mutex_group": "slot"},
+        {"value": "A2", "group": "Alice"},
+        {"value": "B1", "group": "Bob", "mutex_group": "slot"},
+        {"value": "B2", "group": "Bob"},
+    ]
+    spec = pui.build_question_spec("Plan", ["A1", "A2", "B1", "B2"], True, 4, option_items=option_items)
+    await db.save_ui_prompt("s", "m", spec)
+
+    cross = _interaction(client, values=["0", "2"])
+    await pui.QuestionSelect("s", "m").callback(cross)
+    assert "slot" in cross.followup.send.call_args.args[0]
+    chatbot.gateway.post.assert_not_awaited()
+    assert not pui.is_closed(db.rows[("s", "m")])
+
+    same_group = _interaction(client, values=["1", "0"])
+    await pui.QuestionSelect("s", "m").callback(same_group)
+    assert "Alice" in same_group.followup.send.call_args.args[0]
+    chatbot.gateway.post.assert_not_awaited()
+
+    good = _interaction(client, values=["0", "3"])
+    await pui.QuestionSelect("s", "m").callback(good)
+    chatbot.gateway.post.assert_awaited_once()
+    assert chatbot.gateway.post.call_args.args[0].content == "选择：A1；B2"
+    assert db.rows[("s", "m")]["closed"] is True
+
+
+@pytest.mark.asyncio
+async def test_multiselect_mutex_group_without_any_group(registered: tuple[object, _MemoryDB, MagicMock]) -> None:
+    """`mutex_group` alone (no `group` sections) is enforced on multiselect submits."""
+    client, db, chatbot = registered
+    option_items = [{"value": "x", "mutex_group": "k"}, {"value": "y", "mutex_group": "k"}, {"value": "z"}]
+    spec = pui.build_question_spec("Q", ["x", "y", "z"], True, 3, option_items=option_items)
+    assert "groups" not in spec
+    await db.save_ui_prompt("s", "m", spec)
+    bad = _interaction(client, values=["0", "1", "2"])
+    await pui.QuestionSelect("s", "m").callback(bad)
+    assert "k" in bad.followup.send.call_args.args[0]
+    chatbot.gateway.post.assert_not_awaited()
+    good = _interaction(client, values=["1", "2"])
+    await pui.QuestionSelect("s", "m").callback(good)
+    assert chatbot.gateway.post.call_args.args[0].content == "选择：y；z"

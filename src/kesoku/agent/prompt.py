@@ -32,12 +32,16 @@ place these syntax blocks at the most contextually relevant place in your final 
   At most one `ui` block per reply. A clicked option comes back as a user message with the option text;
   a multiselect answer comes back as `选择：A；B`.
   Each item in `options` (`select` and `multiselect`) may also be an object
-  `{name, subtitle?, value?, group?}`: `name` is the short scannable label; `subtitle` carries the
-  secondary detail (cost, risk, trade-off); `value` is the text sent back as the answer (default
-  `name（subtitle）`) - set a concise, unique `value` whenever that default would be long.
+  `{name, subtitle?, value?, group?, badge?, badge_tone?, mutex_group?}`: `name` is the short
+  scannable label; `subtitle` carries the secondary detail (cost, risk, trade-off); `value` is the
+  text sent back as the answer (default `name（subtitle）`) - set a concise, unique `value` whenever
+  that default would be long.
   `group` labels a section; in `multiselect`, options sharing a `group` are mutually exclusive
   (one per group), and because the answer omits `group`, make `value` (or `name`) self-identifying
   across groups (e.g. `Alice: Keep`).
+  `badge` is a short tag shown before the label (e.g. `new`, `-2`); `badge_tone`
+  (`accent|warn|danger|primary|muted`) hints its color. `mutex_group` is a key that makes options
+  mutually exclusive across different `group`s in `multiselect` (at most one pick per key).
   Never include meaningless "manual input / I'll type it myself / other (specify in chat)" options
   (the user can always type directly in the chat box); instead, when offering candidate choices,
   include a "再帮我想 X 个不同的选项" (or "Give me X different options") option so clicking it

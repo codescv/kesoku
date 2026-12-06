@@ -15,10 +15,13 @@ Supported markup (platform-neutral; adapters decide how to render it):
       ```
 
   Options of both `select` and `multiselect` may also be mappings
-  `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`; the canonical answer string is `value`, else
-  `name（subtitle）`, else `name`/`label`. `group` labels a section (in `multiselect`, options sharing a `group` are
-  mutually exclusive). Their metadata is exposed as `UiQuestion.option_items` for rich clients while `options`
-  stays a plain `list[str]`; `UiQuestion.display_labels()` gives text-only platforms `name — subtitle` labels.
+  `{value?, name?, label?, subtitle?, desc?, avatar?, group?, badge?, badge_tone?, mutex_group?}`; the canonical
+  answer string is `value`, else `name（subtitle）`, else `name`/`label`. `group` labels a section (in `multiselect`,
+  options sharing a `group` are mutually exclusive). `badge` is a short tag shown before the label, `badge_tone`
+  (`accent|warn|danger|primary|muted`) a color hint, and `mutex_group` (alias `mutex`) a mutual-exclusion key that
+  works across `group` sections in `multiselect`. Their metadata is exposed as `UiQuestion.option_items` for rich
+  clients while `options` stays a plain `list[str]`; `UiQuestion.display_labels()` gives text-only platforms
+  `[badge] name — subtitle` labels.
   Unquoted option-field scalars are kept verbatim (`subtitle: [cost] $40`, `name: *bold*`, `subtitle: a #1`,
   flow `{name: a, subtitle: risk: x}`).
 
@@ -44,7 +47,11 @@ UI_TYPE_MULTISELECT = "multiselect"
 UI_TYPES = (UI_TYPE_SELECT, UI_TYPE_MULTISELECT)
 UI_LAYOUTS = ("cards", "list")
 # Recognized keys of a structured option mapping (any other key means an accidental YAML mapping).
-_OPTION_ITEM_KEYS = frozenset({"value", "name", "label", "subtitle", "desc", "avatar", "group"})
+_OPTION_ITEM_KEYS = frozenset(
+    {"value", "name", "label", "subtitle", "desc", "avatar", "group", "badge", "badge_tone", "mutex_group", "mutex"}
+)
+# Recognized `badge_tone` values (presentation hints; unknown tones are silently dropped).
+_BADGE_TONES = frozenset({"accent", "warn", "danger", "primary", "muted"})
 
 MULTI_SELECT_PREFIX = "选择："
 MULTI_SELECT_SEPARATOR = "；"
@@ -60,7 +67,8 @@ DETAILS_RE = re.compile(
 # Lenient fallback parsing of a YAML-ish body: top-level `key: value` lines and `- item` list lines.
 _TOP_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>.*)$")
 _SCALAR_FIELD_RE = re.compile(
-    r"^(?P<prefix>[ \t]*(?:-[ \t]+)?(?P<key>prompt|value|name|label|subtitle|desc|group)[ \t]*:[ \t]*)"
+    r"^(?P<prefix>[ \t]*(?:-[ \t]+)?"
+    r"(?P<key>prompt|value|name|label|subtitle|desc|group|badge_tone|badge|mutex_group|mutex)[ \t]*:[ \t]*)"
     r"(?P<value>.+?)[ \t]*$",
     re.IGNORECASE,
 )
@@ -78,13 +86,14 @@ _YAML_INDICATOR_ONLY = frozenset({"-", "?", ":", "~"})
 # Plain scalars YAML would resolve to booleans / null instead of text (YAML 1.1, as used by PyYAML).
 _YAML_NON_TEXT_WORDS = frozenset({"yes", "no", "true", "false", "on", "off", "y", "n", "null"})
 # Option fields whose unquoted scalars are quoted by the pre-pass (keys of `_SCALAR_FIELD_RE` minus `prompt`).
-_OPTION_SCALAR_KEYS = frozenset({"value", "name", "label", "subtitle", "desc", "group"})
-# Lenient parsing of structured options: a `- {key: v, ...}` flow item and a `key: v` field line.
-_FLOW_OPTION_SPLIT_RE = re.compile(
-    r",\s*(?=(?:value|name|label|subtitle|desc|avatar|group)\s*:)", re.IGNORECASE
+_OPTION_SCALAR_KEYS = frozenset(
+    {"value", "name", "label", "subtitle", "desc", "group", "badge", "badge_tone", "mutex_group", "mutex"}
 )
+# Lenient parsing of structured options: a `- {key: v, ...}` flow item and a `key: v` field line.
+_OPTION_KEY_ALT = r"value|name|label|subtitle|desc|avatar|group|badge_tone|badge|mutex_group|mutex"
+_FLOW_OPTION_SPLIT_RE = re.compile(rf",\s*(?=(?:{_OPTION_KEY_ALT})\s*:)", re.IGNORECASE)
 _OPTION_FIELD_LINE_RE = re.compile(
-    r"^(?P<key>value|name|label|subtitle|desc|avatar|group)[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$",
+    rf"^(?P<key>{_OPTION_KEY_ALT})[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$",
     re.IGNORECASE,
 )
 
@@ -99,16 +108,16 @@ class UiQuestion:
     max: int
     # Optional presentation hint (`"cards"` | `"list"`) for rich clients; plain adapters ignore it.
     layout: str | None = None
-    # Optional per-option metadata `{value, name?, subtitle?, avatar?, group?}` aligned with `options` (rich clients
-    # only); structured options are accepted for both `select` and `multiselect`.
+    # Optional per-option metadata `{value, name?, subtitle?, avatar?, group?, badge?, badge_tone?, mutex_group?}`
+    # aligned with `options` (rich clients only); structured options are accepted for both `select` and `multiselect`.
     option_items: tuple[dict[str, str], ...] = ()
 
     def display_labels(self) -> list[str]:
         """Return per-option text labels for platforms that print choices as plain text.
 
         Each label is `name — subtitle` (or `name`) when the option item has a name/subtitle, else the canonical
-        value. Returns `[]` when the labels would be identical to `options` (plain questions), so callers can keep
-        using `options` unchanged.
+        value; an option `badge` is prefixed as `[badge] `. Returns `[]` when the labels would be identical to
+        `options` (plain questions), so callers can keep using `options` unchanged.
         """
         if not self.option_items or len(self.option_items) != len(self.options):
             return []
@@ -116,7 +125,10 @@ class UiQuestion:
         for option, item in zip(self.options, self.option_items):
             name = str(item.get("name") or "").strip()
             subtitle = str(item.get("subtitle") or "").strip()
+            badge = str(item.get("badge") or "").strip()
             head = name or option
+            if badge:
+                head = f"[{badge}] {head}"
             labels.append(f"{head} — {subtitle}" if subtitle else head)
         return [] if labels == list(self.options) else labels
 
@@ -347,10 +359,12 @@ def _strip_file_wrapper(value: str) -> str:
 
 
 def _normalize_option_dict(item: dict[Any, Any]) -> dict[str, str] | None:
-    """Normalize a structured option `{value?, name?, label?, subtitle?, desc?, avatar?, group?}`.
+    """Normalize a structured option `{value?, name?, label?, subtitle?, desc?, avatar?, group?, badge?, ...}`.
 
-    Returns `{value, name?, subtitle?, avatar?, group?}` where `value` is the canonical answer string posted back
-    when the option is picked, or None when no usable value can be derived.
+    Returns `{value, name?, subtitle?, avatar?, group?, badge?, badge_tone?, mutex_group?}` where `value` is the
+    canonical answer string posted back when the option is picked, or None when no usable value can be derived.
+    `badge_tone` is kept only when it is one of `_BADGE_TONES` (unknown tones are dropped); `mutex` is an alias of
+    `mutex_group`.
     """
     lowered = {str(k).lower(): v for k, v in item.items()}
 
@@ -366,6 +380,9 @@ def _normalize_option_dict(item: dict[Any, Any]) -> dict[str, str] | None:
     subtitle = _field("subtitle", "desc")
     avatar = _strip_file_wrapper(_field("avatar"))
     group = _field("group")
+    badge = _field("badge")
+    badge_tone = _field("badge_tone").lower()
+    mutex_group = _field("mutex_group", "mutex")
     if not value:
         value = f"{name}（{subtitle}）" if name and subtitle else name
     if not value:
@@ -379,6 +396,12 @@ def _normalize_option_dict(item: dict[Any, Any]) -> dict[str, str] | None:
         out["avatar"] = avatar
     if group:
         out["group"] = group
+    if badge:
+        out["badge"] = badge
+    if badge_tone in _BADGE_TONES:
+        out["badge_tone"] = badge_tone
+    if mutex_group:
+        out["mutex_group"] = mutex_group
     return out
 
 
@@ -483,7 +506,7 @@ def _opens_block_scalar(val: str, key_indent: int, following: list[str]) -> bool
 def _quote_option_fields(body: str) -> str:
     """Pre-pass quoting unquoted block-style option-field scalars so strict YAML keeps them verbatim.
 
-    Applies to indented or `- `-prefixed `value|name|label|subtitle|desc|group:` lines whose scalar would be
+    Applies to indented or `- `-prefixed option-field lines (`_OPTION_SCALAR_KEYS`) whose scalar would be
     misread by YAML (see `_needs_option_quoting`). Real block scalars (a valid `|`/`>` header followed by deeper
     indented lines) and their lines are left untouched; a header-like value without such lines (`subtitle: >3`)
     is quoted as text. Top-level keys are never touched.
