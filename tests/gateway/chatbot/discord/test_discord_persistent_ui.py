@@ -706,3 +706,62 @@ async def test_multiselect_mutex_group_without_any_group(registered: tuple[objec
     good = _interaction(client, values=["1", "2"])
     await pui.QuestionSelect("s", "m").callback(good)
     assert chatbot.gateway.post.call_args.args[0].content == "选择：y；z"
+
+
+@pytest.mark.asyncio
+async def test_multiselect_combined_group_and_mutex_conflicts_and_legacy_submit(
+    registered: tuple[object, _MemoryDB, MagicMock],
+) -> None:
+    """Same-key group+mutex conflicts are deduplicated, distinct conflicts both show, and legacy rows still submit."""
+    client, db, chatbot = registered
+    items = [
+        {"value": "A1", "group": "G", "mutex_group": "G"},
+        {"value": "A2", "group": "G", "mutex_group": "G"},
+        {"value": "B1", "group": "H", "mutex_group": "M"},
+        {"value": "B2", "group": "I", "mutex_group": "M"},
+    ]
+    spec = pui.build_question_spec("Q", ["A1", "A2", "B1", "B2"], True, 4, option_items=items)
+    await db.save_ui_prompt("s", "m_dup", spec)
+    both = _interaction(client, values=["0", "1", "2", "3"])
+    await pui.QuestionSelect("s", "m_dup").callback(both)
+    notice = both.followup.send.call_args.args[0]
+    assert "G、M" in notice and notice.count("G") == 1
+    chatbot.gateway.post.assert_not_awaited()
+
+    # Legacy DB row with neither `badges` nor `mutex_groups` still submits multiselect normally.
+    legacy = {"type": "question", "prompt": "Old", "options": ["x", "y"], "multi": True, "max": 2}
+    await db.save_ui_prompt("s", "m_old", legacy)
+    ok = _interaction(client, values=["0", "1"])
+    await pui.QuestionSelect("s", "m_old").callback(ok)
+    assert chatbot.gateway.post.call_args.args[0].content == "选择：x；y"
+
+
+def test_spec_badges_mutex_truncation_by_value_and_short_button_labels() -> None:
+    """Specs cap badges/mutex_groups at 25, fall back to by-value lookup, and letter long badged button cards."""
+    choices = [f"opt-{i}" for i in range(28)]
+    items = [{"value": c, "badge": f"b{i}", "mutex_group": "m" if i < 2 else None} for i, c in enumerate(choices)]
+    spec = pui.build_question_spec("Many", choices, True, 5, option_items=items)
+    assert len(spec["options"]) == pui.MAX_SELECT_OPTIONS
+    assert len(spec["badges"]) == pui.MAX_SELECT_OPTIONS
+    assert len(spec["mutex_groups"]) == pui.MAX_SELECT_OPTIONS
+
+    # Non-aligned option_items (subset) still resolves badges and mutex_groups by value.
+    unaligned = pui.build_question_spec(
+        "Sub", ["a", "b", "c"], True, 3, option_items=[{"value": "c", "badge": "hi", "mutex_group": "k"}]
+    )
+    assert unaligned["badges"] == ["", "", "hi"]
+    assert unaligned["mutex_groups"] == [None, None, "k"]
+
+    # Single-select button card with >15 char label uses A/B buttons and lettered badged embed lines.
+    long_btn = pui.build_question_spec(
+        "Choose",
+        ["v1", "v2"],
+        False,
+        1,
+        option_items=[
+            {"value": "v1", "name": "A very long option title", "badge": "new"},
+            {"value": "v2", "name": "B"},
+        ],
+    )
+    assert [c.item.label for c in pui.build_question_view("s", "m", long_btn).children] == ["A", "B"]
+    assert pui.build_question_embed(long_btn).description == "**A.** [new] A very long option title\n**B.** B"

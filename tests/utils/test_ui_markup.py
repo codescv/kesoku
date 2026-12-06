@@ -736,3 +736,47 @@ def test_display_labels_prefix_badges_and_plain_questions_stay_empty() -> None:
     assert plain is not None and plain.display_labels() == []
     same = parse_ui_block_body("prompt: P\noptions:\n  - {value: a, mutex_group: m}\n  - b\n")
     assert same is not None and same.display_labels() == []
+
+
+def test_tricky_scalars_in_badge_and_mutex_and_lenient_fallback() -> None:
+    """Tricky YAML scalars in `badge`/`mutex_group`/`mutex` survive pre-pass, retry, lenient fallback, and collapse."""
+    # Unquoted and quoted `[+1] #risk`, bool words, and `: ` inside both badge and mutex_group/mutex.
+    block = (
+        "type: multiselect\n"
+        "prompt: Pick: now\n"
+        "options:\n"
+        "  - name: A\n"
+        "    badge: [+1] #risk\n"
+        "    badge_tone: WARN\n"
+        "    mutex_group: a: b\n"
+        "  - name: B\n"
+        '    badge: "[+1] #risk"\n'
+        "    badge_tone: true\n"
+        "    mutex: Yes\n"
+        "  - {name: C, badge: [+1] #risk, mutex_group: primary_k, mutex: fallback_k}\n"
+    )
+    q = parse_ui_block_body(block)
+    assert q is not None
+    assert q.prompt == "Pick: now"
+    assert q.option_items == (
+        {"value": "A", "name": "A", "badge": "[+1] #risk", "badge_tone": "warn", "mutex_group": "a: b"},
+        {"value": "B", "name": "B", "badge": "[+1] #risk", "mutex_group": "Yes"},
+        {"value": "C", "name": "C", "badge": "[+1] #risk", "mutex_group": "primary_k"},
+    )
+    assert collapse_ui_blocks(f"Intro\n```ui\n{block}```\nOutro") == "Intro\nPick: now\nOutro"
+
+    # Lenient block fallback (`_OPTION_FIELD_LINE_RE`) keeps all badge/mutex fields and all 5 valid tones.
+    lenient_body = (
+        "prompt: P\noptions:\n"
+        "  - [plain] item\n"
+        "  - name: T1\n    badge: a\n    badge_tone: accent\n    mutex_group: m1\n"
+        "  - name: T2\n    badge: b\n    badge_tone: warn\n    mutex: m1\n"
+        "  - name: T3\n    badge: c\n    badge_tone: danger\n"
+        "  - name: T4\n    badge: d\n    badge_tone: primary\n"
+        "  - name: T5\n    badge: e\n    badge_tone: muted\n"
+    )
+    lq = parse_ui_block_body(lenient_body)
+    assert lq is not None
+    assert [i.get("badge_tone") for i in lq.option_items[1:]] == ["accent", "warn", "danger", "primary", "muted"]
+    assert lq.option_items[1]["mutex_group"] == "m1" and lq.option_items[2]["mutex_group"] == "m1"
+    assert collapse_ui_blocks(f"```ui\n{lenient_body}```") == "P"

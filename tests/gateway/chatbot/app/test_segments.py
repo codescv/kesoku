@@ -636,3 +636,25 @@ def test_mutex_grouped_character_options_skip_auto_cards(workspace: Path) -> Non
         {"value": "星野凛", "name": "星野凛", "mutex_group": "m"},
         {"value": "青木芽衣", "name": "青木芽衣", "mutex_group": "m"},
     ]
+
+
+def test_list_layout_and_mutex_only_emit_choice_items(workspace: Path) -> None:
+    """`layout: list` with badge/mutex and mutex-only options both count as rich meta and emit `choice_items`."""
+    list_md = (
+        "```ui\ntype: multiselect\nprompt: Pick\nlayout: list\noptions:\n"
+        "  - {name: 星野凛, badge: new, badge_tone: muted, mutex_group: k}\n"
+        "  - {name: 青木芽衣, mutex_group: k}\n```"
+    )
+    q1 = next(s for s in parse_message_content(list_md, rich_blocks=True) if s["type"] == "question")
+    wire1 = _wire(q1, workspace)
+    assert wire1["layout"] == "list"
+    assert wire1["choice_items"] == [
+        {"value": "星野凛", "name": "星野凛", "badge": "new", "badge_tone": "muted", "mutex_group": "k"},
+        {"value": "青木芽衣", "name": "青木芽衣", "mutex_group": "k"},
+    ]
+
+    mutex_only_md = "```ui\ntype: multiselect\nprompt: Pick\noptions:\n  - {value: A, mutex_group: k}\n  - B\n```"
+    q2 = next(s for s in parse_message_content(mutex_only_md, rich_blocks=True) if s["type"] == "question")
+    wire2 = _wire(q2, workspace)
+    assert "layout" not in wire2
+    assert wire2["choice_items"] == [{"value": "A", "mutex_group": "k"}, {"value": "B"}]
