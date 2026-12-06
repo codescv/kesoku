@@ -7,6 +7,7 @@ import importlib.resources
 import os
 import re
 import shutil
+import string
 import sys
 import tempfile
 import time
@@ -91,6 +92,117 @@ class BackfillContextMarker(BaseModel):
             except re.error as e:
                 raise ValueError(f"Invalid backfill marker until regex '{self.until}': {e}") from e
         return self
+
+
+INLINE_MEDIA_BUILTIN_PLACEHOLDERS: frozenset[str] = frozenset(
+    {"spec_file", "output_path", "output_name", "staging_dir", "awd", "role", "kind"}
+)
+_INLINE_MEDIA_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_INLINE_MEDIA_FIELD_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_INLINE_MEDIA_EXT_RE = re.compile(r"^(?:\.[A-Za-z0-9]{1,10}){1,2}$")
+
+
+def inline_media_placeholders(template: str) -> list[str]:
+    """Return the `{name}` placeholders of an argv template element.
+
+    Raises:
+        ValueError: On malformed braces, positional (`{}` / `{0}`) or attribute/index (`{a.b}` / `{a[0]}`) fields,
+            and on conversions / format specs, which inline media templates never allow.
+    """
+    names: list[str] = []
+    try:
+        parsed = list(string.Formatter().parse(template))
+    except ValueError as e:
+        raise ValueError(f"Malformed placeholder in inline media command element {template!r}: {e}") from e
+    for _, field_name, format_spec, conversion in parsed:
+        if field_name is None:
+            continue
+        if not _INLINE_MEDIA_FIELD_RE.match(field_name) or format_spec or conversion:
+            raise ValueError(
+                f"Invalid placeholder {{{field_name}}} in inline media command element {template!r}: "
+                "only plain {name} placeholders are allowed"
+            )
+        names.append(field_name)
+    return names
+
+
+class InlineMediaRule(BaseModel):
+    """One config-driven handler for fenced ```media blocks in final replies (`[[agent.inline_media]]`).
+
+    A block such as ``kind: image`` / ``prompt: ...`` is matched to the rule with the same `kind` that is active for
+    the session's role, its `command` argv template is rendered and executed (never through a shell), and the
+    block is rewritten into a `[file: ...]` / `[voice: ...]` tag pointing at the produced file.
+    """
+
+    kind: str = Field(..., description="Lowercase identifier written as `kind:` in the media block (e.g. 'image')")
+    tag: Literal["file", "voice"] = Field(default="file", description="Attachment tag rendered for this kind")
+    ext: str = Field(default="", description="Default output file extension (e.g. '.png'); enforced on `output`")
+    command: list[str] = Field(
+        ...,
+        description=(
+            "Argv template executed without a shell. Placeholders: {spec_file}, {output_path}, {output_name}, "
+            "{staging_dir}, {awd}, {role}, {kind}, plus any scalar field of the media block (e.g. {prompt})"
+        ),
+    )
+    roles: list[str] = Field(
+        default_factory=list,
+        description="Roles this rule applies to (case-insensitive); empty applies to every role",
+    )
+    required_fields: list[str] = Field(
+        default_factory=list, description="Keys the media block must define (e.g. ['prompt'])"
+    )
+    description: str = Field(default="", description="Optional one-line usage hint shown in the system prompt")
+    timeout_seconds: float = Field(
+        default=30.0, description="Handler timeout when the chatbot supports deferred media (two-phase handlers)"
+    )
+    sync_timeout_seconds: float = Field(
+        default=180.0, description="Handler timeout when the chatbot needs the file before delivery"
+    )
+
+    @model_validator(mode="after")
+    def _validate_rule(self) -> "InlineMediaRule":
+        """Normalize kind/ext/roles and validate the argv template placeholders."""
+        self.kind = (self.kind or "").strip().lower()
+        if not _INLINE_MEDIA_KIND_RE.match(self.kind):
+            raise ValueError(
+                f"inline_media.kind {self.kind!r} must be a lowercase identifier ([a-z][a-z0-9_-]*, max 32 chars)"
+            )
+        ext = (self.ext or "").strip()
+        if ext and not ext.startswith("."):
+            ext = f".{ext}"
+        if ext and not _INLINE_MEDIA_EXT_RE.match(ext):
+            raise ValueError(f"inline_media.ext {self.ext!r} for kind {self.kind!r} is not a valid file extension")
+        self.ext = ext.lower()
+        if not self.command or not isinstance(self.command[0], str) or not self.command[0].strip():
+            raise ValueError(f"inline_media.command for kind {self.kind!r} must be a non-empty argv list")
+        for element in self.command:
+            inline_media_placeholders(element)
+        roles: list[str] = []
+        for role in self.roles:
+            if not isinstance(role, str) or not role.strip():
+                raise ValueError(f"inline_media.roles for kind {self.kind!r} must contain non-empty strings")
+            norm = role.strip().lower()
+            if norm not in roles:
+                roles.append(norm)
+        self.roles = roles
+        fields: list[str] = []
+        for name in self.required_fields:
+            if not isinstance(name, str) or not _INLINE_MEDIA_FIELD_RE.match(name.strip()):
+                raise ValueError(f"inline_media.required_fields entry {name!r} for kind {self.kind!r} is invalid")
+            norm_field = name.strip().lower()
+            if norm_field not in fields:
+                fields.append(norm_field)
+        self.required_fields = fields
+        self.description = " ".join((self.description or "").split())
+        if self.timeout_seconds <= 0 or self.sync_timeout_seconds <= 0:
+            raise ValueError(f"inline_media timeouts for kind {self.kind!r} must be > 0")
+        return self
+
+    def applies_to(self, role: str | None) -> bool:
+        """Return True when this rule is active for `role` (global rules apply to every role)."""
+        if not self.roles:
+            return True
+        return (role or "").strip().lower() in self.roles
 
 
 class AgentConfig(BaseModel):
@@ -346,6 +458,33 @@ class AgentConfig(BaseModel):
         default=5,
         description="Default maximum number of session groups returned by session_search",
     )
+    inline_media: list[InlineMediaRule] = Field(
+        default_factory=list,
+        description="Config-driven handlers for fenced ```media blocks dispatched while the final reply streams",
+    )
+    inline_media_max_per_turn: int = Field(
+        default=6,
+        ge=0,
+        description="Maximum number of ```media blocks executed per final reply (extra blocks are dropped)",
+    )
+
+    @model_validator(mode="after")
+    def _validate_inline_media(self) -> "AgentConfig":
+        """Reject ambiguous inline media rules: one global rule per kind, and each role in one rule per kind."""
+        global_kinds: set[str] = set()
+        role_kinds: set[tuple[str, str]] = set()
+        for rule in self.inline_media:
+            if not rule.roles:
+                if rule.kind in global_kinds:
+                    raise ValueError(f"Duplicate global inline_media rule for kind {rule.kind!r}")
+                global_kinds.add(rule.kind)
+                continue
+            for role in rule.roles:
+                key = (rule.kind, role)
+                if key in role_kinds:
+                    raise ValueError(f"Duplicate inline_media rule for kind {rule.kind!r} and role {role!r}")
+                role_kinds.add(key)
+        return self
 
     @model_validator(mode="after")
     def _validate_memory_settings(self) -> "AgentConfig":

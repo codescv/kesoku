@@ -31,6 +31,11 @@ from kesoku.agent.history import (
     strip_question_options,
 )
 from kesoku.agent.hooks import run_post_tool_use_hooks, run_stop_hooks
+from kesoku.agent.inline_media import (
+    InlineMediaDispatcher,
+    build_inline_media_dispatcher,
+    strip_inline_media_for_preview,
+)
 from kesoku.agent.llm import BaseLLM, LLMResponse, is_explicit_cache_unsupported_model
 from kesoku.agent.memory_store import (
     default_pinned_cache,
@@ -610,6 +615,10 @@ class _TurnState:
     # hitting. Context policy is still re-resolved from disk every round (see
     # `_inject_context_and_trigger_consolidation`).
     _frozen_context_prefix: _FrozenContextPrefix | None = None
+    # Per-turn inline ```media dispatcher (None when no `[[agent.inline_media]]` rule applies to the session role);
+    # `_inline_media_resolved` records that the role lookup already ran for this turn.
+    _inline_media: InlineMediaDispatcher | None = None
+    _inline_media_resolved: bool = False
 
 
 class TurnExecutor:
@@ -661,6 +670,8 @@ class TurnExecutor:
         self._turn_reply_marker: str | None
         self._turn_count_cache: int | None
         self._frozen_context_prefix: _FrozenContextPrefix | None
+        self._inline_media: InlineMediaDispatcher | None
+        self._inline_media_resolved: bool
         self._reset_turn_state()
         self._repo_rules_manager: RepoRulesManager | None = None
         self._turn_context_policy: str = "full"
@@ -1073,6 +1084,51 @@ class TurnExecutor:
             return supports_fn(chatbot_id) is True
         return False
 
+    def _inline_media_paths(self, session_staging_dir: str) -> tuple[str, str]:
+        """Return absolute `(awd, staging_dir)` for inline media handlers."""
+        awd_cfg = getattr(self.context.config, "agent_working_dir", None)
+        awd = os.path.abspath(awd_cfg) if isinstance(awd_cfg, str) and awd_cfg else PathResolver.get_awd()
+        return awd, os.path.abspath(session_staging_dir)
+
+    async def _ensure_inline_media(self, current_msg: Message, session_staging_dir: str) -> None:
+        """Create the per-turn inline media dispatcher once, only when rules apply to the session's role."""
+        if self._inline_media_resolved:
+            return
+        self._inline_media_resolved = True
+        cfg = self.context.config
+        rules = getattr(getattr(cfg, "agent", None), "inline_media", None)
+        if not isinstance(rules, list) or not rules:
+            return
+        try:
+            role = await self._resolve_active_role(current_msg)
+            tool_ctx = self.tool_runner.tool_context
+            user_turn = getattr(tool_ctx, "user_turn", None)
+            shell_env = getattr(getattr(cfg, "shell", None), "env", None)
+            awd, staging_dir = self._inline_media_paths(session_staging_dir)
+            self._inline_media = build_inline_media_dispatcher(
+                rules,
+                role,
+                awd=awd,
+                staging_dir=staging_dir,
+                user_turn=user_turn if isinstance(user_turn, int) and not isinstance(user_turn, bool) else None,
+                supports_deferred_media=getattr(tool_ctx, "supports_deferred_media", False) is True,
+                max_per_turn=cfg.agent.inline_media_max_per_turn,
+                extra_env={str(k): str(v) for k, v in shell_env.items()} if isinstance(shell_env, dict) else None,
+            )
+        except Exception as e:  # noqa: BLE001 - inline media must never break the turn
+            logger.warning(f"Failed to set up inline media for session {self.session_id}: {e}")
+            self._inline_media = None
+
+    async def _cancel_inline_media(self) -> None:
+        """Cancel speculative inline media runs of a round that is not the final reply (never raises)."""
+        dispatcher = self._inline_media
+        if dispatcher is None:
+            return
+        try:
+            await dispatcher.cancel_round()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"Failed to cancel inline media runs in session {self.session_id}: {e}")
+
     async def process_turn(
         self,
         current_msg: Message,
@@ -1146,6 +1202,7 @@ class TurnExecutor:
                     channel_id = current_msg.channel_id
                     # All `_TurnState` fields (snapshots, memory blocks, tool/hook trackers, round telemetry,
                     # cached turn count) are reset in one place.
+                    await self._cancel_inline_media()
                     self._reset_turn_state()
                     self.tool_runner.tool_context.original_msg_id = current_msg.id
                     self.tool_runner.tool_context.user_turn = await self._get_session_turns_count()
@@ -1176,6 +1233,7 @@ class TurnExecutor:
                 self._turn_stream = stream
                 self._turn_cache_mode = self._resolve_cache_mode(cfg, llm)
                 self._turn_reply_marker = self._resolve_reply_marker(current_msg)
+                await self._ensure_inline_media(current_msg, session_staging_dir)
 
                 # Retrieve system prompt directly from session
                 session = await self.context.db.get_session(self.session_id)
@@ -1335,6 +1393,14 @@ class TurnExecutor:
                     gated = reply_gate.feed(accumulated)
                     if gated is None:
                         return
+                    dispatcher = self._inline_media
+                    if dispatcher is not None:
+                        # Start media handlers as soon as their block is complete, and never preview raw YAML.
+                        try:
+                            dispatcher.on_stream_text(gated)
+                        except Exception as im_err:  # noqa: BLE001 - streaming must never break
+                            logger.warning(f"Inline media dispatch failed in session {self.session_id}: {im_err}")
+                        gated = strip_inline_media_for_preview(gated)
                     accumulated = gated
                     await active_publisher.on_chunk(delta, accumulated)
 
@@ -1357,6 +1423,7 @@ class TurnExecutor:
                             f"LLM generation with CachedContent '{generate_cached_content}' failed ({e}). "
                             "Invalidating cache and retrying same round uncached."
                         )
+                        await self._cancel_inline_media()
                         if publisher is not None:
                             await publisher.discard()
                             publisher = _StreamPreviewPublisher(
@@ -1457,6 +1524,7 @@ class TurnExecutor:
                 self._turn_rounds.append(round_record)
 
                 if res.tool_calls:
+                    await self._cancel_inline_media()
                     if publisher is not None:
                         await publisher.discard()
                         active_publisher = None
@@ -1488,11 +1556,13 @@ class TurnExecutor:
                         session_staging_dir=session_staging_dir,
                     )
                     if should_continue:
+                        await self._cancel_inline_media()
                         if publisher is not None:
                             await publisher.discard()
                             active_publisher = None
                         continue
                     else:
+                        await self._cancel_inline_media()
                         active_publisher = None
                         completed_final_response = True
                         break
@@ -1590,6 +1660,7 @@ class TurnExecutor:
                             f"Post-turn explicit cache management failed for session {self.session_id}: {cache_err}"
                         )
         except asyncio.CancelledError:
+            await self._cancel_inline_media()
             if active_publisher is not None:
                 try:
                     await active_publisher.discard()
@@ -1617,6 +1688,7 @@ class TurnExecutor:
                 await self.context.db.update_message_metadata(user_msg.id, user_msg.metadata)
             raise
         except Exception as e:
+            await self._cancel_inline_media()
             if active_publisher is not None:
                 await active_publisher.discard()
                 active_publisher = None
@@ -3189,6 +3261,11 @@ class TurnExecutor:
                 f"\u26a0\ufe0f The model returned an empty response after {empty_attempts} attempts "
                 f"(finish_reason={res.finish_reason}). Please rephrase and try again."
             )
+
+        if self._inline_media is not None:
+            # Await (or start) the handlers of every ```media block and rewrite them into attachment tags before the
+            # reply is persisted and delivered, so history and every chatbot only ever see `[file:]` / `[voice:]`.
+            final_content = await self._inline_media.finalize(final_content)
 
         turn_metrics = await self._build_turn_metrics(
             last_context_tokens=last_context_tokens,

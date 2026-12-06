@@ -78,6 +78,24 @@ subagent_max_per_turn = 3
 subagent_shell_timeout_seconds = 120
 subagent_model_name = ""
 
+# Optional: inline media handlers. The agent writes a fenced ```media YAML block (`kind: ...` plus fields) in its
+# final reply; the matching handler starts while the reply is still streaming (argv executed without a shell, cwd
+# = AWD, same AWD / STAGING_DIR / USER_TURN / KESOKU_DEFERRED_MEDIA environment as run_shell_command) and the
+# block is rewritten into a [file: ...] / [voice: ...] tag. Placeholders: {spec_file} (temporary JSON with every
+# block field), {output_path}, {output_name}, {staging_dir}, {awd}, {role}, {kind}, and any scalar block field.
+# inline_media_max_per_turn = 6
+#
+# [[agent.inline_media]]
+# kind = "image"
+# tag = "file"                    # "file" or "voice"
+# ext = ".png"
+# command = ["python3", "tools/render_image.py", "--spec", "{spec_file}", "--out", "{output_path}"]
+# required_fields = ["prompt"]
+# roles = []                      # empty = every role; role-scoped rules override the global one per kind
+# description = "Illustration of the current scene"
+# timeout_seconds = 30.0          # chatbots with deferred media: write <output>.pending.json, detach, exit
+# sync_timeout_seconds = 180.0    # other chatbots: write the file before exiting
+
 
 # Optional: Post-tool-use and pre-stop verification hooks
 # [[hooks.post_tool_use]]

@@ -44,6 +44,8 @@ kesoku init -c config.toml
 *   **`subagent_max_steps`** / **`subagent_max_concurrent`** / **`subagent_max_per_turn`**（整数，默认：`12` / `1` / `3`）：子智能体单次最大推理步数、并发上限与单回合调用上限。
 *   **`subagent_shell_timeout_seconds`**（整数，默认：`120`）：子智能体前台 Shell 命令超时秒数（子智能体命令不允许转入后台）。
 *   **`subagent_model_name`**（字符串，默认：`""`）：可选的子智能体专用模型名称覆盖。
+*   **`inline_media`**（`[[agent.inline_media]]` 表数组，默认：`[]`）：最终回复中 ```` ```media ```` YAML 代码块的配置化处理器。每条规则包含 `kind`（代码块中 `kind:` 的小写标识）、`tag`（`"file"` / `"voice"`）、`ext`（强制的输出扩展名）、`command`（不经 shell 直接执行的 argv；占位符 `{spec_file}`、`{output_path}`、`{output_name}`、`{staging_dir}`、`{awd}`、`{role}`、`{kind}` 以及代码块中任意标量字段如 `{prompt}`），可选 `roles`（为空表示所有角色；针对角色的规则优先于同 kind 的全局规则）、`required_fields`、显示在系统提示词中的一行 `description`、`timeout_seconds`（默认 `30`，用于支持延迟媒体的聊天端）与 `sync_timeout_seconds`（默认 `180`）。代码块在流式输出中一旦完整即启动处理器，环境变量与 `run_shell_command` 相同（`AWD`、`STAGING_DIR`、`USER_TURN`、`KESOKU_DEFERRED_MEDIA`），最终每个代码块被就地改写为 `[file: <name>]` / `[voice: <name>]`。`output` 被限制为 `$STAGING_DIR` 内的单一文件名；失败时写入 `<name>.error.json`。
+*   **`inline_media_max_per_turn`**（整数，默认：`6`）：每条回复最多执行的 ```` ```media ```` 代码块数量（超出部分丢弃；`0` 时不注入提示词段落）。
 
 ### 3. `[gemini]`
 配置 Google GenAI / Gemini 相关的连接参数。

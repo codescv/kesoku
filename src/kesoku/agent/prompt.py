@@ -2,6 +2,7 @@
 
 import os
 
+from kesoku.agent.inline_media import resolve_active_inline_media_rules
 from kesoku.agent.skills import SkillManager
 from kesoku.config import KesokuConfig, get_config
 from kesoku.db import DatabaseManager, Session
@@ -210,6 +211,50 @@ def build_skills_section(role: str | None, cfg: KesokuConfig) -> str:
     return "\n".join(lines)
 
 
+def build_inline_media_section(role: str | None, cfg: KesokuConfig) -> str:
+    """Render the `# Inline Media` system-prompt section for the `[[agent.inline_media]]` rules active for `role`.
+
+    Returns "" when no rule applies, so prompts of setups without inline media stay byte-identical.
+    """
+    rules = resolve_active_inline_media_rules(cfg.agent.inline_media, role)
+    if not rules or cfg.agent.inline_media_max_per_turn <= 0:
+        return ""
+    kind_lines: list[str] = []
+    for rule in rules:
+        details = [f"renders as `[{rule.tag}: <name>]`"]
+        if rule.ext:
+            details.append(f"extension `{rule.ext}`")
+        if rule.required_fields:
+            details.append("required: " + ", ".join(f"`{f}`" for f in rule.required_fields))
+        line = f"- `{rule.kind}` ({'; '.join(details)})"
+        if rule.description:
+            line += f": {rule.description}"
+        kind_lines.append(line)
+    example = rules[0]
+    example_fields = example.required_fields or ["text"]
+    field_lines = "\n".join(f"{name}: <{name}>" for name in example_fields)
+    return (
+        "# Inline Media\n"
+        "To attach newly generated media, write a fenced `media` block containing YAML in your final reply, at the\n"
+        "place where the attachment belongs (never inside another code block):\n"
+        "```media\n"
+        f"kind: {example.kind}\n"
+        f"{field_lines}\n"
+        "output: <optional plain file name>\n"
+        "```\n"
+        "- Generation starts while you are still writing, so prefer a `media` block over a tool call for these "
+        "kinds.\n"
+        "- `output` is optional (a plain file name saved in `STAGING_DIR`; the extension is fixed per kind). Add\n"
+        "  `attach: false` when the reply already references that file name elsewhere (e.g. as a `voice:` field),\n"
+        "  so it is not attached twice.\n"
+        "- Each block is replaced by `[file: <name>]` / `[voice: <name>]` in the delivered message and chat history.\n"
+        "  Never write a bare `[file: ...]` / `[voice: ...]` for a new file that is neither on disk nor produced\n"
+        "  by a `media` block in the same reply.\n"
+        f"- At most {cfg.agent.inline_media_max_per_turn} `media` blocks per reply. Available kinds:\n"
+        + "\n".join(kind_lines)
+    )
+
+
 BACKGROUND_EXECUTION_INSTRUCTIONS = """
 # Background Tasks
 If a command transitions to a background job:
@@ -366,9 +411,12 @@ Unless the user explicitly instructs otherwise, do not refer to any file outside
         if skills_section:
             sections.append(skills_section)
 
+        sections.append(OUTPUT_FORMATTING_INSTRUCTIONS.strip())
+        inline_media_section = build_inline_media_section(role, cfg)
+        if inline_media_section:
+            sections.append(inline_media_section)
         sections.extend(
             [
-                OUTPUT_FORMATTING_INSTRUCTIONS.strip(),
                 TOOL_CALLING_INSTRUCTIONS.strip(),
                 FILE_TOOL_INSTRUCTIONS.strip(),
                 BACKGROUND_EXECUTION_INSTRUCTIONS.strip(),
