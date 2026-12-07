@@ -411,6 +411,7 @@ def prepare_history_for_llm(
     max_historical_tool_chars: int = 500,
     staging_dir: str | None = None,
     strip_old_questions: bool = True,
+    strip_timestamps: bool = False,
 ) -> list[Message]:
     """Clean up and format the conversational history specifically for the LLM.
 
@@ -428,6 +429,8 @@ def prepare_history_for_llm(
             user's answer when determinable) in assistant messages of
             completed turns older than the last completed turn. The last completed turn keeps its
             options so short/numeric replies ("选2") and clicked-option detection still work.
+        strip_timestamps: When True (fictional clock policy), render `<history_message from="...">` headers without
+            the real-world `time` / `timezone` attributes. Default False keeps the output byte-identical.
     """
     # 1. Groups messages into complete logical turns (User/System prompt -> ... -> before next user/system prompt).
     turns = segment_logical_turns(history)
@@ -601,8 +604,9 @@ def prepare_history_for_llm(
                     if pending_report and not report_injected:
                         report_prefix = f"{pending_report}\n"
                         report_injected = True
+                    clock_attrs = "" if strip_timestamps else f' time="{time_str}" timezone="{tz_name}"'
                     m_copy.content = (
-                        f'<history_message from="{sender_name}" time="{time_str}" timezone="{tz_name}">\n'
+                        f'<history_message from="{sender_name}"{clock_attrs}>\n'
                         f"{report_prefix}{m_copy.content}\n"
                         "</history_message>"
                     )

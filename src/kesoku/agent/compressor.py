@@ -114,6 +114,48 @@ Summaries to Merge (in chronological order):
 
 Consolidated JSON Summary:"""
 
+# Date context / timeline labels used instead of real-world dates when the session runs on a fictional clock
+# (`clock_policy: fictional`): the story's in-world time is unrelated to when the messages were sent.
+FICTIONAL_SEGMENT_DATE_CONTEXT = (
+    "This conversation segment takes place in a fictional story whose in-world time is unrelated to the real-world "
+    "clock. Do NOT mention real-world calendar dates, weekdays or wall-clock times; order the timeline as sequential "
+    "narrative phases (Phase 1, Phase 2, ...)."
+)
+FICTIONAL_SUMMARIES_DATE_CONTEXT = (
+    "These summaries cover a fictional story whose in-world time is unrelated to the real-world clock. Do NOT "
+    "mention real-world calendar dates, weekdays or wall-clock times; order the timeline as sequential narrative "
+    "phases (Phase 1, Phase 2, ...)."
+)
+_EXAMPLE_TIME_RANGE = "{example_start_time} - {example_end_time}"
+
+
+def _fictional_prompt_template(template: str) -> str:
+    """Return `template` with its example time ranges replaced by narrative phase labels.
+
+    The first occurrence (the guideline example) and the first JSON example become `Phase 1`, the next `Phase 2`, ...
+    """
+    parts = template.split(_EXAMPLE_TIME_RANGE)
+    labels = ["Phase 1"] + [f"Phase {i}" for i in range(1, len(parts) - 1)]
+    out = parts[0]
+    for label, part in zip(labels, parts[1:]):
+        out += label + part
+    return out
+
+
+FICTIONAL_SUMMARIZE_TURN_PROMPT = _fictional_prompt_template(SUMMARIZE_TURN_PROMPT)
+FICTIONAL_CONSOLIDATE_SUMMARIES_PROMPT = _fictional_prompt_template(CONSOLIDATE_SUMMARIES_PROMPT)
+
+
+def _example_times(start_ts: float, end_ts: float) -> dict[str, str]:
+    """Return the `{example_start_time}` / `{example_end_time}` fills of the summary prompts."""
+    start_dt = datetime.datetime.fromtimestamp(start_ts).astimezone()
+    end_dt = datetime.datetime.fromtimestamp(end_ts).astimezone()
+    return {
+        "example_start_time": start_dt.strftime("%Y-%m-%d %H:%M"),
+        "example_end_time": end_dt.strftime("%Y-%m-%d %H:%M"),
+    }
+
+
 # Focus directive of a manual `/compact <instructions>` (P1-4), filled into the prompts' {directive} slot.
 # Level-0 summaries may drop content the user marks as droppable (never dead ends or constraints);
 # consolidation only reorders/emphasises and never drops content of older nodes.
@@ -524,14 +566,20 @@ class HistoryCompressor:
             total_tokens += estimate_tokens_calibrated(content)
         return total_tokens
 
-    def format_turn_for_summary(self, turn: list[Message]) -> str:
-        """Format a single turn into text for summarization, stripping thoughts and including timestamps."""
+    def format_turn_for_summary(self, turn: list[Message], *, fictional_clock: bool = False) -> str:
+        """Format a single turn into text for summarization, stripping thoughts and including timestamps.
+
+        With `fictional_clock`, the real-world timestamp prefix is omitted.
+        """
         lines = []
         for msg in turn:
             if msg.type == MessageType.THOUGHT:
                 continue
             role_label = msg.role.upper()
             content = msg.content or ""
+            if fictional_clock:
+                lines.append(f"{role_label}: {content}")
+                continue
             ts_str = self.format_ts(msg.timestamp)
             lines.append(f"[{ts_str}] {role_label}: {content}")
         return "\n".join(lines)
@@ -543,6 +591,8 @@ class HistoryCompressor:
         limit: int,
         total_chars: int = 12000,
         ceiling_chars: int = 6000,
+        *,
+        fictional_clock: bool = False,
     ) -> str:
         """Render verbatim user messages of already-compressed turns (most recent `limit`).
 
@@ -556,6 +606,7 @@ class HistoryCompressor:
             limit: Maximum number of user messages kept (0 disables the block).
             total_chars: Character pool for all kept messages (AgentConfig.recent_user_messages_total_chars).
             ceiling_chars: Per-message ceiling (AgentConfig.recent_user_message_ceiling_chars).
+            fictional_clock: Omit the real-world `[YYYY-MM-DD HH:MM]` prefix of every message.
 
         Returns:
             The `<recent_user_messages>` block, or "" when there is nothing to show.
@@ -576,9 +627,12 @@ class HistoryCompressor:
         budgets = water_fill_allocation([min(len(t), ceiling_chars) for t in texts], total_chars)
         lines = []
         for m, text, budget in zip(selected, texts, budgets):
-            ts = datetime.datetime.fromtimestamp(m.timestamp).astimezone().strftime("%Y-%m-%d %H:%M")
             if len(text) > budget:
                 text = truncate_middle(text, budget, RECENT_USER_MESSAGE_OMISSION)
+            if fictional_clock:
+                lines.append(text)
+                continue
+            ts = datetime.datetime.fromtimestamp(m.timestamp).astimezone().strftime("%Y-%m-%d %H:%M")
             lines.append(f"[{ts}] {text}")
         return (
             "<recent_user_messages>\n"
@@ -596,6 +650,8 @@ class HistoryCompressor:
         config: KesokuConfig,
         staging_dir: str | None = None,
         overhead_tokens: int = 0,
+        *,
+        fictional_clock: bool = False,
     ) -> bool:
         """Check context usage and automatically compact history in-place using the watermark algorithm.
 
@@ -608,6 +664,7 @@ class HistoryCompressor:
             config: Kesoku configuration (watermark settings live under `config.agent`).
             staging_dir: Optional session staging directory.
             overhead_tokens: Estimated fixed prompt overhead (system prompt + tool schemas).
+            fictional_clock: Session runs on a fictional clock: keep real-world dates/times out of the summaries.
 
         Returns:
             True if any compression/consolidation took place, False otherwise.
@@ -615,7 +672,9 @@ class HistoryCompressor:
         async with _locked(session_id):
             # A concurrent compaction may have compressed turns of this (older) history snapshot meanwhile.
             await self._apply_known_links(session_id, history)
-            return await self._compact_watermark(session_id, history, llm, config, overhead_tokens)
+            return await self._compact_watermark(
+                session_id, history, llm, config, overhead_tokens, fictional_clock=fictional_clock
+            )
 
     async def force_compact_session(
         self,
@@ -628,6 +687,7 @@ class HistoryCompressor:
         staging_dir: str | None = None,
         protect_front_turns: int | None = None,
         protect_tail_turns: int | None = None,
+        fictional_clock: bool = False,
     ) -> int:
         """Summarise every uncompressed turn between the protected head and tail, regardless of the watermark.
 
@@ -644,6 +704,7 @@ class HistoryCompressor:
             staging_dir: Optional session staging directory (unused; kept for signature symmetry).
             protect_front_turns: Optional per-call override for `config.agent.protect_front_turns`.
             protect_tail_turns: Optional per-call override for `config.agent.protect_tail_turns`.
+            fictional_clock: Session runs on a fictional clock: keep real-world dates/times out of the summaries.
 
         Returns:
             The number of Level-0 nodes created (0 if nothing was compressible).
@@ -682,6 +743,7 @@ class HistoryCompressor:
                     llm,
                     summary_max_chars(src),
                     directive=directive,
+                    fictional_clock=fictional_clock,
                 )
                 nodes_created += 1
 
@@ -691,6 +753,7 @@ class HistoryCompressor:
                 agent.context_consolidation_k,
                 directive=directive,
                 keep_recent=agent.context_consolidation_keep_recent,
+                fictional_clock=fictional_clock,
             )
             return nodes_created
 
@@ -714,6 +777,8 @@ class HistoryCompressor:
         llm: BaseLLM,
         config: KesokuConfig,
         overhead_tokens: int,
+        *,
+        fictional_clock: bool = False,
     ) -> bool:
         """Compress only above the high watermark, down to the low watermark.
 
@@ -741,6 +806,7 @@ class HistoryCompressor:
                 agent.recent_user_messages_limit,
                 agent.recent_user_messages_total_chars,
                 agent.recent_user_message_ceiling_chars,
+                fictional_clock=fictional_clock,
             )
         )
         total = overhead_tokens + scaffold_tokens + sum(turn_tokens)
@@ -773,7 +839,12 @@ class HistoryCompressor:
         while total > agent.context_low_watermark and candidates:
             chunk_idx, src = self._take_chunk(candidates, turn_tokens, agent)
             node = await self._summarize_chunk(
-                session_id, [turns[i] for i in chunk_idx], src, llm, summary_max_chars(src)
+                session_id,
+                [turns[i] for i in chunk_idx],
+                src,
+                llm,
+                summary_max_chars(src),
+                fictional_clock=fictional_clock,
             )
             total += estimate_tokens_calibrated(node.summary) - src
             compacted_occurred = True
@@ -784,6 +855,7 @@ class HistoryCompressor:
                 llm,
                 agent.context_consolidation_k,
                 keep_recent=agent.context_consolidation_keep_recent,
+                fictional_clock=fictional_clock,
             )
         return compacted_occurred
 
@@ -795,6 +867,8 @@ class HistoryCompressor:
         llm: BaseLLM,
         max_chars: int,
         directive: str | None = None,
+        *,
+        fictional_clock: bool = False,
     ) -> SummaryNode:
         """Summarize a chunk of turns into a Level-0 node, persist it, and link the source messages.
 
@@ -805,6 +879,8 @@ class HistoryCompressor:
             llm: LLM used for summarization.
             max_chars: Length budget of the summary.
             directive: Optional user focus text steering the summary (manual `/compact`).
+            fictional_clock: Keep real-world dates/times out of the prompt (narrative phases instead); the node's
+                numeric start/end timestamps are still recorded.
 
         Returns:
             The persisted Level-0 summary node.
@@ -813,22 +889,25 @@ class HistoryCompressor:
             f"Compressing {len(chunk)} turns ({source_tokens} prepared tokens) "
             f"into Level-0 summary node for session {session_id}."
         )
-        segment_text = "".join(self.format_turn_for_summary(t) + "\n" for t in chunk)
+        segment_text = "".join(
+            self.format_turn_for_summary(t, fictional_clock=fictional_clock) + "\n" for t in chunk
+        )
 
         start_ts = min(msg.timestamp for t in chunk for msg in t)
         end_ts = max(msg.timestamp for t in chunk for msg in t)
-        date_context = (
-            f"This conversation segment occurred from {self.format_ts(start_ts)} to {self.format_ts(end_ts)}. "
-            "Use these exact calendar dates for all timeline events."
-        )
-        start_dt = datetime.datetime.fromtimestamp(start_ts).astimezone()
-        end_dt = datetime.datetime.fromtimestamp(end_ts).astimezone()
+        if fictional_clock:
+            date_context = FICTIONAL_SEGMENT_DATE_CONTEXT
+        else:
+            date_context = (
+                f"This conversation segment occurred from {self.format_ts(start_ts)} to {self.format_ts(end_ts)}. "
+                "Use these exact calendar dates for all timeline events."
+            )
 
-        prompt = SUMMARIZE_TURN_PROMPT.format(
+        template = FICTIONAL_SUMMARIZE_TURN_PROMPT if fictional_clock else SUMMARIZE_TURN_PROMPT
+        prompt = template.format(
             max_chars=max_chars,
             date_context=date_context,
-            example_start_time=start_dt.strftime("%Y-%m-%d %H:%M"),
-            example_end_time=end_dt.strftime("%Y-%m-%d %H:%M"),
+            **_example_times(start_ts, end_ts),
             directive=_directive_block(SUMMARIZE_DIRECTIVE_TEMPLATE, directive),
             segment=segment_text,
         )
@@ -871,6 +950,8 @@ class HistoryCompressor:
         staging_dir: str | None = None,
         directive: str | None = None,
         keep_recent: int | None = None,
+        *,
+        fictional_clock: bool = False,
     ) -> None:
         """Consolidate root summary nodes hierarchically when they accumulate (see `consolidation_trigger`).
 
@@ -879,7 +960,9 @@ class HistoryCompressor:
         steers ordering/emphasis of the merge.
         """
         async with _locked(session_id):
-            await self._consolidate_forest_locked(session_id, llm, K, directive=directive, keep_recent=keep_recent)
+            await self._consolidate_forest_locked(
+                session_id, llm, K, directive=directive, keep_recent=keep_recent, fictional_clock=fictional_clock
+            )
 
     @staticmethod
     def consolidation_trigger(K: int, keep_recent: int | None = None) -> int:
@@ -899,8 +982,13 @@ class HistoryCompressor:
         K: int,
         directive: str | None = None,
         keep_recent: int | None = None,
+        *,
+        fictional_clock: bool = False,
     ) -> None:
-        """Body of consolidate_forest; the caller must hold the session's compaction lock."""
+        """Body of consolidate_forest; the caller must hold the session's compaction lock.
+
+        With `fictional_clock`, real-world dates/times are kept out of the merge prompt (narrative phases instead).
+        """
         if K < 2:
             # Merging fewer than 2 nodes never shrinks a level (K=0 would never advance), so the cascade could not
             # terminate.
@@ -928,14 +1016,20 @@ class HistoryCompressor:
                 chunk = roots[i : i + K]
                 start_ts = min(nd.start_timestamp for nd in chunk)
                 end_ts = max(nd.end_timestamp for nd in chunk)
-                date_context = (
-                    f"These summaries cover the period from {self.format_ts(start_ts)} to {self.format_ts(end_ts)}. "
-                    "Use these exact calendar dates for all timeline events."
-                )
+                if fictional_clock:
+                    date_context = FICTIONAL_SUMMARIES_DATE_CONTEXT
+                else:
+                    date_context = (
+                        f"These summaries cover the period from {self.format_ts(start_ts)} to "
+                        f"{self.format_ts(end_ts)}. Use these exact calendar dates for all timeline events."
+                    )
 
                 children = [self.strip_legacy_sections(nd.summary) for nd in chunk]
                 summaries_text = ""
                 for idx, (nd, text) in enumerate(zip(chunk, children)):
+                    if fictional_clock:
+                        summaries_text += f"--- Summary {idx + 1} ---\n{text}\n\n"
+                        continue
                     s_str = self.format_ts(nd.start_timestamp)
                     e_str = self.format_ts(nd.end_timestamp)
                     summaries_text += f"--- Summary {idx + 1} (from {s_str} to {e_str}) ---\n{text}\n\n"
@@ -945,13 +1039,11 @@ class HistoryCompressor:
                     max(MIN_L0_SUMMARY_CHARS, sum(len(c) for c in children) // 2),
                 )
 
-                start_dt = datetime.datetime.fromtimestamp(start_ts).astimezone()
-                end_dt = datetime.datetime.fromtimestamp(end_ts).astimezone()
-                prompt = CONSOLIDATE_SUMMARIES_PROMPT.format(
+                template = FICTIONAL_CONSOLIDATE_SUMMARIES_PROMPT if fictional_clock else CONSOLIDATE_SUMMARIES_PROMPT
+                prompt = template.format(
                     max_chars=max_chars,
                     date_context=date_context,
-                    example_start_time=start_dt.strftime("%Y-%m-%d %H:%M"),
-                    example_end_time=end_dt.strftime("%Y-%m-%d %H:%M"),
+                    **_example_times(start_ts, end_ts),
                     directive=directive_text,
                     summaries=summaries_text,
                 )

@@ -826,6 +826,13 @@ class Chatbot(ABC):
         else:
             llm = get_llm(provider=cfg.agent.context_llm or cfg.agent.llm, config=cfg, use_context_compression=True)
         staging_dir = self.get_session_staging_dir(session.workspace_name)
+        from kesoku.agent.context_dir import CLOCK_POLICY_FICTIONAL
+        from kesoku.agent.prompt import resolve_session_clock_policy
+
+        # Only passed when fictional so the realtime call stays exactly as before.
+        clock_kwargs: dict[str, Any] = (
+            {"fictional_clock": True} if resolve_session_clock_policy(staging_dir) == CLOCK_POLICY_FICTIONAL else {}
+        )
 
         stripped = instructions.strip()
         compact_all = False
@@ -858,10 +865,11 @@ class Chatbot(ABC):
                     staging_dir=staging_dir,
                     protect_front_turns=pf,
                     protect_tail_turns=0,
+                    **clock_kwargs,
                 )
             else:
                 nodes = await compressor.force_compact_session(
-                    session.id, history, llm, cfg, directive=directive, staging_dir=staging_dir
+                    session.id, history, llm, cfg, directive=directive, staging_dir=staging_dir, **clock_kwargs
                 )
         except Exception as e:
             logger.error(f"Failed manual compaction for session {session.id}: {e}")

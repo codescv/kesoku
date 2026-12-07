@@ -35,6 +35,36 @@ _NUMERIC_PREFIX_RE = re.compile(r"^\d+[-_]")
 # Strict key-value line check for safe YAML frontmatter stripping in `context/*.md` (R2-4).
 _FRONTMATTER_KV_LINE_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*:(.*)$")
 _VALID_MEMORY_POLICIES = frozenset({"full", "real_facts_only", "confirm_only", "isolated"})
+# Frontmatter key a mode/skill may set in `context/*.md` to declare whether the session runs on the real-world clock
+# (`realtime`, the default) or inside a fictional timeline (`fictional`: real-world clock prompts and timestamps are
+# withheld from the model).
+CLOCK_POLICY_KEY = "clock_policy"
+CLOCK_POLICY_REALTIME = "realtime"
+CLOCK_POLICY_FICTIONAL = "fictional"
+_VALID_CLOCK_POLICIES = frozenset({CLOCK_POLICY_REALTIME, CLOCK_POLICY_FICTIONAL})
+# `<!-- clock_prompt -->` ... `<!-- /clock_prompt -->` marked prompt regions (case-insensitive, whitespace-tolerant).
+_CLOCK_PROMPT_OPEN = r"<!--\s*clock_prompt\s*-->"
+_CLOCK_PROMPT_CLOSE = r"<!--\s*/\s*clock_prompt\s*-->"
+_CLOCK_PROMPT_BODY = rf"(?:(?!{_CLOCK_PROMPT_CLOSE}).)*?"
+# A marked block that occupies whole lines (optionally opened right after a list bullet): the lines are dropped.
+_CLOCK_PROMPT_LINE_BLOCK_RE = re.compile(
+    rf"^[ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?{_CLOCK_PROMPT_OPEN}{_CLOCK_PROMPT_BODY}{_CLOCK_PROMPT_CLOSE}"
+    r"[ \t]*(?:\r?\n|\Z)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
+)
+# Any other (inline) marked block.
+_CLOCK_PROMPT_INLINE_BLOCK_RE = re.compile(
+    rf"{_CLOCK_PROMPT_OPEN}{_CLOCK_PROMPT_BODY}{_CLOCK_PROMPT_CLOSE}",
+    re.IGNORECASE | re.DOTALL,
+)
+# A marker standing alone on its own line (the line, including its newline, is dropped).
+_CLOCK_PROMPT_MARKER_LINE_RE = re.compile(
+    rf"^[ \t]*(?:{_CLOCK_PROMPT_OPEN}|{_CLOCK_PROMPT_CLOSE})[ \t]*(?:\r?\n|$)",
+    re.IGNORECASE | re.MULTILINE,
+)
+# Any remaining inline marker.
+_CLOCK_PROMPT_MARKER_RE = re.compile(rf"{_CLOCK_PROMPT_OPEN}|{_CLOCK_PROMPT_CLOSE}", re.IGNORECASE)
+_EXCESS_BLANK_LINES_RE = re.compile(r"\n[ \t]*\n(?:[ \t]*\n)+")
 
 
 @dataclass(frozen=True)
@@ -44,6 +74,73 @@ class ContextEntry:
     name: str
     content: str
     memory_policy: str | None = None
+    clock_policy: str | None = None
+
+
+def _parse_clock_policy(fm: dict[str, str], filename: str) -> str | None:
+    """Return the validated `clock_policy` frontmatter value of one context file (None when absent or unknown)."""
+    raw = fm.get(CLOCK_POLICY_KEY, "").strip().lower()
+    if not raw:
+        return None
+    if raw in _VALID_CLOCK_POLICIES:
+        return raw
+    logger.warning(f"Context file '{filename}' has unknown clock_policy '{raw}'; ignoring")
+    return None
+
+
+def resolve_clock_policy(entries: Sequence[ContextEntry]) -> str:
+    """Resolve the session clock policy from context entries: the last declared `clock_policy` wins.
+
+    Context files are collected in filename order, so a later file (e.g. the active scene) overrides earlier ones.
+
+    Args:
+        entries: Ordered context entries.
+
+    Returns:
+        `"fictional"` or `"realtime"` (the default when no entry declares a policy).
+    """
+    policy = CLOCK_POLICY_REALTIME
+    for entry in entries:
+        if entry.clock_policy is not None:
+            policy = entry.clock_policy
+    return policy
+
+
+def filter_clock_prompt_blocks(text: str, clock_policy: str | None) -> str:
+    """Apply a clock policy to `<!-- clock_prompt -->` ... `<!-- /clock_prompt -->` marked prompt regions.
+
+    - `fictional`: every marked block is removed entirely and the blank lines left behind are collapsed.
+    - otherwise (`realtime`): only the marker comments are removed; the inner text is kept verbatim.
+
+    Text without markers is returned unchanged (byte-identical).
+
+    Args:
+        text: Prompt text that may contain marked clock regions.
+        clock_policy: Active clock policy.
+
+    Returns:
+        The filtered text.
+    """
+    if not text or not _CLOCK_PROMPT_MARKER_RE.search(text):
+        return text
+    if clock_policy == CLOCK_POLICY_FICTIONAL:
+        result = _CLOCK_PROMPT_LINE_BLOCK_RE.sub("", text)
+        result = _CLOCK_PROMPT_INLINE_BLOCK_RE.sub("", result)
+        # An unmatched (unclosed / stray) marker is dropped so no HTML comment leaks to the model.
+        result = _CLOCK_PROMPT_MARKER_LINE_RE.sub("", result)
+        result = _CLOCK_PROMPT_MARKER_RE.sub("", result)
+        result = _EXCESS_BLANK_LINES_RE.sub("\n\n", result)
+        # Do not introduce leading/trailing blank lines that the original text did not have.
+        if not text[:1].isspace():
+            result = result.lstrip("\r\n")
+        if not text[-1:].isspace():
+            result = result.rstrip("\r\n")
+        return result
+    result = _CLOCK_PROMPT_MARKER_LINE_RE.sub("", text)
+    result = _CLOCK_PROMPT_MARKER_RE.sub("", result)
+    if not text[-1:].isspace():
+        result = result.rstrip("\r\n")
+    return result
 
 
 def parse_context_frontmatter(text: str) -> tuple[dict[str, str], str]:
@@ -167,7 +264,8 @@ def collect_context_entries_sync(
                 policy = raw_policy
             else:
                 logger.warning(f"Context file '{filename}' has unknown memory_policy '{raw_policy}'; ignoring")
-        if content or (include_policy_only and policy is not None):
+        clock_policy = _parse_clock_policy(fm, filename)
+        if content or (include_policy_only and (policy is not None or clock_policy is not None)):
             name = context_block_name(filename)
             if name == NOTES_BLOCK_NAME:
                 name = RESERVED_NAME_RENAME
@@ -177,6 +275,7 @@ def collect_context_entries_sync(
                     name,
                     truncate_context_content(content) if content else "",
                     memory_policy=policy,
+                    clock_policy=clock_policy,
                 )
             )
     return entries
@@ -200,12 +299,12 @@ async def collect_context_entries(
 
     The notes file comes first (if non-empty, never frontmatter-stripped), followed by every non-empty
     `context/*.md` file in filename order (with validated leading YAML frontmatter stripped and
-    `memory_policy` extracted). Each entry is capped at `CONTEXT_FILE_MAX_CHARS`.
+    `memory_policy` / `clock_policy` extracted). Each entry is capped at `CONTEXT_FILE_MAX_CHARS`.
 
     Args:
         staging_dir: Absolute path of the session staging directory.
         include_policy_only: When True, retain `context/*.md` entries that become empty after stripping
-            frontmatter if they declare a valid `memory_policy`.
+            frontmatter if they declare a valid `memory_policy` or `clock_policy`.
 
     Returns:
         Ordered list of context entries.
@@ -241,7 +340,8 @@ async def collect_context_entries(
                 policy = raw_policy
             else:
                 logger.warning(f"Context file '{filename}' has unknown memory_policy '{raw_policy}'; ignoring")
-        if content or (include_policy_only and policy is not None):
+        clock_policy = _parse_clock_policy(fm, filename)
+        if content or (include_policy_only and (policy is not None or clock_policy is not None)):
             name = context_block_name(filename)
             if name == NOTES_BLOCK_NAME:
                 # "notes" is reserved for the agent-editable $STAGING_DIR/notes.md block.
@@ -252,6 +352,7 @@ async def collect_context_entries(
                     name,
                     truncate_context_content(content) if content else "",
                     memory_policy=policy,
+                    clock_policy=clock_policy,
                 )
             )
     return entries

@@ -132,6 +132,20 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
     - Validates `text` (stripped, non-empty, `<= 400` UTF-8 bytes — oversize rejected with `VALIDATION_ERROR`), `scope` (`^[A-Za-z0-9_.-]{1,64}$`), `reason` (`<= 200` chars on `retire`), `pinned` (boolean on `pin`), `force_revive` (boolean on `add`/`update`), and rejects non-app/read-only foreign sessions cleanly.
     - When `add` or `update` collides with a retired tombstone without `force_revive=True`, `ProtocolError` / `make_error` emits `code="RULE_TOMBSTONE_CONFLICT"` with `details={"tombstone_id": ..., "tombstone_text": ...}` in the error frame payload.
     - Non-noop mutations trigger `state_watcher.scan(session_id)` (`state.sync`) and enqueue a sanitized `rules.update` summary into `app_session_prefs.pending_events` (skipped for `duplicate`, `already_active`, and unchanged `pin` state).
+10. **Fictional clock isolation (`context_dir.py`, `prompt.py`, `turn_executor.py`, `history.py`, `compressor.py`)**:
+    a `context/*.md` frontmatter may declare `clock_policy: realtime | fictional` (last declared wins in filename
+    order, default `realtime`; policy-only files are kept with `include_policy_only=True`). Prompt files mark
+    real-world clock guidance with `<!-- clock_prompt -->` ... `<!-- /clock_prompt -->`: `filter_clock_prompt_blocks`
+    drops the whole region under `fictional` and only the marker comments under `realtime` (applied to the role
+    intro and `user_prompts` in `build_sys_prompt`, and to `preferences.md` before `<instructions>`). The policy is
+    resolved once on R1 and frozen for R2..RN (`_FrozenContextPrefix.clock_policy`). Under `fictional`,
+    `<current_message from="...">` carries no time/timezone/user-clock/gap attributes, `prepare_history_for_llm(
+    strip_timestamps=True)` renders `<history_message from="...">`, and summaries / `<recent_user_messages>` omit
+    real dates (narrative `Phase N` timelines; numeric node timestamps are kept). The stored session system prompt is
+    re-rendered per turn by `apply_clock_policy_to_system_prompt` (the marked sections are recomputed from their
+    source files and swapped), so mode switches take effect on the next turn while steady-state turns stay
+    byte-identical. Explicit caches record their `clock_policy`; a cache built for another policy is dropped, and
+    the post-turn warm-up re-reads `context/*.md` so it already matches the next turn's policy.
 
 ### 2.6 Hybrid Session Naming & Character Picker Cards (v0.3.14)
 

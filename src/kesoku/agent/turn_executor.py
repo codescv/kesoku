@@ -18,11 +18,15 @@ import tzlocal
 
 from kesoku.agent.compressor import SCAFFOLD_HEADER, HistoryCompressor, estimate_tokens_calibrated
 from kesoku.agent.context_dir import (
+    CLOCK_POLICY_FICTIONAL,
+    CLOCK_POLICY_REALTIME,
     ContextEntry,
     apply_total_budget,
     collect_context_entries,
+    filter_clock_prompt_blocks,
     insert_extra_entries,
     render_context_blocks,
+    resolve_clock_policy,
 )
 from kesoku.agent.context_policy import most_restrictive_policy, resolve_context_policy, resolve_memory_policy
 from kesoku.agent.history import (
@@ -44,7 +48,7 @@ from kesoku.agent.memory_store import (
     search_role_episodes,
     search_role_memories,
 )
-from kesoku.agent.prompt import apply_reply_channel_rule
+from kesoku.agent.prompt import apply_clock_policy_to_system_prompt, apply_reply_channel_rule
 from kesoku.agent.reply_channel import ReplyStreamGate, split_reply
 from kesoku.agent.repo_rules import RepoRulesManager
 from kesoku.agent.session_digest import (
@@ -292,6 +296,9 @@ class ExplicitCacheEntry:
     cached_est_tokens: int
     created_at: float
     expires_at: float
+    # Clock policy the cached prefix (system prompt + history timestamps) was rendered with; a cache built for the
+    # other policy is stale and must not be reused.
+    clock_policy: str = CLOCK_POLICY_REALTIME
 
 
 _session_cache_locks: dict[str, asyncio.Lock] = {}
@@ -577,6 +584,8 @@ class _FrozenContextPrefix:
     # `<current_message>` user-clock attributes (user_clock_file can be rewritten by a tool mid-turn); None until the
     # first round of the turn has rendered them.
     extra_clock_attrs: str | None = None
+    # Clock policy (`realtime` / `fictional`) resolved on R1 from `context/*.md`, reused verbatim on R2..RN.
+    clock_policy: str = CLOCK_POLICY_REALTIME
 
 
 @dataclass
@@ -622,6 +631,11 @@ class _TurnState:
     # hitting. Context policy is still re-resolved from disk every round (see
     # `_inject_context_and_trigger_consolidation`).
     _frozen_context_prefix: _FrozenContextPrefix | None = None
+    # Per-turn clock policy (`realtime` / `fictional`) resolved once from `context/*.md` on R1 and reused on R2..RN, so
+    # the system prompt, `<current_message>` and history timestamps stay byte-identical within the turn.
+    _turn_clock_policy: str | None = None
+    # Per-turn memo of the clock-policy-adjusted system prompt: (stored prompt, policy, adjusted prompt).
+    _turn_clock_system_prompt: tuple[str | None, str, str | None] | None = None
     # Per-turn inline ```media dispatcher (None when no `[[agent.inline_media]]` rule applies to the session role);
     # `_inline_media_resolved` records that the role lookup already ran for this turn.
     _inline_media: InlineMediaDispatcher | None = None
@@ -677,6 +691,8 @@ class TurnExecutor:
         self._turn_reply_marker: str | None
         self._turn_count_cache: int | None
         self._frozen_context_prefix: _FrozenContextPrefix | None
+        self._turn_clock_policy: str | None
+        self._turn_clock_system_prompt: tuple[str | None, str, str | None] | None
         self._inline_media: InlineMediaDispatcher | None
         self._inline_media_resolved: bool
         self._reset_turn_state()
@@ -1242,9 +1258,13 @@ class TurnExecutor:
                 self._turn_reply_marker = self._resolve_reply_marker(current_msg)
                 await self._ensure_inline_media(current_msg, session_staging_dir)
 
-                # Retrieve system prompt directly from session
+                # Retrieve system prompt directly from session, re-rendering its clock-sensitive sections for the
+                # turn's clock policy (a mode may have switched the session between realtime and fictional since the
+                # prompt was stored).
+                clock_policy = await self._resolve_turn_clock_policy(session_staging_dir)
                 session = await self.context.db.get_session(self.session_id)
                 system_prompt = session.system_prompt if session else None
+                system_prompt = await self._system_prompt_for_clock_policy(system_prompt, clock_policy, current_msg)
                 if self._turn_reply_marker:
                     system_prompt = apply_reply_channel_rule(system_prompt, self._turn_reply_marker)
 
@@ -1272,6 +1292,7 @@ class TurnExecutor:
                         llm=llm,
                         cfg=cfg,
                         staging_dir=session_staging_dir,
+                        fictional_clock=clock_policy == CLOCK_POLICY_FICTIONAL,
                     )
                     if compacted_pre:
                         raw_history = await build_history(
@@ -1294,6 +1315,7 @@ class TurnExecutor:
                     history=raw_history,
                     cfg=cfg,
                     current_msg=current_msg,
+                    fictional_clock=clock_policy == CLOCK_POLICY_FICTIONAL,
                 )
 
                 await self._inject_context_and_trigger_consolidation(
@@ -1308,6 +1330,7 @@ class TurnExecutor:
                     history,
                     staging_dir=session_staging_dir,
                     strip_old_questions=True,
+                    strip_timestamps=clock_policy == CLOCK_POLICY_FICTIONAL,
                 )
 
                 # Read per-(session, model) explicit cache snapshot without blocking R1..RN on cache creation RPCs.
@@ -1337,6 +1360,17 @@ class TurnExecutor:
                                 )
                                 caches_map.pop(model_key, None)
                                 _sync_worker_active_fields(worker, next(iter(caches_map.values()), None))
+                            elif entry.clock_policy != clock_policy:
+                                logger.info(
+                                    f"Explicit cache {entry.cache_name} was built for clock_policy="
+                                    f"{entry.clock_policy}, turn uses {clock_policy}. Deleting stale context cache..."
+                                )
+                                caches_map.pop(model_key, None)
+                                _sync_worker_active_fields(worker, next(iter(caches_map.values()), None))
+                                try:
+                                    await entry.llm.delete_cache(entry.cache_name)
+                                except Exception as de:
+                                    logger.warning(f"Failed to delete stale clock-policy cache: {de}")
                             elif len(llm_history) < entry.cached_messages_len:
                                 logger.info(
                                     "History length is shorter than cache prefix. Deleting obsolete context cache..."
@@ -1631,6 +1665,9 @@ class TurnExecutor:
                     self._set_compaction_pending(worker, True)
                 else:
                     compacted_post = False
+                    # Re-read the clock policy after the turn: a tool may have switched the session's mode during
+                    # this turn (e.g. a fictional game started), and the next turn renders with the new policy.
+                    post_clock_policy = await self._read_clock_policy(session_staging_dir)
                     try:
                         compacted_post = await self._run_auto_compaction(
                             history=last_raw_history,
@@ -1639,6 +1676,7 @@ class TurnExecutor:
                             llm=last_llm,
                             cfg=cfg,
                             staging_dir=session_staging_dir,
+                            fictional_clock=post_clock_policy == CLOCK_POLICY_FICTIONAL,
                         )
                     except Exception as ce:
                         logger.warning(
@@ -1661,6 +1699,7 @@ class TurnExecutor:
                             last_context_tokens=last_context_tokens,
                             last_cached_tokens=last_cached_tokens,
                             last_generate_est_tokens=last_round_generate_est_tokens,
+                            clock_policy=post_clock_policy,
                         )
                     except Exception as cache_err:
                         logger.warning(
@@ -1747,11 +1786,16 @@ class TurnExecutor:
         last_context_tokens: int,
         last_cached_tokens: int,
         last_generate_est_tokens: int,
+        clock_policy: str | None = None,
     ) -> None:
         """Execute post-turn explicit context cache creation, rolling refresh, or sliding TTL renewal.
 
         Serialized per-session via `_get_session_cache_lock` and uses local calibrated token estimation
         so `GeminiLLM.count_tokens()` RPCs never block the asyncio event loop.
+
+        The cached prefix is rendered for the clock policy the NEXT turn will use (`clock_policy`; re-read from
+        `context/*.md` when None), so a mode switch during this turn warms a cache that already matches the next
+        turn's system prompt and history timestamps. A cache built for another clock policy is replaced.
         """
         async with _get_session_cache_lock(self.session_id):
             if compacted_post:
@@ -1764,6 +1808,13 @@ class TurnExecutor:
                 or not _llm_supports_explicit_cache(llm)
             ):
                 return
+
+            if clock_policy is None:
+                clock_policy = await self._read_clock_policy(session_staging_dir)
+            fictional_clock = clock_policy == CLOCK_POLICY_FICTIONAL
+            system_prompt = await self._system_prompt_for_clock_policy(
+                system_prompt, clock_policy, current_msg, memoize=False
+            )
 
             post_raw = await build_history(
                 gateway=self.gateway,
@@ -1778,6 +1829,7 @@ class TurnExecutor:
                 history=post_raw,
                 cfg=cfg,
                 current_msg=current_msg,
+                fictional_clock=fictional_clock,
             )
 
             sentinel_msg = Message(
@@ -1795,6 +1847,7 @@ class TurnExecutor:
                 [*post_assembled, sentinel_msg],
                 staging_dir=session_staging_dir,
                 strip_old_questions=True,
+                strip_timestamps=fictional_clock,
             )
             prefix_messages = (
                 prepared_all[:-1]
@@ -1816,10 +1869,12 @@ class TurnExecutor:
 
             if entry is not None:
                 now_check = time.time()
-                if len(prefix_messages) < entry.cached_messages_len or (
-                    entry.expires_at > 0 and now_check >= entry.expires_at
+                if (
+                    len(prefix_messages) < entry.cached_messages_len
+                    or entry.clock_policy != clock_policy
+                    or (entry.expires_at > 0 and now_check >= entry.expires_at)
                 ):
-                    if len(prefix_messages) < entry.cached_messages_len:
+                    if len(prefix_messages) < entry.cached_messages_len or entry.clock_policy != clock_policy:
                         try:
                             await entry.llm.delete_cache(entry.cache_name)
                         except Exception as de:
@@ -1851,6 +1906,7 @@ class TurnExecutor:
                             cached_est_tokens=prefix_est,
                             created_at=now_ts,
                             expires_at=now_ts + ttl_secs,
+                            clock_policy=clock_policy,
                         )
                         caches_map[model_key] = new_entry
                         _sync_worker_active_fields(worker, new_entry)
@@ -1899,6 +1955,7 @@ class TurnExecutor:
                         cached_est_tokens=prefix_est,
                         created_at=now_ts,
                         expires_at=now_ts + ttl_secs,
+                        clock_policy=clock_policy,
                     )
                     # Atomically swap state BEFORE deleting old cache
                     caches_map[model_key] = new_entry
@@ -1941,6 +1998,7 @@ class TurnExecutor:
                                 cached_est_tokens=prefix_est,
                                 created_at=now_ts,
                                 expires_at=now_ts + ttl_secs,
+                                clock_policy=clock_policy,
                             )
                             caches_map[model_key] = recreated_entry
                             _sync_worker_active_fields(worker, recreated_entry)
@@ -2004,6 +2062,7 @@ class TurnExecutor:
             is_bootstrap = frozen.is_bootstrap
             instructions_prefix = frozen.instructions_prefix
             context_blocks_prefix = frozen.context_blocks_prefix
+            clock_policy = frozen.clock_policy
             # Still re-read context entries every round for policy resolution only: a mid-turn `isolated` /
             # `confirm_only` context file must be enforced immediately even though its content is not rendered
             # until the next turn.
@@ -2015,6 +2074,9 @@ class TurnExecutor:
         else:
             # 1. Calculate if this is a Bootstrap Turn (first turn of session or idle > 30 mins)
             is_bootstrap = await self._is_bootstrap_turn(history, current_msg)
+
+            # 1.1. Clock policy of this turn (normally already resolved at the start of R1 by the turn loop).
+            clock_policy = await self._resolve_turn_clock_policy(target_staging_dir)
 
             # 2. Read role-based preferences.md (R1 of each turn; frozen afterwards)
             inject_preferences = True
@@ -2028,7 +2090,9 @@ class TurnExecutor:
                     if await async_exists(pref_path):
                         try:
                             role_prefs_content = await async_read_text_file(pref_path)
-                            role_prefs_content = role_prefs_content.strip()
+                            role_prefs_content = filter_clock_prompt_blocks(
+                                role_prefs_content.strip(), clock_policy
+                            ).strip()
                             if role_prefs_content:
                                 instructions_prefix = f"<instructions>\n{role_prefs_content}\n</instructions>\n"
                         except Exception as e:
@@ -2063,6 +2127,7 @@ class TurnExecutor:
                 is_bootstrap=is_bootstrap,
                 instructions_prefix=instructions_prefix,
                 context_blocks_prefix=context_blocks_prefix,
+                clock_policy=clock_policy,
             )
 
         cfg = self.context.config
@@ -2215,8 +2280,9 @@ class TurnExecutor:
             else None
         )
         extra_clock_attrs = frozen_clock or ""
+        fictional_clock = clock_policy == CLOCK_POLICY_FICTIONAL
         raw_clock_file = (cfg.agent.user_clock_file or "").strip() if cfg and cfg.agent else ""
-        if frozen_clock is None and raw_clock_file:
+        if frozen_clock is None and raw_clock_file and not fictional_clock:
             clock_path = raw_clock_file
             if not os.path.isabs(clock_path) and cfg.agent_working_dir:
                 clock_path = os.path.join(cfg.agent_working_dir, clock_path)
@@ -2238,6 +2304,12 @@ class TurnExecutor:
             # Freeze the rendered clock attributes for R2..RN of this turn (byte-identical wrapped user message).
             self._frozen_context_prefix = dataclasses.replace(frozen_after, extra_clock_attrs=extra_clock_attrs)
 
+        if fictional_clock:
+            # Fictional clock: the story's in-world time is unrelated to the real world, so no real-world time,
+            # timezone, user-local clock or gap attributes are rendered.
+            current_attrs = f'from="{sender_name}"'
+        else:
+            current_attrs = f'from="{sender_name}" time="{time_str}" timezone="{tz_name}"{extra_clock_attrs}'
         copied_msg.content = (
             f"{instructions_prefix}"
             f"{pinned_block}"
@@ -2245,16 +2317,15 @@ class TurnExecutor:
             f"{context_blocks_prefix}"
             f"{full_prefix}"
             f"{augmented_context_prefix}"
-            f'<current_message from="{sender_name}" time="{time_str}" timezone="{tz_name}"{extra_clock_attrs}>\n'
+            f"<current_message {current_attrs}>\n"
             f"{copied_msg.content}\n"
             "</current_message>"
         )
         history[msg_idx] = copied_msg
         latest_user_msg = copied_msg
         logger.info(
-            f"Wrapped active user message {copied_msg.id} in <current_message "
-            f'from="{sender_name}" time="{time_str}" timezone="{tz_name}"{extra_clock_attrs}> '
-            f"(bootstrap: {is_bootstrap})"
+            f"Wrapped active user message {copied_msg.id} in <current_message {current_attrs}> "
+            f"(bootstrap: {is_bootstrap}, clock_policy: {clock_policy})"
         )
 
         return latest_user_msg
@@ -2307,6 +2378,68 @@ class TurnExecutor:
             self._turn_policy_override_msg_id = current_msg.id
         cached = self._turn_policy_override
         return resolve_memory_policy(self.session_id, static_policy, (lambda _sid: cached) if cached else None)
+
+    def _default_staging_dir(self, session_staging_dir: str | None) -> str | None:
+        """Return `session_staging_dir`, or the session's default staging directory when it is not given."""
+        if session_staging_dir:
+            return session_staging_dir
+        if self.context and self.context.config:
+            sessions_dir = self.context.config.workspace.sessions_dir
+            if not os.path.isabs(sessions_dir) and self.context.config.agent_working_dir:
+                sessions_dir = os.path.join(self.context.config.agent_working_dir, sessions_dir)
+            return os.path.join(sessions_dir, self.session_id)
+        return None
+
+    async def _read_clock_policy(self, session_staging_dir: str | None) -> str:
+        """Read the session's current clock policy from `context/*.md` (`realtime` when undeclared or on failure)."""
+        staging_dir = self._default_staging_dir(session_staging_dir)
+        if not staging_dir:
+            return CLOCK_POLICY_REALTIME
+        try:
+            return resolve_clock_policy(await collect_context_entries(staging_dir, include_policy_only=True))
+        except Exception as e:
+            logger.warning(f"Failed to read clock_policy for session '{self.session_id}': {e}")
+            return CLOCK_POLICY_REALTIME
+
+    async def _resolve_turn_clock_policy(self, session_staging_dir: str | None) -> str:
+        """Return the turn's clock policy, reading it on R1 and reusing it verbatim on R2..RN."""
+        if self._turn_clock_policy is None:
+            self._turn_clock_policy = await self._read_clock_policy(session_staging_dir)
+        return self._turn_clock_policy
+
+    async def _system_prompt_for_clock_policy(
+        self,
+        system_prompt: str | None,
+        clock_policy: str,
+        current_msg: Message,
+        *,
+        memoize: bool = True,
+    ) -> str | None:
+        """Return `system_prompt` with its `<!-- clock_prompt -->` sections rendered for `clock_policy`.
+
+        Memoized per turn (`memoize=True`) so every round of a turn sends a byte-identical system prompt even if a
+        prompt file is edited mid-turn. Never raises; on failure the stored prompt is returned unchanged.
+        """
+        if not system_prompt:
+            return system_prompt
+        memo = self._turn_clock_system_prompt
+        if memoize and memo is not None and memo[0] == system_prompt and memo[1] == clock_policy:
+            return memo[2]
+        try:
+            try:
+                role: str | None = await self._resolve_active_role(current_msg)
+            except Exception as role_err:
+                logger.debug(f"Could not resolve role for clock-policy prompt sections: {role_err}")
+                role = None
+            adjusted = await asyncio.to_thread(
+                apply_clock_policy_to_system_prompt, system_prompt, clock_policy, role, self.context.config
+            )
+        except Exception as e:
+            logger.warning(f"Failed to apply clock_policy to the system prompt of session '{self.session_id}': {e}")
+            adjusted = system_prompt
+        if memoize:
+            self._turn_clock_system_prompt = (system_prompt, clock_policy, adjusted)
+        return adjusted
 
     async def _resolve_active_role(self, current_msg: Message) -> str:
         """Resolve the persona role for this turn.
@@ -2496,8 +2629,12 @@ class TurnExecutor:
         llm: BaseLLM,
         cfg: KesokuConfig,
         staging_dir: str | None = None,
+        fictional_clock: bool = False,
     ) -> bool:
-        """Run automatic turn-based history compaction in-place when thresholds are exceeded."""
+        """Run automatic turn-based history compaction in-place when thresholds are exceeded.
+
+        `fictional_clock` keeps real-world dates/times out of the generated summaries (fictional clock policy).
+        """
         if not history:
             return False
 
@@ -2518,6 +2655,7 @@ class TurnExecutor:
             config=cfg,
             staging_dir=staging_dir,
             overhead_tokens=estimate_fixed_prompt_overhead(system_prompt, tools_list),
+            fictional_clock=fictional_clock,
         )
 
     async def _assemble_scaffold_history(
@@ -2525,10 +2663,12 @@ class TurnExecutor:
         history: list[Message],
         cfg: KesokuConfig,
         current_msg: Message,
+        fictional_clock: bool = False,
     ) -> list[Message]:
         """Assemble the in-memory prompt history using existing root summary nodes from SQLite.
 
         Returns a new list so downstream in-place context injection never mutates `raw_history`.
+        `fictional_clock` omits real-world timestamps from the `<recent_user_messages>` block.
         """
         if not history:
             return []
@@ -2562,6 +2702,7 @@ class TurnExecutor:
             cfg.agent.recent_user_messages_limit,
             total_chars=cfg.agent.recent_user_messages_total_chars,
             ceiling_chars=cfg.agent.recent_user_message_ceiling_chars,
+            fictional_clock=fictional_clock,
         )
         if recent_user_block:
             scaffold_parts.append("\n" + recent_user_block)
@@ -2618,6 +2759,7 @@ class TurnExecutor:
         if not history:
             return history, False
 
+        fictional_clock = await self._read_clock_policy(staging_dir) == CLOCK_POLICY_FICTIONAL
         compacted_occurred = await self._run_auto_compaction(
             history=history,
             system_prompt=system_prompt,
@@ -2625,11 +2767,13 @@ class TurnExecutor:
             llm=llm,
             cfg=cfg,
             staging_dir=staging_dir,
+            fictional_clock=fictional_clock,
         )
         assembled_history = await self._assemble_scaffold_history(
             history=history,
             cfg=cfg,
             current_msg=current_msg,
+            fictional_clock=fictional_clock,
         )
         return assembled_history, compacted_occurred
 
@@ -2974,6 +3118,12 @@ class TurnExecutor:
             if not turns:
                 return
             pf = 0 if len(turns) <= cfg.agent.protect_front_turns else cfg.agent.protect_front_turns
+            # Only passed when fictional so the realtime call stays exactly as before.
+            clock_kwargs: dict[str, Any] = (
+                {"fictional_clock": True}
+                if await self._read_clock_policy(staging_dir) == CLOCK_POLICY_FICTIONAL
+                else {}
+            )
             nodes = await compressor.force_compact_session(
                 self.session_id,
                 bg_history,
@@ -2982,6 +3132,7 @@ class TurnExecutor:
                 staging_dir=staging_dir,
                 protect_front_turns=pf,
                 protect_tail_turns=0,
+                **clock_kwargs,
             )
             if nodes > 0 and worker is not None:
                 async with _get_session_cache_lock(self.session_id):

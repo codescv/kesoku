@@ -2,6 +2,13 @@
 
 import os
 
+from kesoku.agent.context_dir import (
+    CLOCK_POLICY_FICTIONAL,
+    CLOCK_POLICY_REALTIME,
+    collect_context_entries_sync,
+    filter_clock_prompt_blocks,
+    resolve_clock_policy,
+)
 from kesoku.agent.inline_media import resolve_active_inline_media_rules
 from kesoku.agent.skills import SkillManager
 from kesoku.config import KesokuConfig, get_config
@@ -296,12 +303,135 @@ SESSION_NOTES_INSTRUCTIONS = """
 """
 
 
+def resolve_session_clock_policy(staging_dir: str | None) -> str:
+    """Resolve the clock policy declared by a session's `context/*.md` files (`realtime` when none / on failure)."""
+    if not staging_dir:
+        return CLOCK_POLICY_REALTIME
+    try:
+        return resolve_clock_policy(collect_context_entries_sync(staging_dir, include_policy_only=True))
+    except Exception as e:  # noqa: BLE001 - prompt construction must never fail because of context files
+        logger.warning(f"Failed to resolve clock_policy from '{staging_dir}': {e}")
+        return CLOCK_POLICY_REALTIME
+
+
+def _render_role_info(role: str, intro_content: str) -> str:
+    """Render the `# Active Persona` system-prompt section ("" when the intro is empty)."""
+    intro_content = intro_content.strip()
+    if not intro_content:
+        return ""
+    role_info = f"""
+# Active Persona (Role Name): ({role})
+{intro_content}
+"""
+    return role_info.strip()
+
+
+def _render_user_prompt_section(base_name: str, content: str) -> str:
+    """Render one `cfg.agent.user_prompts` file as a delimited system-prompt section."""
+    return f"=== BEGIN {base_name} ===\n{content.strip()}\n\n=== END {base_name} ==="
+
+
+def _resolve_user_prompt_path(p_path: str, cfg: KesokuConfig) -> str:
+    """Resolve a `cfg.agent.user_prompts` entry to an absolute path (relative entries are AWD-relative)."""
+    resolved_path = p_path
+    if not os.path.isabs(resolved_path) and cfg.agent_working_dir:
+        resolved_path = os.path.join(cfg.agent_working_dir, resolved_path)
+    return os.path.abspath(resolved_path)
+
+
+def _read_role_intro(role: str, cfg: KesokuConfig) -> str:
+    """Read the stripped `roles/<role>/intro.md` of the AWD ("" when absent or unreadable)."""
+    if not cfg.agent_working_dir:
+        return ""
+    intro_path = os.path.join(cfg.agent_working_dir, "roles", role, "intro.md")
+    if not os.path.exists(intro_path):
+        return ""
+    try:
+        with open(intro_path, encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception as e:
+        logger.warning(f"Failed to read intro.md for role '{role}': {e}")
+        return ""
+
+
+def apply_clock_policy_to_system_prompt(
+    system_prompt: str | None,
+    clock_policy: str,
+    role: str | None = None,
+    cfg: KesokuConfig | None = None,
+) -> str | None:
+    """Re-render the clock-sensitive sections of a stored system prompt for the current turn's clock policy.
+
+    A session's system prompt is built once (with the clock policy active at that moment) and stored. When a mode
+    later switches the session between `realtime` and `fictional`, the `<!-- clock_prompt -->` regions of the
+    `user_prompts` files and of the role intro must follow. Each such section is recomputed from its source file in
+    all three forms (raw with markers, realtime, fictional); whichever form appears in `system_prompt` is replaced
+    with the form for `clock_policy`. Prompts without marked sections (or whose source files changed since the
+    session was created) are returned unchanged, so steady-state turns stay byte-identical.
+
+    Args:
+        system_prompt: Stored session system prompt.
+        clock_policy: Clock policy of the current turn.
+        role: Active role (for the intro section); None skips the intro.
+        cfg: Active configuration (defaults to `get_config()`).
+
+    Returns:
+        The system prompt for `clock_policy`.
+    """
+    if not system_prompt:
+        return system_prompt
+    cfg = cfg or get_config()
+    target_policy = CLOCK_POLICY_FICTIONAL if clock_policy == CLOCK_POLICY_FICTIONAL else CLOCK_POLICY_REALTIME
+    other_policy = CLOCK_POLICY_REALTIME if target_policy == CLOCK_POLICY_FICTIONAL else CLOCK_POLICY_FICTIONAL
+
+    variant_groups: list[tuple[str, str, str]] = []  # (raw, other, target)
+    try:
+        if role:
+            intro_raw = _read_role_intro(role, cfg)
+            if intro_raw:
+                variant_groups.append(
+                    (
+                        _render_role_info(role, intro_raw),
+                        _render_role_info(role, filter_clock_prompt_blocks(intro_raw, other_policy)),
+                        _render_role_info(role, filter_clock_prompt_blocks(intro_raw, target_policy)),
+                    )
+                )
+        for p_path in cfg.agent.user_prompts:
+            resolved_path = _resolve_user_prompt_path(p_path, cfg)
+            if not os.path.isfile(resolved_path):
+                continue
+            with open(resolved_path, encoding="utf-8") as f:
+                content = f.read()
+            base_name = os.path.basename(resolved_path)
+            variant_groups.append(
+                (
+                    _render_user_prompt_section(base_name, content),
+                    _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, other_policy)),
+                    _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, target_policy)),
+                )
+            )
+    except Exception as e:  # noqa: BLE001 - a turn must never fail because of prompt files
+        logger.warning(f"Failed to re-render clock-sensitive system prompt sections: {e}")
+        return system_prompt
+
+    result = system_prompt
+    for raw, other, target in variant_groups:
+        if raw == target:
+            continue  # No marked region in this source.
+        for candidate in (raw, other):
+            if candidate != target and candidate in result:
+                result = result.replace(candidate, target)
+                break
+    return result
+
+
 def build_sys_prompt(
     custom_prompt: str | None = None,
     session: Session | None = None,
     role: str | None = None,
     *,
     compact: bool = False,
+    clock_policy: str | None = None,
 ) -> str:
     """Build the complete agent system prompt including instructions on file-sending syntax and staging workspace.
 
@@ -310,6 +440,9 @@ def build_sys_prompt(
         session: Optional chat session object.
         role: Optional pre-resolved character persona binding. If not provided, resolves from the session.
         compact: When True, build a minimal voice-focused prompt omitting desktop/UI/file/shell/notes boilerplate.
+        clock_policy: `realtime` or `fictional`; applied to `<!-- clock_prompt -->` regions of the role intro and the
+            `user_prompts` files. None resolves it from the session's `context/*.md` files (`realtime` without a
+            session).
 
     Returns:
         A complete, modularly constructed system prompt string.
@@ -344,15 +477,7 @@ def build_sys_prompt(
                 role = session.role_name
 
     # Read role's intro.md
-    intro_content = ""
-    if cfg.agent_working_dir:
-        intro_path = os.path.join(cfg.agent_working_dir, "roles", role, "intro.md")
-        if os.path.exists(intro_path):
-            try:
-                with open(intro_path, encoding="utf-8") as f:
-                    intro_content = f.read().strip()
-            except Exception as e:
-                logger.warning(f"Failed to read intro.md for role '{role}': {e}")
+    intro_content = _read_role_intro(role, cfg)
 
     working_dir_info = f"""
 # Agent Working Directory
@@ -366,6 +491,7 @@ Unless the user explicitly instructs otherwise, do not refer to any file outside
     """
 
     session_dir_info = ""
+    staging_path = ""
     if session:
         staging_path = os.path.realpath(os.path.join(cfg.workspace.sessions_dir, session.workspace_name))
         session_dir_info = f"""
@@ -378,26 +504,25 @@ Unless the user explicitly instructs otherwise, do not refer to any file outside
 - If you accidentally saved any files outside of this directory, move them to this directory in the end.
     """
 
+    if clock_policy is None:
+        clock_policy = resolve_session_clock_policy(staging_path) if session else CLOCK_POLICY_REALTIME
+    intro_content = filter_clock_prompt_blocks(intro_content, clock_policy)
+
     user_prompts_sections = []
     # Process and load user_prompts files
     for p_path in cfg.agent.user_prompts:
-        resolved_path = p_path
-        if not os.path.isabs(resolved_path) and cfg.agent_working_dir:
-            resolved_path = os.path.join(cfg.agent_working_dir, resolved_path)
-        resolved_path = os.path.abspath(resolved_path)
-
+        resolved_path = _resolve_user_prompt_path(p_path, cfg)
         with open(resolved_path, encoding="utf-8") as f:
             content = f.read()
         base_name = os.path.basename(resolved_path)
-        user_prompts_sections.append(f"=== BEGIN {base_name} ===\n{content.strip()}\n\n=== END {base_name} ===")
+        user_prompts_sections.append(
+            _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, clock_policy))
+        )
 
     sections = []
-    if intro_content:
-        role_info = f"""
-# Active Persona (Role Name): ({role})
-{intro_content}
-"""
-        sections.append(role_info.strip())
+    role_info = _render_role_info(role, intro_content)
+    if role_info:
+        sections.append(role_info)
 
     if compact:
         if cfg.agent_working_dir:
