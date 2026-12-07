@@ -3,6 +3,7 @@
 import asyncio
 import io
 import json
+import logging
 import os
 import threading
 import time
@@ -3063,3 +3064,80 @@ def test_history_to_turns_replays_marker_only_for_contracted_rows() -> None:
         b.text for t in turns if t.role == MessageRole.ASSISTANT for b in t.blocks if getattr(b, "type", "") == "text"
     ]
     assert assistant_texts == ["legacy reply", "missing-marker reply", f"{REPLY_MARKER}\ncontracted reply"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_zero_chunk_timeout_retries_once_and_never_retries_after_chunk(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Zero-chunk stream `TimeoutError` retries once with clean callbacks; partial or double timeouts raise."""
+    monkeypatch.setattr(logging.getLogger("kesoku.agent.llm"), "propagate", True)
+    cfg = GeminiConfig(stream=True, request_timeout_seconds=0.06)
+
+    # 1. Zero-chunk stall on attempt 1 -> succeeds on attempt 2, warning logged once, callbacks only from attempt 2.
+    calls_1 = 0
+
+    def _stream_retry_once(**_: Any) -> Any:
+        nonlocal calls_1
+        calls_1 += 1
+        if calls_1 == 1:
+            time.sleep(0.35)
+            yield _gemini_chunk([types.Part.from_text(text="NEVER_FROM_FIRST")])
+            return
+        yield _gemini_chunk([types.Part.from_text(text="Hello ")])
+        yield _gemini_chunk([types.Part.from_text(text="world!")], finish=types.FinishReason.STOP)
+
+    mock_client_1 = MagicMock()
+    mock_client_1.models.generate_content_stream.side_effect = _stream_retry_once
+    seen_deltas: list[tuple[str, str]] = []
+
+    async def _on_chunk(delta: str, acc: str) -> None:
+        seen_deltas.append((delta, acc))
+
+    with (
+        caplog.at_level(logging.WARNING, logger="kesoku.agent.llm"),
+        patch("google.genai.Client", return_value=mock_client_1),
+    ):
+        res = await GeminiLLM(cfg).generate(prompt="Hi", stream=True, on_stream_chunk=_on_chunk)
+
+    assert res.content == "Hello world!"
+    assert calls_1 == 2
+    assert seen_deltas == [("Hello ", "Hello "), ("world!", "Hello world!")]
+    retry_warns = [r for r in caplog.records if r.levelno == logging.WARNING and "retrying once" in r.getMessage()]
+    assert len(retry_warns) == 1
+
+    # 2. Partial chunk received before hang -> MUST NOT retry (raises TimeoutError after 1 attempt).
+    calls_2 = 0
+
+    def _stream_after_chunk(**_: Any) -> Any:
+        nonlocal calls_2
+        calls_2 += 1
+        yield _gemini_chunk([types.Part.from_text(text="partial")])
+        time.sleep(0.35)
+        yield _gemini_chunk([types.Part.from_text(text="late")])
+
+    mock_client_2 = MagicMock()
+    mock_client_2.models.generate_content_stream.side_effect = _stream_after_chunk
+    with patch("google.genai.Client", return_value=mock_client_2):
+        with pytest.raises(TimeoutError):
+            await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
+    assert calls_2 == 1
+
+    # 3. Both attempts time out with zero chunks -> raises TimeoutError after exactly 2 attempts.
+    calls_3 = 0
+
+    def _stream_always_hangs(**_: Any) -> Any:
+        nonlocal calls_3
+        calls_3 += 1
+        time.sleep(0.35)
+        if False:
+            yield None
+
+    mock_client_3 = MagicMock()
+    mock_client_3.models.generate_content_stream.side_effect = _stream_always_hangs
+    with patch("google.genai.Client", return_value=mock_client_3):
+        with pytest.raises(TimeoutError):
+            await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
+    assert calls_3 == 2
+

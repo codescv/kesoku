@@ -40,6 +40,7 @@ logger = setup_logger(__name__)
 
 GEMINI_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 CLAUDE_THINKING_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
+STREAM_ZERO_CHUNK_RETRIES = 1
 StreamCallback = Callable[[str, str], Awaitable[None]]
 
 _EXPLICIT_CACHE_UNSUPPORTED_MODELS: set[str] = set()
@@ -1288,11 +1289,30 @@ class GeminiLLM(BaseLLM):
                             logger.warning(f"Stream chunk callback failed in GeminiLLM: {cb_err}")
 
         timeout_secs = float(getattr(self.config, "request_timeout_seconds", 300.0) or 300.0)
-        try:
-            await _drain_blocking_stream(_open_stream, _on_chunk, idle_timeout=timeout_secs)
-        except Exception as e:
-            logger.error(f"GeminiLLM streaming generation failed: {e}")
-            raise
+        for attempt in range(STREAM_ZERO_CHUNK_RETRIES + 1):
+            parts.clear()
+            accumulated = ""
+            saw_candidate = False
+            last_usage = None
+            last_finish_reason = None
+            last_finish_message = None
+            last_safety_ratings = None
+            last_prompt_feedback = None
+            try:
+                await _drain_blocking_stream(_open_stream, _on_chunk, idle_timeout=timeout_secs)
+                break
+            except TimeoutError as e:
+                if not parts and not saw_candidate and attempt < STREAM_ZERO_CHUNK_RETRIES:
+                    logger.warning(
+                        "Gemini stream produced no chunk in %ss; retrying once",
+                        timeout_secs,
+                    )
+                    continue
+                logger.error(f"GeminiLLM streaming generation failed: {str(e) or type(e).__name__}")
+                raise
+            except Exception as e:
+                logger.error(f"GeminiLLM streaming generation failed: {str(e) or type(e).__name__}")
+                raise
 
         candidates_out = (
             [

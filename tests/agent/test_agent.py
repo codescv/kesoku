@@ -8,7 +8,7 @@ import pytest
 
 from kesoku.agent.agent import Agent
 from kesoku.agent.history import build_history, prepare_history_for_llm
-from kesoku.agent.llm import GeminiLLM, MockLLM, ToolCallRequest, get_llm
+from kesoku.agent.llm import BaseLLM, GeminiLLM, LLMResponse, MockLLM, ToolCallRequest, get_llm
 from kesoku.agent.tools import ToolContext, ToolRegistry, run_shell_command
 from kesoku.config import KesokuConfig, WorkspaceConfig
 from kesoku.constants import MessageRole, MessageStatus, MessageType
@@ -1654,3 +1654,46 @@ async def test_reply_channel_rows_in_later_turns(temp_db: str) -> None:
         f"{REPLY_MARKER}\nContracted reply text",
         "Uncontracted reply text",
     ]
+
+
+@pytest.mark.asyncio
+async def test_agent_empty_message_exception_includes_type_name(temp_db: str) -> None:
+    """An exception with empty `str(e)` (like bare `TimeoutError()`) shows its class name in the user error message."""
+    DatabaseManager(temp_db).init_tables()
+    cfg = KesokuConfig(workspace=WorkspaceConfig(db_path=temp_db))
+    gw = Gateway(context=KesokuContext(config=cfg))
+    reg = ToolRegistry()
+    await gw.create_session("sess_empty_err", title="Empty Err Session")
+    user_msg = Message(
+        session_id="sess_empty_err",
+        chatbot_id="cli",
+        channel_id="c1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="Trigger bare timeout",
+        status=MessageStatus.PENDING_AGENT,
+    )
+    await gw.post(user_msg)
+
+    class BareTimeoutLLM(BaseLLM):
+        async def generate(
+            self,
+            prompt: str | None = None,
+            system_prompt: str | None = None,
+            history: list[Message] | None = None,
+            tools: list[Any] | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            raise TimeoutError()
+
+    context = KesokuContext(config=cfg, llm=BareTimeoutLLM(), tool_registry=reg)
+    agent = Agent(gw, context=context)
+    agent_task = asyncio.create_task(agent.start())
+    await asyncio.sleep(0.5)
+    agent.stop()
+    await asyncio.gather(agent_task, return_exceptions=True)
+
+    history = await gw.db.get_session_history("sess_empty_err")
+    err_msg = next(m for m in history if m.role == "assistant" and "⚠️ An error occurred" in m.content)
+    assert "⚠️ An error occurred while processing your request: TimeoutError" in err_msg.content
+
