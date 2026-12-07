@@ -4570,3 +4570,28 @@ def test_app_session_prefs_pending_events_idempotent_migration(tmp_path) -> None
         cols = {row[1] for row in conn.execute("PRAGMA table_info(app_session_prefs)").fetchall()}
     assert "pending_mode" in cols
     assert "pending_events" in cols
+
+
+async def test_media_hydrate_not_found_logs_ref_basename(
+    env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`media.hydrate` NOT_FOUND keeps the wire error unchanged while logging the requested ref basename."""
+    sid = await create_session(env)
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.commands"), "propagate", True)
+    with caplog.at_level(logging.WARNING, logger="kesoku.gateway.chatbot.app.commands"):
+        res = await rpc(
+            env,
+            "media.hydrate",
+            {"session_id": sid, "ref": "[file: $STAGING_DIR/nested/missing_clip.png]"},
+        )
+    assert res["type"] == "error"
+    assert res["payload"]["code"] == "NOT_FOUND"
+    assert res["payload"]["message"] == "media not available"
+    warns = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.WARNING and "media.hydrate" in r.getMessage()
+    ]
+    assert any("missing_clip.png" in msg for msg in warns), warns
+    assert all("$STAGING_DIR" not in msg and "/nested/" not in msg for msg in warns), warns
+

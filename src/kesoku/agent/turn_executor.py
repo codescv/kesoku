@@ -1708,7 +1708,7 @@ class TurnExecutor:
             except Exception as fe:
                 logger.error(f"Failed to write error traceback file to {error_file_path}: {fe}")
 
-            full_error_msg = f"⚠️ An error occurred while processing your request: {e}"
+            full_error_msg = f"⚠️ An error occurred while processing your request: {str(e) or type(e).__name__}"
             hint = f"\n\nFull error log saved to staging directory: {error_filename}"
             max_err_len = MAX_CHATBOT_ERROR_MESSAGE_LENGTH - len(hint)
             truncated_error = truncate_middle(

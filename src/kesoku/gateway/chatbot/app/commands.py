@@ -2031,6 +2031,13 @@ class RequestHandlers:
             raw = raw.replace("$STAGING_DIR", staging).replace("${STAGING_DIR}", staging)
             path = await asyncio.to_thread(self._resolve_hydrate_candidate, staging, raw)
         if not path or not await asyncio.to_thread(os.path.isfile, path):
+            ref_inner = raw if not AVATAR_REF_RE.match(ref) else ref
+            ref_name = os.path.basename(ref_inner.rstrip("/\\")) or ref_inner
+            logger.warning(
+                "media.hydrate NOT_FOUND (session=%s, ref_basename=%s)",
+                session_id or "-",
+                ref_name[:120],
+            )
             raise ProtocolError("NOT_FOUND", "media not available")
         size = await asyncio.to_thread(os.path.getsize, path)
         if size > LIMITS["MESSAGE_MEDIA_MAX_BYTES"]:
