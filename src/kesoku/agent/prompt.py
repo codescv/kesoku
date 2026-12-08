@@ -1,6 +1,7 @@
 """System prompt construction and management utilities for Kesoku AI Agent."""
 
 import os
+import re
 
 from kesoku.agent.context_dir import (
     CLOCK_POLICY_FICTIONAL,
@@ -364,10 +365,15 @@ def apply_clock_policy_to_system_prompt(
 
     A session's system prompt is built once (with the clock policy active at that moment) and stored. When a mode
     later switches the session between `realtime` and `fictional`, the `<!-- clock_prompt -->` regions of the
-    `user_prompts` files and of the role intro must follow. Each such section is recomputed from its source file in
-    all three forms (raw with markers, realtime, fictional); whichever form appears in `system_prompt` is replaced
-    with the form for `clock_policy`. Prompts without marked sections (or whose source files changed since the
-    session was created) are returned unchanged, so steady-state turns stay byte-identical.
+    `user_prompts` files and of the role intro must follow:
+
+    - A `user_prompts` file whose current content has marked regions is re-rendered from disk for `clock_policy`, and
+      its whole delimited `=== BEGIN <file> === ... === END <file> ===` section in `system_prompt` is replaced, even
+      when the stored copy predates the current file (e.g. a session created before the markers were added).
+    - The role intro (no end delimiter) is recomputed in all three forms (raw with markers, realtime, fictional);
+      whichever form appears in `system_prompt` is replaced with the form for `clock_policy`.
+
+    Sources without marked regions are left untouched, so steady-state turns stay byte-identical.
 
     Args:
         system_prompt: Stored session system prompt.
@@ -385,6 +391,7 @@ def apply_clock_policy_to_system_prompt(
     other_policy = CLOCK_POLICY_REALTIME if target_policy == CLOCK_POLICY_FICTIONAL else CLOCK_POLICY_FICTIONAL
 
     variant_groups: list[tuple[str, str, str]] = []  # (raw, other, target)
+    section_targets: list[tuple[str, str]] = []  # (base_name, target section) for marked user_prompts files
     try:
         if role:
             intro_raw = _read_role_intro(role, cfg)
@@ -403,18 +410,18 @@ def apply_clock_policy_to_system_prompt(
             with open(resolved_path, encoding="utf-8") as f:
                 content = f.read()
             base_name = os.path.basename(resolved_path)
-            variant_groups.append(
-                (
-                    _render_user_prompt_section(base_name, content),
-                    _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, other_policy)),
-                    _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, target_policy)),
-                )
-            )
+            target_section = _render_user_prompt_section(base_name, filter_clock_prompt_blocks(content, target_policy))
+            if target_section != _render_user_prompt_section(base_name, content):
+                section_targets.append((base_name, target_section))
     except Exception as e:  # noqa: BLE001 - a turn must never fail because of prompt files
         logger.warning(f"Failed to re-render clock-sensitive system prompt sections: {e}")
         return system_prompt
 
     result = system_prompt
+    for base_name, target_section in section_targets:
+        escaped = re.escape(base_name)
+        section_re = re.compile(rf"=== BEGIN {escaped} ===\n.*?\n\n=== END {escaped} ===", re.DOTALL)
+        result = section_re.sub(lambda _m, t=target_section: t, result)
     for raw, other, target in variant_groups:
         if raw == target:
             continue  # No marked region in this source.

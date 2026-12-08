@@ -16,7 +16,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import kesoku.config
-from kesoku.agent.compressor import HistoryCompressor
+from kesoku.agent.compressor import HistoryCompressor, discard_session_compaction_state
 from kesoku.agent.context_dir import (
     ContextEntry,
     collect_context_entries,
@@ -261,6 +261,49 @@ def test_apply_clock_policy_to_system_prompt_round_trips(awd_cfg: KesokuConfig) 
     assert apply_clock_policy_to_system_prompt(None, "fictional", "role_a", awd_cfg) is None
 
 
+LEGACY_WORKSPACE_MD = (
+    "# Workspace\n"
+    "Old general rules.\n"
+    "\n"
+    "# Time & Location\n"
+    "- Old wording: narrate by the user's local wall-clock.\n"
+)
+
+
+def _legacy_stored_prompt(awd_cfg: KesokuConfig, tmp_path: Path) -> str:
+    """A system prompt stored before `Workspace.md` gained markers (older text, no markers at all)."""
+    ws = tmp_path / "awd" / "instructions" / "Workspace.md"
+    ws.write_text(LEGACY_WORKSPACE_MD, encoding="utf-8")
+    try:
+        return build_sys_prompt(role="role_a", clock_policy="realtime")
+    finally:
+        ws.write_text(WORKSPACE_MD, encoding="utf-8")
+
+
+def test_apply_clock_policy_replaces_stale_pre_marker_stored_section(awd_cfg: KesokuConfig, tmp_path: Path) -> None:
+    stored = _legacy_stored_prompt(awd_cfg, tmp_path)
+    assert "Old wording" in stored and "clock_prompt" not in stored
+    fictional = apply_clock_policy_to_system_prompt(stored, "fictional", "role_a", awd_cfg)
+    assert "Old wording" not in fictional and "Time & Location" not in fictional
+    assert f"=== BEGIN Workspace.md ===\n{WORKSPACE_FICTIONAL}\n\n=== END Workspace.md ===" in fictional
+    assert fictional == build_sys_prompt(role="role_a", clock_policy="fictional")
+    realtime = apply_clock_policy_to_system_prompt(stored, "realtime", "role_a", awd_cfg)
+    assert "Old wording" not in realtime and "clock_prompt" not in realtime
+    assert realtime == build_sys_prompt(role="role_a", clock_policy="realtime")
+    # Idempotent / byte-identical across steady-state turns.
+    assert apply_clock_policy_to_system_prompt(fictional, "fictional", "role_a", awd_cfg) == fictional
+    assert apply_clock_policy_to_system_prompt(realtime, "realtime", "role_a", awd_cfg) == realtime
+
+
+def test_apply_clock_policy_section_replacement_is_literal(awd_cfg: KesokuConfig, tmp_path: Path) -> None:
+    """Backslashes / group references in the prompt file are inserted verbatim (no regex template expansion)."""
+    content = "# W\\1 \\g<0> path C:\\tmp\n<!-- clock_prompt -->\nclock\n<!-- /clock_prompt -->\n"
+    (tmp_path / "awd" / "instructions" / "Workspace.md").write_text(content, encoding="utf-8")
+    stored = "head\n\n=== BEGIN Workspace.md ===\nold\n\n=== END Workspace.md ===\n\ntail"
+    out = apply_clock_policy_to_system_prompt(stored, "fictional", None, awd_cfg)
+    assert out == "head\n\n=== BEGIN Workspace.md ===\n# W\\1 \\g<0> path C:\\tmp\n\n=== END Workspace.md ===\n\ntail"
+
+
 def test_apply_clock_policy_without_markers_is_identity(awd_cfg: KesokuConfig, tmp_path: Path) -> None:
     (tmp_path / "awd" / "instructions" / "Workspace.md").write_text("# Plain\nNo clock markers.", encoding="utf-8")
     (tmp_path / "awd" / "roles" / "role_a" / "intro.md").write_text("I am A.", encoding="utf-8")
@@ -351,8 +394,17 @@ class _CapturingLLM:
         return len(prompt) // 4
 
 
+@pytest.fixture(autouse=True)
+def _isolate_compaction_links() -> Iterator[None]:
+    """Module-level compaction link registry must not leak between tests sharing a worker."""
+    discard_session_compaction_state(SID)
+    yield
+    discard_session_compaction_state(SID)
+
+
 def _db_mock(roots: list[SummaryNode] | None = None) -> MagicMock:
     db = MagicMock()
+    db.get_all_summary_nodes = AsyncMock(return_value=[])
     db.insert_summary_node = AsyncMock()
     db.update_messages_summary_node = AsyncMock()
     db.update_summary_node_parent = AsyncMock()
@@ -659,6 +711,52 @@ async def test_post_turn_cache_warmup_matches_next_fictional_turn(awd_cfg: Kesok
     n = entry.cached_messages_len
     assert len(llm_history) > n
     assert [(m.role, m.content) for m in llm_history[:n]] == [(m.role, m.content) for m in created["contents"]]
+
+
+async def test_legacy_stored_prompt_post_turn_warmup_matches_next_turn(awd_cfg: KesokuConfig, tmp_path: Path) -> None:
+    """A session whose stored prompt predates the marked `Workspace.md` still gets the fictional prompt on the next
+    turn, and the post-turn warm-up caches exactly that prompt."""
+    ex, gw, staging = await _executor(awd_cfg)
+    legacy = _legacy_stored_prompt(awd_cfg, tmp_path)
+    await gw.db.update_session_system_prompt(SID, legacy)
+    awd_cfg.gemini.context_caching = True
+    awd_cfg.gemini.context_caching_mode = "explicit"
+    awd_cfg.gemini.context_caching_threshold = 1
+    _write_context(staging, {"20-scene.md": FICTIONAL_FM + "SCENE"})
+    now = time.time()
+    t1_user = _msg(MessageRole.USER, "go", now - 50, "u_t1")
+    for m in [*_turn(now - 100)[:2], t1_user, _msg(MessageRole.ASSISTANT, "ok", now - 40, "a_t1")]:
+        await gw.db.save_message(m)
+
+    stored = (await gw.db.get_session(SID)).system_prompt
+    assert stored == legacy
+    t1_prompt = await ex._system_prompt_for_clock_policy(stored, "fictional", t1_user)
+    assert "Old wording" not in t1_prompt and "Time & Location" not in t1_prompt
+
+    llm = _CacheLLM()
+    worker = MagicMock()
+    worker.explicit_caches = {}
+    worker.active_cache_name = None
+    await ex._manage_post_turn_explicit_cache(
+        worker=worker,
+        llm=llm,
+        cfg=awd_cfg,
+        current_msg=t1_user,
+        system_prompt=t1_prompt,
+        tools_list=[],
+        session_staging_dir=str(staging),
+        compacted_post=False,
+        used_explicit_cache_last_round=False,
+        last_context_tokens=0,
+        last_cached_tokens=0,
+        last_generate_est_tokens=0,
+    )
+    assert len(llm.created) == 1
+    ex._reset_turn_state()
+    t2_user = _msg(MessageRole.USER, "next", now, "u_t2")
+    t2_policy = await ex._resolve_turn_clock_policy(str(staging))
+    t2_prompt = await ex._system_prompt_for_clock_policy(stored, t2_policy, t2_user)
+    assert t2_prompt == t1_prompt == llm.created[0]["system_prompt"]
 
 
 async def test_post_turn_cache_keeps_matching_policy_entry(awd_cfg: KesokuConfig) -> None:
