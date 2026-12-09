@@ -57,7 +57,14 @@ PROCESS_TERM_GRACE_SEC = 2.0
 FRESH_MTIME_EPSILON_SEC = 0.05
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^\r\n]*?)[ \t]*\r?$")
-_PARTIAL_MEDIA_OPENER_RE = re.compile(r"`{1,2}|`{3,}(?:m(?:e(?:d(?:i(?:a)?)?)?)?)?", re.IGNORECASE)
+_BRACKET_OPEN_RE = re.compile(r"^[ \t]*\[media\][ \t]*\r?$", re.IGNORECASE)
+_BRACKET_CLOSE_RE = re.compile(r"^[ \t]*\[/media\][ \t]*\r?$", re.IGNORECASE)
+_BRACKET_FENCE = "[media]"
+_PARTIAL_MEDIA_OPENER_RE = re.compile(
+    r"`{1,2}|`{3,}(?:m(?:e(?:d(?:i(?:a)?)?)?)?)?|\[(?:m(?:e(?:d(?:i(?:a(?:\])?)?)?)?)?)?",
+    re.IGNORECASE,
+)
+_PARTIAL_KEY_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*$")
 _LENIENT_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_-]*)[ \t]*:(?:[ \t]+(?P<value>.*)|[ \t]*)$")
 _BLOCK_SCALAR_RE = re.compile(r"^[|>][-+]?[1-9]?(?:[ \t]+#.*)?$")
 _UNSAFE_NAME_CHARS_RE = re.compile(r"[^\w.\-]+", re.UNICODE)
@@ -133,25 +140,33 @@ class _ScanResult:
     unclosed_start_line: int | None
     """Opening line of a trailing media block without a closing fence (still streaming)."""
     partial_opener_line: int | None
-    """Last line when it is a partial media opener (e.g. "```me") outside any other code block."""
+    """Last line when it is a partial media opener (e.g. "```me" or "[me") outside any other code block."""
+    orphan_lines: tuple[int, ...] = ()
+    """Standalone `[media]` lines preceding a ```media fence that should be removed without producing a block."""
+    unclosed_is_bracket: bool = False
+    """True when `unclosed_start_line` was opened by `[media]` instead of a backtick fence."""
 
 
 def _closes(line: str, fence: str) -> bool:
     """Return True when `line` is a closing fence for an opening `fence` (same char, at least as long)."""
+    if fence == _BRACKET_FENCE:
+        return bool(_BRACKET_CLOSE_RE.match(line))
     stripped = line.strip()
     return len(stripped) >= len(fence) and set(stripped) == {fence[0]}
 
 
 def _scan(text: str) -> _ScanResult:
-    """Scan `text` line by line for ```media blocks, skipping fences nested inside other code blocks."""
+    """Scan `text` line by line for ```media and `[media]...[/media]` blocks, skipping nested code blocks."""
     lines = text.splitlines(keepends=True)
     blocks: list[MediaBlock] = []
+    orphan_lines: list[int] = []
     offset = 0
     other_fence: str | None = None
     media_fence: str | None = None
     media_line = 0
     media_start = 0
     media_body_start = 0
+    bracket_seen_body = False
     partial: int | None = None
     for idx, line in enumerate(lines):
         content = line.rstrip("\r\n")
@@ -168,14 +183,30 @@ def _scan(text: str) -> _ScanResult:
                     )
                 )
                 media_fence = None
+                bracket_seen_body = False
+            elif media_fence == _BRACKET_FENCE and not bracket_seen_body:
+                if content.strip():
+                    match = _FENCE_OPEN_RE.match(content)
+                    if (
+                        match
+                        and match.group("fence")[0] == "`"
+                        and match.group("info").strip().lower() == MEDIA_FENCE_INFO
+                    ):
+                        orphan_lines.append(media_line)
+                        media_fence = match.group("fence")
+                        media_line = idx
+                        media_start = offset
+                        media_body_start = offset + len(line)
+                    else:
+                        bracket_seen_body = True
         elif other_fence is not None:
             if _closes(content, other_fence):
                 other_fence = None
         else:
             is_last_open_line = idx == len(lines) - 1 and not line.endswith(("\n", "\r"))
             if is_last_open_line and _PARTIAL_MEDIA_OPENER_RE.fullmatch(content.strip()):
-                # Still streaming: "```" / "```me" may become a media opener; a full "```media" opens below.
-                if content.strip().lower() != "```" + MEDIA_FENCE_INFO:
+                # Still streaming: "```" / "```me" / "[me" may become a media opener; complete openers open below.
+                if content.strip().lower() not in ("```" + MEDIA_FENCE_INFO, _BRACKET_FENCE):
                     partial = idx
                     offset += len(line)
                     continue
@@ -190,9 +221,21 @@ def _scan(text: str) -> _ScanResult:
                     media_body_start = offset + len(line)
                 elif not (fence[0] == "`" and "`" in info):
                     other_fence = fence
+            elif _BRACKET_OPEN_RE.match(content):
+                media_fence = _BRACKET_FENCE
+                media_line = idx
+                media_start = offset
+                media_body_start = offset + len(line)
+                bracket_seen_body = False
         offset += len(line)
     unclosed = media_line if media_fence is not None else None
-    return _ScanResult(blocks, unclosed, partial)
+    return _ScanResult(
+        blocks=blocks,
+        unclosed_start_line=unclosed,
+        partial_opener_line=partial,
+        orphan_lines=tuple(orphan_lines),
+        unclosed_is_bracket=media_fence == _BRACKET_FENCE,
+    )
 
 
 def find_media_blocks(text: str | None) -> list[MediaBlock]:
@@ -269,19 +312,52 @@ def _rewrite_lines(text: str, edits: list[tuple[int, int, str]], truncate_from: 
 
 
 def strip_inline_media_for_preview(text: str) -> str:
-    """Hide ```media blocks from a streamed preview so raw YAML and backticks never flash to the user.
+    """Hide ```media and `[media]...[/media]` blocks from a streamed preview so raw YAML never flashes to the user.
 
-    Removes complete media blocks, a trailing media block that is still streaming (no closing fence yet), and a
-    trailing partial media opener ("`", "```", "```m" ... "```media"). Other code blocks are left untouched, and
-    removed blocks never leave runs of blank lines behind. Text without media markup is returned unchanged.
+    Removes complete media blocks, stray `[media]` tags preceding a fence, a trailing media block that is still
+    streaming (unclosed `[media]` hides at most until the first blank or non-`key: value` line so prose is never
+    swallowed), and a trailing partial media opener ("`", "```", "```m" ... "```media", "[", "[m" ... "[media]").
+    Other code blocks are left untouched, and removed blocks never leave runs of blank lines behind.
     """
-    if not text or "`" not in text:
+    if not text or ("`" not in text and "[" not in text):
         return text
     scan = _scan(text)
-    if not scan.blocks and scan.unclosed_start_line is None and scan.partial_opener_line is None:
+    if (
+        not scan.blocks
+        and not scan.orphan_lines
+        and scan.unclosed_start_line is None
+        and scan.partial_opener_line is None
+    ):
         return text
     edits = [(b.first_line, b.last_line, "") for b in scan.blocks]
-    truncate = scan.unclosed_start_line if scan.unclosed_start_line is not None else scan.partial_opener_line
+    edits.extend((ln, ln, "") for ln in scan.orphan_lines)
+    truncate: int | None
+    if scan.unclosed_start_line is not None and scan.unclosed_is_bracket:
+        lines = text.splitlines(keepends=True)
+        u = scan.unclosed_start_line
+        prose_line: int | None = None
+        for k in range(u + 1, len(lines)):
+            raw_ln = lines[k].rstrip("\r\n")
+            is_streaming_tail = k == len(lines) - 1 and not lines[k].endswith(("\n", "\r"))
+            if not raw_ln.strip():
+                if not is_streaming_tail:
+                    prose_line = k
+                    break
+            elif _LENIENT_KEY_RE.match(raw_ln) or raw_ln.startswith((" ", "\t")) or _LIST_ITEM_RE.match(raw_ln):
+                continue
+            elif is_streaming_tail and _PARTIAL_KEY_PREFIX_RE.fullmatch(raw_ln.strip()):
+                continue
+            else:
+                prose_line = k
+                break
+        if prose_line is not None:
+            edits.append((u, prose_line - 1, ""))
+            truncate = scan.partial_opener_line
+        else:
+            truncate = u
+    else:
+        truncate = scan.unclosed_start_line if scan.unclosed_start_line is not None else scan.partial_opener_line
+    edits.sort(key=lambda e: e[0])
     return _rewrite_lines(text, edits, truncate_from=truncate)
 
 
@@ -922,15 +998,27 @@ class InlineMediaDispatcher:
         except Exception as e:  # noqa: BLE001 - never break the turn because of inline media
             logger.warning(f"Inline media finalization failed: {e}", exc_info=True)
             await self.cancel_round()
-            blocks = find_media_blocks(final_text)
-            if not blocks:
+            scan = _scan(final_text)
+            stray = list(scan.orphan_lines)
+            if scan.unclosed_start_line is not None and scan.unclosed_is_bracket:
+                stray.append(scan.unclosed_start_line)
+            if not scan.blocks and not stray:
                 return final_text
-            return _rewrite_lines(final_text, [(b.first_line, b.last_line, "") for b in blocks])
+            edits = [(b.first_line, b.last_line, "") for b in scan.blocks] + [(ln, ln, "") for ln in sorted(set(stray))]
+            edits.sort(key=lambda item: item[0])
+            return _rewrite_lines(final_text, edits)
 
     async def _finalize(self, final_text: str) -> str:
-        blocks = find_media_blocks(final_text)
+        scan = _scan(final_text)
+        blocks = scan.blocks
+        stray_lines = list(scan.orphan_lines)
+        if scan.unclosed_start_line is not None and scan.unclosed_is_bracket:
+            # Unclosed `[media]` in a final reply must never swallow following prose: strip only the tag line.
+            stray_lines.append(scan.unclosed_start_line)
         if not blocks:
             await self.cancel_round()
+            if stray_lines:
+                return _rewrite_lines(final_text, [(ln, ln, "") for ln in sorted(set(stray_lines))])
             return final_text
 
         jobs: list[_Job | None] = []
@@ -986,6 +1074,9 @@ class InlineMediaDispatcher:
                     elif attach:
                         replacement = f"[{job.rule.tag}: {job.output_name}]"
                 edits.append((block.first_line, block.last_line, replacement))
+            for ln in sorted(set(stray_lines)):
+                edits.append((ln, ln, ""))
+            edits.sort(key=lambda item: item[0])
             return _rewrite_lines(final_text, edits)
 
         rendered = _render(False)

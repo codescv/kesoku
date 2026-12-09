@@ -817,3 +817,60 @@ def test_prompt_section_rendered_after_formatting_rules(tmp_path: Path) -> None:
 def test_prompt_section_absent_when_limit_is_zero(tmp_path: Path) -> None:
     cfg = KesokuConfig(agent={"inline_media": [{"kind": "image", "command": ["x"]}], "inline_media_max_per_turn": 0})
     assert build_inline_media_section(None, cfg) == ""
+
+
+@pytest.mark.asyncio
+async def test_bracket_media_block_stray_tag_preview_and_unclosed_prose_safety(tmp_path: Path) -> None:
+    """V8: `[media]...[/media]` parses, stray `[media]` before fence is stripped, unclosed never swallows prose."""
+    handler = tmp_path / "gen.py"
+    handler.write_text(
+        "import pathlib, sys\npathlib.Path(sys.argv[1]).write_bytes(b'PNG')\n",
+        encoding="utf-8",
+    )
+    rule = InlineMediaRule(
+        kind="image",
+        tag="file",
+        default_ext=".png",
+        command=[sys.executable, str(handler), "{output}"],
+        sync_timeout_seconds=10.0,
+    )
+
+    # 1. Complete `[media]...[/media]` block is recognized, dispatched, and rewritten to `[file: ...]`.
+    bracket_text = "前文\n[media]\nkind: image\nprompt: sunset\noutput: b1.png\n[/media]\n后文"
+    assert len(find_media_blocks(bracket_text)) == 1
+    assert strip_inline_media_for_preview(bracket_text) == "前文\n后文"
+    disp1 = InlineMediaDispatcher(
+        [rule], role=None, awd=str(tmp_path), staging_dir=str(tmp_path), supports_deferred_media=False
+    )
+    out1 = await disp1.finalize(bracket_text)
+    assert "[file: b1.png]" in out1 and "[media]" not in out1 and "[/media]" not in out1
+    assert (tmp_path / "b1.png").is_file()
+
+    # 2. Stray `[media]` immediately before ```media fence produces 1 block and leaves no residual `[media]`.
+    stray_before_fence = "开场\n[media]\n```media\nkind: image\nprompt: tower\noutput: b2.png\n```\n结尾"
+    assert len(find_media_blocks(stray_before_fence)) == 1
+    assert "[media]" not in strip_inline_media_for_preview(stray_before_fence)
+    disp2 = InlineMediaDispatcher(
+        [rule], role=None, awd=str(tmp_path), staging_dir=str(tmp_path), supports_deferred_media=False
+    )
+    out2 = await disp2.finalize(stray_before_fence)
+    assert out2 == "开场\n[file: b2.png]\n结尾"
+
+    # 3. Streaming partial bracket openers are hidden, and `[media]` inside ```text is ignored.
+    assert strip_inline_media_for_preview("你好\n[me") == "你好"
+    assert strip_inline_media_for_preview("你好\n[media]\nkind: image\nprompt: cat") == "你好"
+    in_code = "示例：\n```text\n[media]\nkind: image\n[/media]\n```"
+    assert find_media_blocks(in_code) == []
+    assert strip_inline_media_for_preview(in_code) == in_code
+
+    # 4. Unclosed `[media]` in final reply removes ONLY the `[media]` line and preserves all prose intact.
+    unclosed_prose = "第一段。\n[media]\n第二段正文必须完整保留。\n第三段也不能丢。"
+    assert find_media_blocks(unclosed_prose) == []
+    assert "第二段正文必须完整保留。" in strip_inline_media_for_preview(unclosed_prose)
+    disp4 = InlineMediaDispatcher(
+        [rule], role=None, awd=str(tmp_path), staging_dir=str(tmp_path), supports_deferred_media=False
+    )
+    out4 = await disp4.finalize(unclosed_prose)
+    assert "[media]" not in out4
+    assert "第一段。" in out4 and "第二段正文必须完整保留。" in out4 and "第三段也不能丢。" in out4
+

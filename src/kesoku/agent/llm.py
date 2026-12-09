@@ -11,6 +11,7 @@ import io
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -26,6 +27,7 @@ import requests
 from anthropic import AnthropicVertex
 from google import genai
 from google.genai import _api_client, _transformers, types
+from google.genai import errors as genai_errors
 from PIL import Image
 from pydantic import BaseModel, Field
 
@@ -41,7 +43,14 @@ logger = setup_logger(__name__)
 GEMINI_THINKING_LEVELS: frozenset[str] = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 CLAUDE_THINKING_LEVELS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 STREAM_ZERO_CHUNK_RETRIES = 1
+RESOURCE_EXHAUSTED_RETRY_DELAY_SEC = 8.0
+RESOURCE_EXHAUSTED_RETRY_JITTER_SEC = 2.0
 StreamCallback = Callable[[str, str], Awaitable[None]]
+
+
+def _is_resource_exhausted(exc: Exception) -> bool:
+    """Return True when `exc` is a Google GenAI 429 (`RESOURCE_EXHAUSTED`) client error."""
+    return isinstance(exc, genai_errors.ClientError) and getattr(exc, "code", None) == 429
 
 _EXPLICIT_CACHE_UNSUPPORTED_MODELS: set[str] = set()
 _EXPLICIT_CACHE_UNSUPPORTED_LOCK = threading.Lock()
@@ -1311,6 +1320,21 @@ class GeminiLLM(BaseLLM):
                 logger.error(f"GeminiLLM streaming generation failed: {str(e) or type(e).__name__}")
                 raise
             except Exception as e:
+                if (
+                    not parts
+                    and not saw_candidate
+                    and attempt < STREAM_ZERO_CHUNK_RETRIES
+                    and _is_resource_exhausted(e)
+                ):
+                    delay = RESOURCE_EXHAUSTED_RETRY_DELAY_SEC + random.uniform(
+                        0.0, RESOURCE_EXHAUSTED_RETRY_JITTER_SEC
+                    )
+                    logger.warning(
+                        "Gemini stream hit 429 RESOURCE_EXHAUSTED with zero chunks; retrying once after %.2fs",
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
                 logger.error(f"GeminiLLM streaming generation failed: {str(e) or type(e).__name__}")
                 raise
 

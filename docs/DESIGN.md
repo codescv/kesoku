@@ -195,6 +195,30 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    optional 12-char hex `rev?` stat fingerprint (`st_mtime_ns:st_size`), and `character.list` / `choice_items` attach
    `avatar_rev?` so clients invalidate replaced media without polling.
 
+### 2.7 Inline Media Resilience, Quiet Protocol Errors & Stream/Naming Reliability (v0.3.35)
+
+1. **Bracket `[media]...[/media]` tolerance & unclosed safety (`agent/inline_media.py`)**: Outside other code fences,
+   standalone `[media]` / `[/media]` lines are accepted alongside ```` ```media ```` fences; a stray `[media]` line
+   immediately preceding a ```` ```media ```` fence is stripped without duplicating dispatch; partial `[m...` openers
+   are hidden during streaming preview; and an unclosed `[media]` opener in a final reply removes only the tag line
+   without swallowing subsequent prose (streaming preview likewise stops hiding at the first blank or non-`key: value`
+   line).
+2. **Inline-media-aware self-healing (`gateway/chatbot/base.py`)**: `_inject_self_healing_notification` checks
+   `resolve_active_inline_media_rules` for the session's role and directs the model to emit a ```` ```media ```` block
+   when a missing attachment should be newly generated, while preserving legacy wording when inline media is disabled.
+3. **Quiet `ProtocolError` & pending hydrate detection (`gateway/chatbot/app/protocol.py`, `commands.py`, `adapter.py`)**:
+   `ProtocolError` accepts `quiet: bool = False` (logged at `INFO` in `adapter.py`). `media.hydrate` checks jailed
+   `<candidate>.pending.json` sidecars on miss and returns `NOT_FOUND` with `details={"pending": True}` quietly at
+   `DEBUG` level; `workspace.read` missing-file probes also set `quiet=True`.
+4. **Bounded deferred delivery retries (`gateway/chatbot/base.py`)**: `_watch_deferred_attachment` retries transient
+   link errors (`ConnectionError`, `TimeoutError`, `ProtocolError(code="ENGINE_OFFLINE")`) with `(2, 5, 10)` second
+   backoff, re-verifying file existence before each retry.
+5. **Zero-chunk 429 stream backoff (`agent/llm.py`)**: `GeminiLLM` streaming retries once after an 8–10 s jittered
+   backoff on `genai.errors.ClientError(429)` when zero chunks/candidates have been received (`not parts and not saw_candidate`).
+6. **Deleted-session guard in `SessionNamer` (`agent/namer.py`)**: `_llm_rename` re-checks `db.get_session(session_id)`
+   after the LLM call returns and skips writing titles or posting `session_rename` messages if the session was deleted
+   in the meantime.
+
 ---
 
 ## 3. Evaluation Benchmark & Headless Testing (`src/kesoku/testing/`, `benchmarks/kesoku_bench/`)

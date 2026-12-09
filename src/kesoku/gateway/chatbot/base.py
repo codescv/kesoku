@@ -16,11 +16,13 @@ from pydantic import BaseModel, Field
 
 from kesoku.agent.context_dir import build_context_prefix
 from kesoku.agent.history import build_history
+from kesoku.agent.inline_media import resolve_active_inline_media_rules
 from kesoku.agent.prompt import build_sys_prompt, is_compact_prompt_chatbot
 from kesoku.agent.tools.registry import ToolContext
 from kesoku.config import get_config, resolve_gateway_default_role
 from kesoku.constants import SYSTEM_START_TIME, MessageRole, MessageStatus, MessageType
 from kesoku.db import Message
+from kesoku.gateway.chatbot.app.protocol import ProtocolError
 from kesoku.gateway.chatbot.context_reporter import ContextHtmlReporter
 from kesoku.gateway.chatbot.deferred_media import (
     DEAD_WORKER_GRACE_SEC,
@@ -65,6 +67,16 @@ from kesoku.utils.ui_markup import (
 
 PATH_RESOLUTION_CONFIDENCE_THRESHOLD = 0.9
 """Similarity score threshold for auto path resolution of misspelled absolute paths."""
+
+DEFERRED_DELIVERY_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
+"""Bounded backoff delays (seconds) for retrying transient deferred attachment upload failures."""
+
+
+def _is_transient_deferred_delivery_error(exc: Exception) -> bool:
+    """Return True when a deferred attachment delivery failure is a transient link/timeout error."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    return isinstance(exc, ProtocolError) and exc.code == "ENGINE_OFFLINE"
 
 logger = setup_logger(__name__)
 
@@ -1910,20 +1922,45 @@ class Chatbot(ABC):
                     await asyncio.to_thread(unlink_if_job_matches, pending_path, expected_job_id)
                     await asyncio.to_thread(unlink_if_job_matches, error_path, expected_job_id)
                     final_path = await async_realpath(target_path)
-                    try:
-                        await self.deliver_deferred_attachment(
-                            message.channel_id,
-                            final_path,
-                            message,
-                            handle,
-                            kind,
-                        )
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
+                    delivered = False
+                    last_delivery_exc: Exception | None = None
+                    for retry_idx in range(len(DEFERRED_DELIVERY_RETRY_DELAYS) + 1):
+                        if retry_idx > 0:
+                            delay = DEFERRED_DELIVERY_RETRY_DELAYS[retry_idx - 1]
+                            logger.warning(
+                                f"Deferred delivery transient failure for '{target_path}' in session "
+                                f"{message.session_id} (attempt {retry_idx}/{len(DEFERRED_DELIVERY_RETRY_DELAYS)}): "
+                                f"{last_delivery_exc}; retrying in {delay:g}s"
+                            )
+                            await asyncio.sleep(delay)
+                            if not await async_exists(final_path):
+                                last_delivery_exc = FileNotFoundError(f"deferred file disappeared: {final_path}")
+                                break
+                        try:
+                            await self.deliver_deferred_attachment(
+                                message.channel_id,
+                                final_path,
+                                message,
+                                handle,
+                                kind,
+                            )
+                            delivered = True
+                            break
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            last_delivery_exc = exc
+                            if (
+                                retry_idx < len(DEFERRED_DELIVERY_RETRY_DELAYS)
+                                and _is_transient_deferred_delivery_error(exc)
+                            ):
+                                continue
+                            break
+                    if not delivered:
                         logger.error(
-                            f"Deferred delivery failed for '{target_path}' in session {message.session_id}: {exc}",
-                            exc_info=True,
+                            f"Deferred delivery failed for '{target_path}' in session {message.session_id}: "
+                            f"{last_delivery_exc}",
+                            exc_info=last_delivery_exc,
                         )
                         reason = "附件上传失败"
                         await self._set_deferred_entry_state(message, entry_index, "failed", reason=reason)
@@ -2358,14 +2395,34 @@ class Chatbot(ABC):
         available_files = await self._get_staging_files_list(message.session_id)
         files_str = "\n".join(f"- {f}" for f in available_files) if available_files else "No files found."
 
-        content = (
-            f"File transmission failed for attachment tag '[{segment['type']}: {raw_path}]' "
-            f"(resolved path '{resolved_path}'): {exception}\n"
-            f"Please inspect your generated filenames and reply with the correct "
-            f"'[{segment['type']}: <actual_filename>]' tag to deliver the file to the user. "
-            f"Re-send the full reply including any ```ui block of the failed message.\n"
-            f"Available files in your staging directory:\n{files_str}"
-        )
+        has_inline_media = False
+        try:
+            cfg = get_config()
+            session = await self.gateway.db.get_session(message.session_id)
+            role = getattr(session, "role", None) if session else None
+            has_inline_media = bool(resolve_active_inline_media_rules(cfg.agent.inline_media, role))
+        except Exception as cfg_err:
+            logger.debug(f"Could not inspect inline_media rules during self-healing: {cfg_err}")
+
+        if has_inline_media:
+            content = (
+                f"Attachment tag '[{segment['type']}: {raw_path}]' does not exist "
+                f"(resolved path '{resolved_path}'): {exception}\n"
+                f"If this file should be newly generated by this reply, rewrite it as a ```media block "
+                f"(the system will generate it and replace the block with a tag); only write "
+                f"'[{segment['type']}: <actual_filename>]' directly when referencing an existing file on disk. "
+                f"Re-send the full reply including any ```ui block of the failed message.\n"
+                f"Available files in your staging directory:\n{files_str}"
+            )
+        else:
+            content = (
+                f"File transmission failed for attachment tag '[{segment['type']}: {raw_path}]' "
+                f"(resolved path '{resolved_path}'): {exception}\n"
+                f"Please inspect your generated filenames and reply with the correct "
+                f"'[{segment['type']}: <actual_filename>]' tag to deliver the file to the user. "
+                f"Re-send the full reply including any ```ui block of the failed message.\n"
+                f"Available files in your staging directory:\n{files_str}"
+            )
 
         healing_msg = Message(
             session_id=message.session_id,

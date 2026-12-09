@@ -6,6 +6,7 @@ import logging
 import os
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -4594,4 +4595,40 @@ async def test_media_hydrate_not_found_logs_ref_basename(
     ]
     assert any("missing_clip.png" in msg for msg in warns), warns
     assert all("$STAGING_DIR" not in msg and "/nested/" not in msg for msg in warns), warns
+
+
+async def test_media_hydrate_pending_sidecar_and_workspace_read_not_found_are_quiet(
+    env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V10: pending sidecar returns quiet NOT_FOUND with details.pending=True; workspace.read NOT_FOUND is quiet."""
+    sid = await create_session(env)
+    session = await env["gw"].db.get_session(sid)
+    assert session is not None
+    staging = Path(env["bot"].sessions_dir) / session.workspace_name
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / "generating_art.png.pending.json").write_text('{"job_id":"j1"}', encoding="utf-8")
+
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.commands"), "propagate", True)
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.adapter"), "propagate", True)
+
+    with caplog.at_level(logging.WARNING):
+        res_pending = await rpc(
+            env,
+            "media.hydrate",
+            {"session_id": sid, "ref": "[file: generating_art.png]"},
+        )
+    assert res_pending["type"] == "error"
+    assert res_pending["payload"]["code"] == "NOT_FOUND"
+    assert res_pending["payload"]["message"] == "media generating"
+    assert res_pending["payload"].get("details") == {"pending": True}
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+    # `workspace.read` on a missing file also stays quiet (no WARNING)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        res_ws = await rpc(env, "workspace.read", {"rel_path": "notes.md"})
+    assert res_ws["type"] == "error"
+    assert res_ws["payload"]["code"] == "NOT_FOUND"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
 

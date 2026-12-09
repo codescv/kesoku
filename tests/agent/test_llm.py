@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 import pytest
 import requests
 from google.genai import _api_client, types
+from google.genai import errors as genai_errors
 from PIL import Image
 
 from kesoku.agent.agent import Agent, SessionWorker
@@ -3140,4 +3141,68 @@ async def test_gemini_stream_zero_chunk_timeout_retries_once_and_never_retries_a
         with pytest.raises(TimeoutError):
             await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
     assert calls_3 == 2
+
+
+@pytest.mark.asyncio
+async def test_gemini_stream_zero_chunk_429_retries_once_with_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """V12: zero-chunk 429 `ClientError` backs off and retries once; post-chunk 429 and non-429 errors never retry."""
+    sleep_delays: list[float] = []
+
+    async def _fake_sleep(sec: float) -> None:
+        sleep_delays.append(sec)
+
+    monkeypatch.setattr("kesoku.agent.llm.asyncio.sleep", _fake_sleep)
+    cfg = GeminiConfig(stream=True)
+
+    # 1. Zero-chunk 429 on first attempt -> backs off (~8-10s) and succeeds on retry
+    calls_1 = 0
+
+    def _stream_429_once(**_: Any) -> Any:
+        nonlocal calls_1
+        calls_1 += 1
+        if calls_1 == 1:
+            raise genai_errors.ClientError(429, {"error": {"message": "TPM quota exhausted"}}, None)
+        yield _gemini_chunk([types.Part.from_text(text="Recovered!")], finish=types.FinishReason.STOP)
+
+    mock_c1 = MagicMock()
+    mock_c1.models.generate_content_stream.side_effect = _stream_429_once
+    with patch("google.genai.Client", return_value=mock_c1):
+        res = await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
+    assert res.content == "Recovered!"
+    assert calls_1 == 2
+    assert len(sleep_delays) == 1 and 8.0 <= sleep_delays[0] <= 10.0
+
+    # 2. 429 after receiving a part -> MUST NOT retry
+    calls_2 = 0
+
+    def _stream_429_mid(**_: Any) -> Any:
+        nonlocal calls_2
+        calls_2 += 1
+        yield _gemini_chunk([types.Part.from_text(text="partial")])
+        raise genai_errors.ClientError(429, {"error": {"message": "late 429"}}, None)
+
+    mock_c2 = MagicMock()
+    mock_c2.models.generate_content_stream.side_effect = _stream_429_mid
+    with patch("google.genai.Client", return_value=mock_c2):
+        with pytest.raises(genai_errors.ClientError):
+            await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
+    assert calls_2 == 1
+
+    # 3. Non-429 ClientError (e.g. 400) -> MUST NOT retry
+    calls_3 = 0
+
+    def _stream_400(**_: Any) -> Any:
+        nonlocal calls_3
+        calls_3 += 1
+        raise genai_errors.ClientError(400, {"error": {"message": "bad request"}}, None)
+
+    mock_c3 = MagicMock()
+    mock_c3.models.generate_content_stream.side_effect = _stream_400
+    with patch("google.genai.Client", return_value=mock_c3):
+        with pytest.raises(genai_errors.ClientError):
+            await GeminiLLM(cfg).generate(prompt="Hi", stream=True)
+    assert calls_3 == 1
+
 

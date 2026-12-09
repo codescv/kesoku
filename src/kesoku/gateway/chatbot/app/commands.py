@@ -1330,6 +1330,36 @@ class RequestHandlers:
                 return self._jail_hydrate_path(cand)
         return None
 
+    def _has_pending_hydrate_candidate(self, staging: str, raw: str) -> bool:
+        """Return True if a jailed `.pending.json` sidecar exists for `raw` inside allowed hydration roots."""
+        if not raw or "\x00" in raw:
+            return False
+        if not os.path.isabs(raw) and ".." in raw.replace("\\", "/").split("/"):
+            return False
+        candidates = (
+            [raw]
+            if os.path.isabs(raw)
+            else [
+                os.path.join(staging, raw),
+                os.path.join(self.app.awd, raw),
+                os.path.join(self.app.roles_dir, raw),
+                os.path.join(self.app.awd, "characters", raw),
+            ]
+        )
+        roots = [r for r in (staging, *self._hydrate_roots()) if r and os.path.isdir(r)]
+        for cand in candidates:
+            for root in roots:
+                if not realpath_within(root, cand):
+                    continue
+                real = os.path.realpath(cand)
+                if os.path.exists(f"{real}.pending.json"):
+                    return True
+                if cand != real:
+                    cand_marker = f"{cand}.pending.json"
+                    if realpath_within(root, cand_marker) and os.path.exists(cand_marker):
+                        return True
+        return False
+
     def _resolve_hydrate_candidate(self, staging: str, raw: str) -> str | None:
         """Resolve `raw` inside `staging`, `awd` roots, or `<awd>/characters/*/characters.json` character names."""
         if not raw or "\x00" in raw:
@@ -2031,8 +2061,16 @@ class RequestHandlers:
             raw = raw.replace("$STAGING_DIR", staging).replace("${STAGING_DIR}", staging)
             path = await asyncio.to_thread(self._resolve_hydrate_candidate, staging, raw)
         if not path or not await asyncio.to_thread(os.path.isfile, path):
-            ref_inner = raw if not AVATAR_REF_RE.match(ref) else ref
+            is_avatar = bool(AVATAR_REF_RE.match(ref))
+            ref_inner = raw if not is_avatar else ref
             ref_name = os.path.basename(ref_inner.rstrip("/\\")) or ref_inner
+            if not is_avatar and await asyncio.to_thread(self._has_pending_hydrate_candidate, staging, raw):
+                logger.debug(
+                    "media.hydrate pending (session=%s, ref_basename=%s)",
+                    session_id or "-",
+                    ref_name[:120],
+                )
+                raise ProtocolError("NOT_FOUND", "media generating", details={"pending": True}, quiet=True)
             logger.warning(
                 "media.hydrate NOT_FOUND (session=%s, ref_basename=%s)",
                 session_id or "-",
@@ -2796,11 +2834,11 @@ class RequestHandlers:
         rel_path_raw = require_str(payload, "rel_path", max_len=512)
         rel_path, real_file = self._resolve_workspace_path(rel_path_raw, allow_root=False)
         if not await asyncio.to_thread(os.path.isfile, real_file):
-            raise ProtocolError("NOT_FOUND", "file not found")
+            raise ProtocolError("NOT_FOUND", "file not found", quiet=True)
         try:
             st = await asyncio.to_thread(os.stat, real_file)
         except OSError as e:
-            raise ProtocolError("NOT_FOUND", "file not found") from e
+            raise ProtocolError("NOT_FOUND", "file not found", quiet=True) from e
         size = int(st.st_size)
         mtime = float(st.st_mtime)
         name = os.path.basename(real_file)

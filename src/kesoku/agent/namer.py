@@ -278,6 +278,11 @@ class SessionNamer:
             logger.warning(f"LLM returned empty title for session {session_id}")
             return False
 
+        live_session = await self.db.get_session(session_id)
+        if live_session is None:
+            logger.info(f"Session {session_id} was deleted meanwhile; skipping auto-rename")
+            return False
+
         source = TITLE_SOURCE_PROVISIONAL if provisional else TITLE_SOURCE_AUTO
         await self.db.update_session_title(session_id, new_title, title_source=source)
         if current_title == new_title:
