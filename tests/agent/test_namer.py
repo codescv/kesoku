@@ -1,6 +1,7 @@
 """Unit tests for SessionNamer."""
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -473,3 +474,50 @@ def test_session_worker_namer_llm_uses_low_thinking_level(temp_db: str, monkeypa
     assert fallback is session_llm
     assert ("gemini-3.8-flash", "low") in calls
     assert all(tl != "minimal" for _, tl in calls)
+
+
+@pytest.mark.asyncio
+async def test_namer_skips_write_and_post_when_session_deleted_during_llm_call(tmp_path: Path) -> None:
+    """V13: deleting the session mid-LLM skips title writes and session_rename posts."""
+    db_path = str(tmp_path / "namer_deleted.db")
+    DatabaseManager(db_path).init_tables()
+    cfg = KesokuConfig(workspace=WorkspaceConfig(db_path=db_path))
+    gw = Gateway(context=KesokuContext(config=cfg))
+    db = gw.db
+
+    sid = "sess-del"
+    await gw.create_session(sid, title="Untitled")
+    await db.save_message(
+        Message(
+            session_id=sid,
+            chatbot_id="app",
+            channel_id="c1",
+            sender="user",
+            role=MessageRole.USER,
+            content="Hello world",
+        )
+    )
+    await db.save_message(
+        Message(
+            session_id=sid,
+            chatbot_id="app",
+            channel_id="c1",
+            sender="assistant",
+            role=MessageRole.ASSISTANT,
+            content="Hi there!",
+        )
+    )
+
+    class _DeleteMidFlightLLM(MockLLM):
+        async def generate(self, *args: object, **kwargs: object) -> LLMResponse:
+            await db.delete_session(sid)
+            return LLMResponse(content='{"title": "Ghost Title", "provisional": false}')
+
+    gw.post = AsyncMock(wraps=gw.post)  # type: ignore[method-assign]
+    namer = SessionNamer(db=db, gateway=gw, llm=_DeleteMidFlightLLM())
+    renamed = await namer.auto_rename_session(sid)
+    assert renamed is False
+    gw.post.assert_not_awaited()
+    assert await db.get_session(sid) is None
+    assert await db.get_session_history(sid, limit=0) == []
+

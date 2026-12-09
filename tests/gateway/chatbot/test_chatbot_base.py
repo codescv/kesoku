@@ -7,13 +7,14 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 
 from kesoku.agent.prompt import build_sys_prompt as real_build_sys_prompt
-from kesoku.config import AgentConfig, KesokuConfig, WorkspaceConfig
+from kesoku.config import AgentConfig, InlineMediaRule, KesokuConfig, WorkspaceConfig
 from kesoku.constants import (
     MessageRole,
     MessageType,
 )
 from kesoku.context import KesokuContext
 from kesoku.db import DatabaseManager, Message, Session
+from kesoku.gateway.chatbot.app.protocol import ProtocolError
 from kesoku.gateway.chatbot.base import Chatbot, InboundMessageDTO, _format_uptime
 from kesoku.gateway.gateway import Gateway
 
@@ -725,3 +726,104 @@ async def test_resolve_or_create_session_passes_role_to_build_sys_prompt(tmp_pat
                 spy_bsp_empty.assert_called_once_with(
                     custom_prompt=None, session=existing_empty, role=None, compact=False
                 )
+
+
+@pytest.mark.asyncio
+async def test_self_healing_notification_adapts_to_active_inline_media_rules() -> None:
+    """V9: `_inject_self_healing_notification` points to ```media when rules are active, else keeps legacy copy."""
+    mock_gw = MagicMock(spec=Gateway)
+    mock_gw.db = AsyncMock()
+    mock_gw.post = AsyncMock()
+    mock_gw.db.get_session = AsyncMock(return_value=Session(id="s1", title="T", role="helper"))
+
+    bot = MockChatbot(gateway=mock_gw, chatbot_id="app")
+    bot._get_staging_files_list = AsyncMock(return_value=["old.png"])  # type: ignore[method-assign]
+    msg = Message(
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="Agent",
+        role=MessageRole.ASSISTANT,
+        content="[file: missing.png]",
+    )
+
+    cfg_with_media = KesokuConfig(
+        agent=AgentConfig(inline_media=[InlineMediaRule(kind="image", command=["gen", "{output}"])])
+    )
+    with patch("kesoku.gateway.chatbot.base.get_config", return_value=cfg_with_media):
+        await bot._inject_self_healing_notification(
+            {"type": "file", "path": "missing.png"},
+            "missing.png",
+            "/tmp/missing.png",
+            msg,
+            FileNotFoundError("not found"),
+        )
+    posted_media = mock_gw.post.await_args_list[-1].args[0]
+    assert "```media" in posted_media.content
+    assert "old.png" in posted_media.content
+
+    cfg_no_media = KesokuConfig(agent=AgentConfig(inline_media=[]))
+    with patch("kesoku.gateway.chatbot.base.get_config", return_value=cfg_no_media):
+        await bot._inject_self_healing_notification(
+            {"type": "file", "path": "missing.png"},
+            "missing.png",
+            "/tmp/missing.png",
+            msg,
+            FileNotFoundError("not found"),
+        )
+    posted_legacy = mock_gw.post.await_args_list[-1].args[0]
+    assert "```media" not in posted_legacy.content
+    assert "inspect your generated filenames" in posted_legacy.content
+
+
+@pytest.mark.asyncio
+async def test_watch_deferred_attachment_retries_transient_errors_and_fails_fast_on_permanent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """V11: transient upload errors retry up to 3 times; non-transient errors fail immediately without retry."""
+    mock_gw = MagicMock(spec=Gateway)
+    mock_gw.db = AsyncMock()
+    bot = MockChatbot(gateway=mock_gw, chatbot_id="app")
+    bot._set_deferred_entry_state = AsyncMock()  # type: ignore[method-assign]
+    bot._safe_fail_deferred = AsyncMock()  # type: ignore[method-assign]
+    monkeypatch.setattr("kesoku.gateway.chatbot.base.DEFERRED_DELIVERY_RETRY_DELAYS", (0.0, 0.0, 0.0))
+
+    target = tmp_path / "shot.png"
+    target.write_bytes(b"PNGDATA")
+    msg = Message(
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="Agent",
+        role=MessageRole.ASSISTANT,
+        content="[file: shot.png]",
+    )
+    marker = {"job_id": "j1", "created_at": 1.0, "timeout_sec": 60}
+    seg = {"type": "file", "path": "shot.png"}
+
+    # 1. Two transient errors (ConnectionError + ENGINE_OFFLINE) followed by success -> delivered
+    attempts = 0
+
+    async def _flaky_deliver(*_args: object) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise ConnectionError("relay dropped")
+        if attempts == 2:
+            raise ProtocolError("ENGINE_OFFLINE", "relay offline")
+
+    bot.deliver_deferred_attachment = AsyncMock(side_effect=_flaky_deliver)  # type: ignore[method-assign]
+    await bot._watch_deferred_attachment(msg, 0, str(target), marker, handle="h1", segment=seg)
+    assert attempts == 3
+    bot._set_deferred_entry_state.assert_awaited_with(msg, 0, "delivered")
+    bot._safe_fail_deferred.assert_not_awaited()
+
+    # 2. Non-transient ValueError fails immediately on first attempt without retrying
+    bot._set_deferred_entry_state.reset_mock()
+    bot._safe_fail_deferred.reset_mock()
+    bot.deliver_deferred_attachment = AsyncMock(side_effect=ValueError("bad payload"))  # type: ignore[method-assign]
+    await bot._watch_deferred_attachment(msg, 0, str(target), marker, handle="h2", segment=seg)
+    assert bot.deliver_deferred_attachment.await_count == 1
+    bot._set_deferred_entry_state.assert_awaited_with(msg, 0, "failed", reason="附件上传失败")
+    bot._safe_fail_deferred.assert_awaited_once()
+

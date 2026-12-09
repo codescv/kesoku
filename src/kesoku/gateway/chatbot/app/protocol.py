@@ -117,11 +117,13 @@ class ProtocolError(Exception):
         message: str = "",
         *,
         details: dict[str, Any] | None = None,
+        quiet: bool = False,
     ) -> None:
         """Initialize with a protocol error code (unknown codes become `INTERNAL`)."""
         self.code = code if code in ERROR_CODES else "INTERNAL"
         self.message = message or self.code
         self.details = dict(details) if isinstance(details, dict) else None
+        self.quiet = bool(quiet)
         super().__init__(f"{self.code}: {self.message}")
 
 
