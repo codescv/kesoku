@@ -4632,3 +4632,186 @@ async def test_media_hydrate_pending_sidecar_and_workspace_read_not_found_are_qu
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+
+
+# ------------------------------------------------------------------- deferred media: pending before final
+
+
+async def _wait_for(pred, timeout: float = 4.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition not met in time")
+
+
+def _write_pending(target: Path, job_id: str = "j1") -> Path:
+    marker = Path(f"{target}.pending.json")
+    marker.write_text(json.dumps({"v": 1, "job_id": job_id, "created_at": time.time(), "pid": 0}), encoding="utf-8")
+    return marker
+
+
+def _session_events(link: FakeLink, sid: str) -> list[dict[str, Any]]:
+    return [e for e in link.sent if e.get("session_id") == sid and "seq" in e]
+
+
+async def _post_final(env: dict[str, Any], sid: str, content: str) -> Message:
+    gw = env["gw"]
+    user = Message(session_id=sid, chatbot_id="app", channel_id=f"app:{sid}", sender="dev-1", role=MessageRole.USER,
+                   content="draw", status=MessageStatus.PROCESSED)
+    await gw.db.save_message(user)
+    final = Message(session_id=sid, chatbot_id="app", channel_id=f"app:{sid}", sender="Kesoku",
+                    role=MessageRole.ASSISTANT, content=content, parent_id=user.id, status=MessageStatus.PENDING)
+    await gw.db.save_message(final)
+    await env["bot"].render_outgoing_message(final)
+    return final
+
+
+async def test_media_pending_emitted_before_message_final_without_duplicates(env) -> None:
+    """A still-generating image is announced (with `ref`) strictly before `message.final`, exactly once."""
+    bot, link = env["bot"], env["link"]
+    bot._deferred_poll_initial_sec = 0.02
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    target = staging / "yoda_ice_trap.png"
+    marker = _write_pending(target)
+
+    final = await _post_final(env, sid, "Here you go\n[file: yoda_ice_trap.png]")
+    events = _session_events(link, sid)
+    types = [e["type"] for e in events]
+    assert types.count("media.pending") == 1
+    assert types.index("media.pending") < types.index("message.final")
+    pending = next(e for e in events if e["type"] == "media.pending")["payload"]
+    fin = next(e for e in events if e["type"] == "message.final")["payload"]
+    seg = [s for s in fin["segments"] if s["type"] == "file"][0]
+    assert pending == {
+        "placeholder_id": seg["placeholder_id"],
+        "message_id": final.id,
+        "kind": "file",
+        "label": "yoda_ice_trap.png",
+        "ref": "yoda_ice_trap.png",
+    }
+    assert seg["pending"] is True and "rev" not in seg
+
+    # Reload/reconnect while still generating: history keeps the flag.
+    hist = (await rpc(env, "history.page", {"session_id": sid}))["payload"]["messages"]
+    hseg = [s for s in [m for m in hist if m["role"] == "assistant"][-1]["segments"] if s["type"] == "file"][0]
+    assert hseg["pending"] is True and "placeholder_id" not in hseg
+
+    # Producer finishes: `media.ready` for the same placeholder, still no duplicate `media.pending`.
+    target.write_bytes(b"\x89PNG-fresh")
+    marker.unlink()
+    await _wait_for(lambda: [e for e in link.of_type("media.ready") if e.get("session_id") == sid])
+    ready = [e for e in link.of_type("media.ready") if e.get("session_id") == sid][0]["payload"]
+    assert ready["placeholder_id"] == seg["placeholder_id"] and ready["ref"] == "yoda_ice_trap.png"
+    assert [e["type"] for e in _session_events(link, sid)].count("media.pending") == 1
+
+    hist = (await rpc(env, "history.page", {"session_id": sid}))["payload"]["messages"]
+    hseg = [s for s in [m for m in hist if m["role"] == "assistant"][-1]["segments"] if s["type"] == "file"][0]
+    assert "pending" not in hseg and hseg["rev"] == media_file_rev(str(target))
+
+
+async def test_pending_job_after_ready_job_is_announced_before_final(env) -> None:
+    """A ready job ahead of a pending one never delays the pending announcement past `message.final`."""
+    bot, link = env["bot"], env["link"]
+    bot._deferred_poll_initial_sec = 0.02
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / "wave.png").write_bytes(b"\x89PNG-sticker")
+    target = staging / "scene_cg.png"
+    marker = _write_pending(target)
+
+    await _post_final(env, sid, "[file: wave.png]\ntext\n[file: scene_cg.png]")
+    events = _session_events(link, sid)
+    types = [e["type"] for e in events]
+    fin_idx = types.index("message.final")
+    fin = events[fin_idx]["payload"]
+    files = [s for s in fin["segments"] if s["type"] == "file"]
+    assert "pending" not in files[0] and files[1]["pending"] is True
+    pendings = [e for e in events if e["type"] == "media.pending"]
+    assert [p["payload"]["placeholder_id"] for p in pendings] == [files[1]["placeholder_id"]]
+    assert types.index("media.pending") < fin_idx
+    readies = [i for i, e in enumerate(events) if e["type"] == "media.ready"]
+    assert readies and all(i > fin_idx for i in readies)
+    assert events[readies[0]]["payload"]["placeholder_id"] == files[0]["placeholder_id"]
+
+    target.write_bytes(b"\x89PNG-cg")
+    marker.unlink()
+    await _wait_for(lambda: len([e for e in link.of_type("media.ready") if e.get("session_id") == sid]) == 2)
+    assert [e["type"] for e in _session_events(link, sid)].count("media.pending") == 1
+
+
+@pytest.mark.parametrize("outcome", ["ready", "failed"])
+async def test_pre_announced_job_resolving_right_after_final_emits_terminal_event(env, monkeypatch, outcome) -> None:
+    """A job announced pending that finishes/fails before delivery inspects it emits `media.ready`/`media.failed`."""
+    bot, link = env["bot"], env["link"]
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    target = staging / "quick.png"
+    _write_pending(target, job_id="jq")
+    orig = bot._announce_pending_media_jobs
+
+    async def announce_then_resolve(message, jobs, wire):
+        await orig(message, jobs, wire)
+        assert all(j.pending_announced for j in jobs)
+        if outcome == "ready":
+            target.write_bytes(b"\x89PNG-quick")
+        else:
+            Path(f"{target}.error.json").write_text(json.dumps({"job_id": "jq", "error": "quota"}), encoding="utf-8")
+
+    monkeypatch.setattr(bot, "_announce_pending_media_jobs", announce_then_resolve)
+    final = await _post_final(env, sid, "[file: quick.png]")
+    events = _session_events(link, sid)
+    types = [e["type"] for e in events]
+    assert types.count("media.pending") == 1 and types.index("media.pending") < types.index("message.final")
+    pid = next(e for e in events if e["type"] == "media.pending")["payload"]["placeholder_id"]
+    if outcome == "ready":
+        ready = [e["payload"] for e in events if e["type"] == "media.ready"]
+        assert [r["placeholder_id"] for r in ready] == [pid] and ready[0]["ref"] == "quick.png"
+        assert not [e for e in events if e["type"] == "media.failed"]
+    else:
+        failed = [e["payload"] for e in events if e["type"] == "media.failed"]
+        assert failed == [{"placeholder_id": pid, "message_id": final.id, "reason": "quota", "ref": "quick.png"}]
+        assert not [e for e in events if e["type"] == "media.ready"]
+
+
+async def test_media_failed_and_unannounced_pending_payloads_carry_ref(env) -> None:
+    bot, link = env["bot"], env["link"]
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    (staging / "broken.png.error.json").write_text(json.dumps({"error": "render failed"}), encoding="utf-8")
+    final = await _post_final(env, sid, "[file: broken.png]")
+    failed = [e["payload"] for e in link.of_type("media.failed") if e.get("session_id") == sid]
+    assert len(failed) == 1 and failed[0]["ref"] == "broken.png" and failed[0]["message_id"] == final.id
+    assert not [e for e in link.of_type("media.pending") if e.get("session_id") == sid]
+
+    # Deferred tracking started outside a pre-announced job still announces itself, now with `ref`.
+    handle = await bot.send_deferred_placeholder(f"app:{sid}", {"type": "voice", "path": "line.wav"}, final, {})
+    pending = [e["payload"] for e in link.of_type("media.pending") if e.get("session_id") == sid]
+    assert pending == [{"placeholder_id": handle["placeholder_id"], "message_id": final.id, "kind": "voice",
+                        "label": "line.wav", "ref": "line.wav"}]
+    assert handle == {"placeholder_id": handle["placeholder_id"], "kind": "voice", "ref": "line.wav"}
+
+    # A pre-announced job never re-emits `media.pending` from deferred tracking.
+    from kesoku.gateway.chatbot.app import adapter as adapter_mod
+
+    job = MediaJob(placeholder_id="ph_pre", kind="file", ref="cg.png", pending_announced=True)
+    token = adapter_mod._CURRENT_MEDIA.set(job)
+    try:
+        handle2 = await bot.send_deferred_placeholder(f"app:{sid}", {"type": "file", "path": "cg.png"}, final, {})
+    finally:
+        adapter_mod._CURRENT_MEDIA.reset(token)
+    assert handle2 == {"placeholder_id": "ph_pre", "kind": "file", "ref": "cg.png"}
+    assert len([e for e in link.of_type("media.pending") if e.get("session_id") == sid]) == 1
+
+    # `fail_deferred_attachment` forwards the handle ref (falling back to the segment path).
+    await bot.fail_deferred_attachment(handle2, "boom", final, {"type": "file", "path": "cg.png"})
+    await bot.fail_deferred_attachment(None, "boom", final, {"type": "file", "path": "other.png"})
+    failed = [e["payload"] for e in link.of_type("media.failed") if e.get("session_id") == sid]
+    assert [f.get("ref") for f in failed[1:]] == ["cg.png", "other.png"]
+    assert failed[1]["placeholder_id"] == "ph_pre"

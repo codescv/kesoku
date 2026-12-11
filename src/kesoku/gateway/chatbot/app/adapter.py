@@ -1185,6 +1185,10 @@ class AppChatbot(Chatbot):
             "sender": sender,
         }
         await self._preflight_self_healing(message, jobs)
+        if self.supports_deferred_media and jobs:
+            # Announce still-generating attachments BEFORE `message.final`, so clients never render a placeholder
+            # without store state (which used to flash "failed" before "generating").
+            await self._announce_pending_media_jobs(message, jobs, wire)
         if message.sender != "Notification":
             active = self._active_turns.get(message.session_id)
             if active is not None and (
@@ -1208,6 +1212,47 @@ class AppChatbot(Chatbot):
             self._mark_finalized(message.session_id, turn_id)
         for job in jobs:
             await self._deliver_media_job(message, job)
+
+    async def _announce_pending_media_jobs(
+        self, message: Message, jobs: list[MediaJob], wire: list[dict[str, Any]]
+    ) -> None:
+        """Emit `media.pending` for every job whose deferred sidecar is still generating and flag its wire segment.
+
+        Runs strictly before `message.final`, regardless of job order, so a slow upload of an earlier ready job never
+        delays the pending announcement of a later one. Jobs announced here skip the duplicate `media.pending` that
+        `send_deferred_placeholder` would otherwise emit when deferred tracking starts.
+        """
+        by_pid: dict[str, dict[str, Any]] = {}
+        for seg in wire:
+            stype = seg.get("type")
+            if stype in ("file", "voice") and seg.get("placeholder_id"):
+                by_pid[str(seg["placeholder_id"])] = seg
+            elif stype == "bilingual" and isinstance(seg.get("voice"), dict) and seg["voice"].get("placeholder_id"):
+                by_pid[str(seg["voice"]["placeholder_id"])] = seg["voice"]
+        for job in jobs:
+            try:
+                deferred = await self._resolve_deferred(job.ref, message.session_id)
+            except Exception as e:  # noqa: BLE001 - announcement is best effort; delivery re-inspects the sidecar
+                logger.debug(f"Pending pre-announcement check failed for {job.ref}: {e}")
+                continue
+            if deferred is None or deferred[0] != "pending":
+                continue
+            await self.emit_session_event(
+                message.session_id,
+                "media.pending",
+                {
+                    "placeholder_id": job.placeholder_id,
+                    "message_id": message.id,
+                    "kind": "voice" if job.kind == "voice" else "file",
+                    "label": os.path.basename(job.ref),
+                    "ref": job.ref,
+                },
+            )
+            job.pending_announced = True
+            seg = by_pid.get(job.placeholder_id)
+            if seg is not None:
+                seg["pending"] = True
+                seg.pop("rev", None)
 
     async def _standard_media_available(self, message: Message, ref: str) -> tuple[bool, str]:
         """Return `(available, resolved_path)` via the base delivery path: a ready file or any deferred sidecar."""
@@ -1284,23 +1329,24 @@ class AppChatbot(Chatbot):
                 return
             await self._attempt_send_attachment({"type": job.kind, "path": job.ref}, message)
         except DeliveryAbortedError as e:
-            await self._emit_media_failed(message, job.placeholder_id, str(e))
+            await self._emit_media_failed(message, job.placeholder_id, str(e), ref=job.ref)
         except Exception as e:
             logger.warning(f"Media delivery failed for {job.ref}: {e}")
-            await self._emit_media_failed(message, job.placeholder_id, str(e))
+            await self._emit_media_failed(message, job.placeholder_id, str(e), ref=job.ref)
         finally:
             _CURRENT_MEDIA.reset(token)
 
-    async def _emit_media_failed(self, message: Message, placeholder_id: str, reason: str) -> None:
-        await self.emit_session_event(
-            message.session_id,
-            "media.failed",
-            {
-                "placeholder_id": placeholder_id,
-                "message_id": message.id,
-                "reason": sanitize_error_reason(reason, default="附件发送失败"),
-            },
-        )
+    async def _emit_media_failed(
+        self, message: Message, placeholder_id: str, reason: str, ref: str | None = None
+    ) -> None:
+        payload: dict[str, Any] = {
+            "placeholder_id": placeholder_id,
+            "message_id": message.id,
+            "reason": sanitize_error_reason(reason, default="附件发送失败"),
+        }
+        if ref:
+            payload["ref"] = ref
+        await self.emit_session_event(message.session_id, "media.failed", payload)
 
     def _jailed_media_rev(self, path: str) -> str | None:
         """Compute `media_file_rev` only when `path` is jailed inside `awd`, `sessions_dir`, or `roles_dir`."""
@@ -1361,17 +1407,21 @@ class AppChatbot(Chatbot):
         job = _CURRENT_MEDIA.get()
         placeholder_id = job.placeholder_id if job else new_placeholder_id()
         kind = "voice" if segment.get("type") == "voice" else "file"
-        await self.emit_session_event(
-            message.session_id,
-            "media.pending",
-            {
-                "placeholder_id": placeholder_id,
-                "message_id": message.id,
-                "kind": kind,
-                "label": os.path.basename(str(segment.get("path") or "")),
-            },
-        )
-        return {"placeholder_id": placeholder_id, "kind": kind, "ref": str(segment.get("path") or "")}
+        ref = str(segment.get("path") or "")
+        handle = {"placeholder_id": placeholder_id, "kind": kind, "ref": ref}
+        if job is not None and job.pending_announced:
+            # Already announced ahead of `message.final`; never emit a duplicate `media.pending`.
+            return handle
+        payload: dict[str, Any] = {
+            "placeholder_id": placeholder_id,
+            "message_id": message.id,
+            "kind": kind,
+            "label": os.path.basename(ref),
+        }
+        if ref:
+            payload["ref"] = ref
+        await self.emit_session_event(message.session_id, "media.pending", payload)
+        return handle
 
     def serialize_deferred_handle(self, handle: Any) -> dict[str, Any] | None:
         """Persist the placeholder handle for restart recovery."""
@@ -1402,7 +1452,8 @@ class AppChatbot(Chatbot):
         if placeholder_id is None:
             job = _CURRENT_MEDIA.get()
             placeholder_id = job.placeholder_id if job else new_placeholder_id()
-        await self._emit_media_failed(message, placeholder_id, reason)
+        ref = (handle or {}).get("ref") if isinstance(handle, dict) else None
+        await self._emit_media_failed(message, placeholder_id, reason, ref=ref or segment.get("path"))
 
     async def send_text_chunks(self, channel_id: str, chunks: list[str], message: Message) -> None:
         """Out-of-band notices from the shared delivery pipeline become `turn.event{kind:"system"}`."""
