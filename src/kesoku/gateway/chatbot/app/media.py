@@ -135,6 +135,7 @@ class MediaManager:
         index: int | None = None,
         cache_scope: str | None = None,
         cache_ttl: float | None = None,
+        request_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Upload a local file and return `{object, url, expires_at, mime, bytes}`.
 
@@ -150,6 +151,7 @@ class MediaManager:
             cache_scope: Reuse scope of the upload cache; defaults to `purpose:session:index`. Callers whose
                 objects may be shared across sessions (e.g. `media.hydrate`) pass a session-independent scope.
             cache_ttl: Max age of a reusable cached object (defaults to `UPLOAD_CACHE_TTL_SECONDS`).
+            request_timeout: Optional per-RPC relay request timeout forwarded to `requester.request*`.
 
         Raises:
             ProtocolError: `ENGINE_OFFLINE` when the relay link is down (checked before reading the file).
@@ -169,7 +171,7 @@ class MediaManager:
         if cached is not None:
             if self._clock() - cached["uploaded_at"] < ttl:
                 try:
-                    signed = await self.sign(cached["object"])
+                    signed = await self.sign(cached["object"], request_timeout=request_timeout)
                     if cache_key in self._upload_cache:
                         self._upload_cache.move_to_end(cache_key)
                     return {
@@ -205,7 +207,11 @@ class MediaManager:
                 header["session_id"] = session_id
             if index is not None:
                 header["index"] = int(index)
-            reply = await requester.request_binary(encode_binary_frame(header, data), req_id)
+            reply = await requester.request_binary(
+                encode_binary_frame(header, data),
+                req_id,
+                timeout=request_timeout,
+            )
             body = reply.get("payload") or {}
             result = {
                 "object": body.get("object"),
@@ -226,7 +232,8 @@ class MediaManager:
             if index is not None:
                 ticket_payload["index"] = int(index)
             reply = await requester.request(
-                make_envelope("media.upload.ticket", ticket_payload, event_id=new_id("req"))
+                make_envelope("media.upload.ticket", ticket_payload, event_id=new_id("req")),
+                timeout=request_timeout,
             )
             body = reply.get("payload") or {}
             put_url = body.get("put_url")
@@ -247,7 +254,7 @@ class MediaManager:
                 "bytes": len(data),
             }
             if not result["url"] and result["object"]:
-                signed = await self.sign(str(result["object"]))
+                signed = await self.sign(str(result["object"]), request_timeout=request_timeout)
                 result["url"] = signed.get("url")
                 result["expires_at"] = signed.get("expires_at")
         if not result.get("object") or not result.get("url"):
@@ -262,10 +269,11 @@ class MediaManager:
         while len(self._upload_cache) > max(1, UPLOAD_CACHE_MAX_ENTRIES):
             self._upload_cache.popitem(last=False)
 
-    async def sign(self, object_name: str) -> dict[str, Any]:
+    async def sign(self, object_name: str, *, request_timeout: float | None = None) -> dict[str, Any]:
         """Return `{object, url, expires_at, issued_device_id?, issued_at?}` for an existing object."""
         reply = await self._requester().request(
-            make_envelope("media.sign", {"object": object_name}, event_id=new_id("req"))
+            make_envelope("media.sign", {"object": object_name}, event_id=new_id("req")),
+            timeout=request_timeout,
         )
         body = dict(reply.get("payload") or {})
         if not isinstance(body.get("url"), str):

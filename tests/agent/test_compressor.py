@@ -3,7 +3,8 @@
 import asyncio
 import os
 import time
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -736,3 +737,147 @@ async def test_auto_compact_watermark_passes_keep_recent_from_config() -> None:
     compacted = await comp.auto_compact_session("s", history, _forest_llm(), cfg, overhead_tokens=0)
     assert compacted is True
     assert comp._consolidate_forest_locked.await_args.kwargs["keep_recent"] == 1
+
+
+def test_validate_watermarks_hard_watermark() -> None:
+    """K1: `context_hard_watermark` defaults to int(high * 1.25) when 0 and rejects values <= high or < 0."""
+    from pydantic import ValidationError
+
+    from kesoku.config import AgentConfig
+
+    default_cfg = AgentConfig(context_high_watermark=64000, context_low_watermark=24000, protect_tail_min_tokens=12000)
+    assert default_cfg.context_hard_watermark == 0
+    assert default_cfg.effective_context_hard_watermark == 80000
+
+    explicit_cfg = AgentConfig(
+        context_high_watermark=64000,
+        context_low_watermark=24000,
+        protect_tail_min_tokens=12000,
+        context_hard_watermark=90000,
+    )
+    assert explicit_cfg.effective_context_hard_watermark == 90000
+
+    for bad_hard in (64000, 50000, -1):
+        with pytest.raises(ValidationError):
+            AgentConfig(
+                context_high_watermark=64000,
+                context_low_watermark=24000,
+                protect_tail_min_tokens=12000,
+                context_hard_watermark=bad_hard,
+            )
+
+
+@pytest.mark.asyncio
+async def test_compaction_commit_sections_finish_atomically_before_lock_release() -> None:
+    """K1: cancelling during `_commit_summary_node` or `_commit_parent_node` finishes DB writes before lock release."""
+    from kesoku.agent import compressor as comp_mod
+
+    # 1. `_summarize_chunk` / `_commit_summary_node`
+    events: list[str] = []
+    outer_task_ref: list[asyncio.Task[Any]] = []
+
+    class RecordingDB:
+        async def get_root_summary_nodes(self, session_id: str, level: int | None = None) -> list[Any]:
+            return []
+
+        async def insert_summary_node(self, node: Any) -> None:
+            events.append("insert_summary_node")
+            # Inject cancellation right after inserting the summary node.
+            outer_task_ref[0].cancel()
+            await asyncio.sleep(0.02)
+
+        async def update_messages_summary_node(self, message_ids: list[str], node_id: str) -> None:
+            await asyncio.sleep(0.02)
+            events.append("update_messages_summary_node")
+
+    cfg = KesokuConfig()
+    cfg.agent.protect_front_turns = 0
+    cfg.agent.protect_tail_turns = 1
+    cfg.agent.protect_tail_min_tokens = 1
+    cfg.agent.context_high_watermark = 10
+    cfg.agent.context_low_watermark = 5
+    cfg.agent.watermark_chunk_tokens = 1
+    cfg.agent.watermark_chunk_min_turns = 1
+
+    sid = "sess_atomic_l0"
+    history = [
+        Message(
+            id=f"m{i}",
+            session_id=sid,
+            chatbot_id="cb",
+            channel_id="ch",
+            sender="u",
+            role=MessageRole.USER,
+            type=MessageType.TEXT,
+            content="content " * 40,
+            status=MessageStatus.RESPONDED,
+            timestamp=1000 + i,
+        )
+        for i in range(3)
+    ]
+
+    orig_record_links = comp_mod._record_links
+
+    def _spy_record_links(session_id: str, message_ids: list[str], node_id: str) -> None:
+        events.append("record_links")
+        orig_record_links(session_id, message_ids, node_id)
+
+    comp = HistoryCompressor(RecordingDB())  # type: ignore[arg-type]
+
+    async def _run_auto() -> None:
+        await comp.auto_compact_session(sid, history, _forest_llm(), cfg, overhead_tokens=0)
+
+    with patch.object(comp_mod, "_record_links", side_effect=_spy_record_links):
+        task = asyncio.create_task(_run_auto())
+        outer_task_ref.append(task)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # Immediately verify lock is released and commit finished BEFORE cancellation propagated out.
+        async with comp_mod._locked(sid):
+            events.append("lock_reacquired")
+
+    assert events == [
+        "insert_summary_node",
+        "update_messages_summary_node",
+        "record_links",
+        "lock_reacquired",
+    ]
+    assert history[0].summary_node_id is not None
+
+    # 2. `_consolidate_forest_locked` / `_commit_parent_node`
+    p_events: list[str] = []
+    p_task_ref: list[asyncio.Task[Any]] = []
+    parent_db = _FakeForestDB(4)
+    orig_insert = parent_db.insert_summary_node
+    orig_update_parent = parent_db.update_summary_node_parent
+
+    async def _insert_and_cancel(node: Any) -> None:
+        await orig_insert(node)
+        p_events.append("insert_parent")
+        p_task_ref[0].cancel()
+        await asyncio.sleep(0.02)
+
+    async def _update_parent_tracked(child_id: str, parent_id: str) -> None:
+        await asyncio.sleep(0.01)
+        await orig_update_parent(child_id, parent_id)
+        p_events.append(f"link:{child_id}")
+
+    parent_db.insert_summary_node = _insert_and_cancel  # type: ignore[method-assign]
+    parent_db.update_summary_node_parent = _update_parent_tracked  # type: ignore[method-assign]
+    sid_p = "sess_atomic_parent"
+    comp_p = HistoryCompressor(parent_db)  # type: ignore[arg-type]
+
+    async def _run_consolidate() -> None:
+        await comp_p.consolidate_forest(sid_p, _forest_llm(), K=2, keep_recent=0)
+
+    p_task = asyncio.create_task(_run_consolidate())
+    p_task_ref.append(p_task)
+    with pytest.raises(asyncio.CancelledError):
+        await p_task
+    async with comp_mod._locked(sid_p):
+        p_events.append("lock_reacquired")
+
+    # Both children of the merged K=2 chunk must be linked BEFORE the lock was released.
+    assert p_events[0] == "insert_parent"
+    assert len([e for e in p_events if e.startswith("link:")]) == 2
+    assert p_events[-1] == "lock_reacquired"

@@ -934,3 +934,102 @@ def test_turn_executor_resolves_wechat_llm_override() -> None:
         model_name="gemini-4-hydrogen",
         thinking_level="low",
     )
+
+
+@pytest.mark.asyncio
+@patch("aiohttp.ClientSession")
+async def test_wechat_send_file_segment_backoff_and_recompress_on_attempt_3(
+    mock_session_cls: MagicMock,
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K4: send_file_segment backs off (2, 5, 10)s and forces image recompression starting on attempt 3."""
+    import logging
+
+    mock_session_cls.return_value = MagicMock()
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.wechat.adapter"), "propagate", True)
+
+    img_file = tmp_path / "card.png"
+    img_file.write_bytes(b"\x89PNG\r\n\x1a\nfake_png_bytes")
+    txt_file = tmp_path / "note.txt"
+    txt_file.write_text("hello", encoding="utf-8")
+
+    outbound_msg = Message(
+        id="msg_k4",
+        session_id="sess_k4",
+        chatbot_id="wechat_test",
+        channel_id="user_alice",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="card.png",
+    )
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        bot = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+
+        # 1. Image fails attempts 1 & 2 with HTTP 500 -> sleeps [2, 5], attempt 3 receives force_compress=True.
+        seen_kwargs: list[dict] = []
+
+        async def _fail_twice(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            if len(seen_kwargs) <= 2:
+                raise RuntimeError("CDN upload failed HTTP 500")
+            return "ok"
+
+        bot._send_file = AsyncMock(side_effect=_fail_twice)
+        sleeps: list[float] = []
+
+        async def _rec_sleep(sec: float) -> None:
+            sleeps.append(sec)
+
+        with (
+            caplog.at_level(logging.INFO, logger="kesoku.gateway.chatbot.wechat.adapter"),
+            patch("asyncio.sleep", side_effect=_rec_sleep),
+        ):
+            await bot.send_file_segment("user_alice", str(img_file), outbound_msg)
+
+        assert sleeps == [2, 5]
+        assert len(seen_kwargs) == 3
+        assert not seen_kwargs[0].get("force_compress")
+        assert not seen_kwargs[1].get("force_compress")
+        assert seen_kwargs[2].get("force_compress") is True
+        assert any("recompressed" in r.getMessage() for r in caplog.records)
+
+        # 2. All 4 attempts fail -> sleeps [2, 5, 10] and attempts 3 & 4 both get force_compress=True.
+        seen_kwargs.clear()
+        sleeps.clear()
+
+        async def _always_500(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            raise RuntimeError("CDN upload failed HTTP 500")
+
+        bot._send_file = AsyncMock(side_effect=_always_500)
+        with patch("asyncio.sleep", side_effect=_rec_sleep):
+            with pytest.raises(RuntimeError, match="HTTP 500"):
+                await bot.send_file_segment("user_alice", str(img_file), outbound_msg)
+        assert sleeps == [2, 5, 10]
+        assert [bool(k.get("force_compress")) for k in seen_kwargs] == [False, False, True, True]
+
+        # 3. Non-image file does not receive force_compress=True on attempt 3.
+        seen_kwargs.clear()
+        sleeps.clear()
+        bot._send_file = AsyncMock(side_effect=_fail_twice)
+        with patch("asyncio.sleep", side_effect=_rec_sleep):
+            await bot.send_file_segment("user_alice", str(txt_file), outbound_msg)
+        assert sleeps == [2, 5]
+        assert [bool(k.get("force_compress")) for k in seen_kwargs] == [False, False, False]
+
+        # 4. `_send_file(..., force_compress=True)` compresses even small (<1 MiB) images.
+        bot_real = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+        bot_real.media_manager = MagicMock()
+        bot_real.media_manager.encrypt_and_upload = AsyncMock(return_value="enc_param")
+        bot_real.send_client = MagicMock()
+        bot_real.send_client.send_raw_message = AsyncMock(return_value="sent_id")
+        with patch("kesoku.gateway.chatbot.wechat.adapter._compress_image", return_value=b"jpeg-bytes") as mock_comp:
+            await bot_real._send_file("user_alice", str(img_file), "tok", force_compress=True)
+            mock_comp.assert_called_once()
+            assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == b"jpeg-bytes"

@@ -2454,7 +2454,7 @@ def test_sanitize_rag_snippet_line_collapses_ui_block() -> None:
 
 @pytest.mark.asyncio
 async def test_post_turn_compaction_safety_net_on_queue_or_failure(temp_db: str) -> None:
-    """Verify `_compaction_pending` triggers pre-turn compaction on the next turn after skip or failure."""
+    """Verify `_compaction_pending` distinguishes `'deferred'` (queue skip) from `'failed'` (post-turn error)."""
     from kesoku.constants import MessageRole
 
     DatabaseManager(temp_db).init_tables()
@@ -2470,7 +2470,7 @@ async def test_post_turn_compaction_safety_net_on_queue_or_failure(temp_db: str)
         role=MessageRole.USER,
         content="Hello 1",
         status="pending_agent",
-        timestamp=time.time() - 10,
+        timestamp=time.time() - 20,
     )
     await gw.post(msg1)
 
@@ -2500,7 +2500,7 @@ async def test_post_turn_compaction_safety_net_on_queue_or_failure(temp_db: str)
         return m
 
     worker.drain_queue_and_pivot.side_effect = mock_pivot
-    # Non-empty queue at turn end -> skip post-turn compaction and set `_compaction_pending`
+    # (a) Non-empty queue at turn end -> skip post-turn compaction and record `"deferred"`.
     worker.queue_empty.return_value = False
 
     exec1 = TurnExecutor("sess_fallback", gw, tool_runner, None, context=context)
@@ -2510,10 +2510,9 @@ async def test_post_turn_compaction_safety_net_on_queue_or_failure(temp_db: str)
     ) as mock_compact_1:
         await exec1.process_turn(msg1, worker, "/tmp/sess_fallback")
         mock_compact_1.assert_not_awaited()
-        assert worker._compaction_pending is True
+        assert worker._compaction_pending == "deferred"
 
-    # Next turn on a fresh TurnExecutor sharing `worker`: runs pre-turn compaction BEFORE `generate`,
-    # then post-turn compaction raises -> turn still succeeds and sets `_compaction_pending` again!
+    # (a) Next turn under hard watermark: 0 pre-turn compaction calls; post-turn runs and raises -> `"failed"`.
     msg2 = Message(
         session_id="sess_fallback",
         chatbot_id="cli",
@@ -2522,32 +2521,65 @@ async def test_post_turn_compaction_safety_net_on_queue_or_failure(temp_db: str)
         role=MessageRole.USER,
         content="Hello 2",
         status="pending_agent",
-        timestamp=time.time(),
+        timestamp=time.time() - 10,
     )
     await gw.post(msg2)
     worker.queue_empty.return_value = True
     type(worker).running = PropertyMock(side_effect=[True, False])
 
-    call_idx = 0
-
-    async def compact_side_effect(*args: Any, **kwargs: Any) -> bool:
-        nonlocal call_idx
-        call_idx += 1
-        if call_idx == 1:
-            events.append("pre_compact")
-            return False
+    async def post_fail_side_effect(*args: Any, **kwargs: Any) -> bool:
         events.append("post_compact_fail")
         raise RuntimeError("transient compaction failure")
 
     exec2 = TurnExecutor("sess_fallback", gw, tool_runner, None, context=context)
     with patch(
         "kesoku.agent.compressor.HistoryCompressor.auto_compact_session",
-        side_effect=compact_side_effect,
+        side_effect=post_fail_side_effect,
     ):
         await exec2.process_turn(msg2, worker, "/tmp/sess_fallback")
 
-    assert events == ["generate", "pre_compact", "generate", "post_compact_fail"]
-    assert worker._compaction_pending is True
+    assert events == ["generate", "generate", "post_compact_fail"]
+    assert worker._compaction_pending == "failed"
+
+    # (b) After `"failed"`, the next turn DOES run pre-turn compaction BEFORE `generate`.
+    msg3 = Message(
+        session_id="sess_fallback",
+        chatbot_id="cli",
+        channel_id="ch1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="Hello 3",
+        status="pending_agent",
+        timestamp=time.time(),
+    )
+    await gw.post(msg3)
+    worker.queue_empty.return_value = True
+    type(worker).running = PropertyMock(side_effect=[True, False])
+
+    call_idx = 0
+
+    async def recover_side_effect(*args: Any, **kwargs: Any) -> bool:
+        nonlocal call_idx
+        call_idx += 1
+        events.append("pre_compact" if call_idx == 1 else "post_compact_ok")
+        return False
+
+    exec3 = TurnExecutor("sess_fallback", gw, tool_runner, None, context=context)
+    with patch(
+        "kesoku.agent.compressor.HistoryCompressor.auto_compact_session",
+        side_effect=recover_side_effect,
+    ):
+        await exec3.process_turn(msg3, worker, "/tmp/sess_fallback")
+
+    assert events == [
+        "generate",
+        "generate",
+        "post_compact_fail",
+        "pre_compact",
+        "generate",
+        "post_compact_ok",
+    ]
+    assert worker._compaction_pending is None
 
 
 def test_resolve_channel_override_llm_and_stream_precedence(temp_db: str) -> None:
@@ -3850,3 +3882,321 @@ async def test_reply_marker_not_applied_to_subagent_or_context_model(temp_db: st
     out = await delegate_subagent(task="Investigate.", context=sub_ctx)
     assert REPLY_MARKER not in (sub_llm.system_prompts[0] or "")
     assert _RC_PLAN in out
+
+
+@pytest.mark.asyncio
+async def test_post_turn_compaction_interrupted_by_queued_message(temp_db: str, tmp_path: Path) -> None:
+    """K1: enqueuing message B during slow post-turn compaction cancels it, skips cache RPC, and serves B promptly."""
+    from kesoku.agent.agent import SessionWorker
+    from kesoku.constants import MessageRole, MessageStatus
+
+    DatabaseManager(temp_db).init_tables()
+    cfg = KesokuConfig(
+        workspace=WorkspaceConfig(db_path=temp_db, sessions_dir=str(tmp_path / "sessions")),
+    )
+    cfg.agent.protect_front_turns = 0
+    cfg.agent.protect_tail_turns = 1
+    cfg.agent.protect_tail_min_tokens = 1
+    cfg.agent.context_low_watermark = 10
+    cfg.agent.context_high_watermark = 20
+    cfg.agent.watermark_chunk_tokens = 1
+    cfg.agent.watermark_chunk_min_turns = 1
+    cfg.agent.context_hard_watermark = 100_000
+
+    gw = Gateway(context=KesokuContext(config=cfg))
+    await gw.create_session("sess_k1_int", title="K1 Interrupt")
+
+    # Seed enough prior history so Turn A triggers post-turn watermark compaction.
+    base_ts = time.time() - 100
+    for i in range(4):
+        await gw.post(
+            Message(
+                session_id="sess_k1_int",
+                chatbot_id="cli",
+                channel_id="ch1",
+                sender="u1",
+                role=MessageRole.USER,
+                content=f"Historical user message {i} " + ("x" * 120),
+                status=MessageStatus.PROCESSED,
+                timestamp=base_ts + i * 2,
+            )
+        )
+        await gw.post(
+            Message(
+                session_id="sess_k1_int",
+                chatbot_id="cli",
+                channel_id="ch1",
+                sender="Kesoku",
+                role=MessageRole.ASSISTANT,
+                content=f"Historical assistant reply {i} " + ("y" * 120),
+                status=MessageStatus.RESPONDED,
+                timestamp=base_ts + i * 2 + 1,
+            )
+        )
+
+    comp_started = asyncio.Event()
+    comp_cancelled = asyncio.Event()
+    comp_gate = asyncio.Event()
+    comp_calls = 0
+    b_pre_turn_comp_calls: list[int] = []
+    b_done = asyncio.Event()
+
+    class MainLLM(BaseLLM):
+        async def generate(
+            self,
+            prompt: str | None = None,
+            system_prompt: str | None = None,
+            history: list[Message] | None = None,
+            tools: list[Any] | None = None,
+            cached_content: str | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            _ = (prompt, system_prompt, tools, cached_content, kwargs)
+            if not history or tools is None:
+                # Ignore background SessionNamer calls (which pass `tools=None`).
+                return LLMResponse(content="Auto Title", total_tokens=2)
+            last_user = next((m.content for m in reversed(history) if m.role == MessageRole.USER), "")
+            if "Message B" in last_user:
+                b_pre_turn_comp_calls.append(comp_calls)
+                return LLMResponse(content="Reply B", total_tokens=5)
+            return LLMResponse(content="Reply A", total_tokens=5)
+
+    class BlockingCompLLM(BaseLLM):
+        async def generate(
+            self,
+            prompt: str | None = None,
+            system_prompt: str | None = None,
+            history: list[Message] | None = None,
+            tools: list[Any] | None = None,
+            cached_content: str | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            nonlocal comp_calls
+            _ = (prompt, system_prompt, history, tools, cached_content, kwargs)
+            comp_calls += 1
+            comp_started.set()
+            try:
+                await comp_gate.wait()
+            except asyncio.CancelledError:
+                comp_cancelled.set()
+                raise
+            return LLMResponse(content='{"timeline":["ok"]}', total_tokens=5)
+
+    main_llm = MainLLM()
+    comp_llm = BlockingCompLLM()
+    ctx = KesokuContext(config=cfg, llm=main_llm)
+    orig_get_llm = ctx.get_llm
+
+    def _get_llm(*args: Any, use_context_compression: bool = False, **kwargs: Any) -> BaseLLM:
+        if use_context_compression:
+            return comp_llm
+        return orig_get_llm(*args, use_context_compression=False, **kwargs)
+
+    ctx.get_llm = _get_llm  # type: ignore[method-assign]
+    gw.context = ctx
+
+    worker = SessionWorker("sess_k1_int", gw, context=ctx)
+    msg_a = Message(
+        session_id="sess_k1_int",
+        chatbot_id="cli",
+        channel_id="ch1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="Message A",
+        status=MessageStatus.PENDING_AGENT,
+        timestamp=time.time() - 5,
+    )
+    msg_b = Message(
+        session_id="sess_k1_int",
+        chatbot_id="cli",
+        channel_id="ch1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="Message B",
+        status=MessageStatus.PENDING_AGENT,
+        timestamp=time.time(),
+    )
+    await gw.post(msg_a)
+
+    cache_calls = 0
+    orig_cache_mgr = TurnExecutor._manage_post_turn_explicit_cache
+    pending_after_a: list[Any] = []
+
+    async def _spy_cache(self: TurnExecutor, *args: Any, **kwargs: Any) -> None:
+        nonlocal cache_calls
+        cache_calls += 1
+        return await orig_cache_mgr(self, *args, **kwargs)
+
+    orig_process_turn = TurnExecutor.process_turn
+
+    async def _spy_process_turn(
+        self: TurnExecutor,
+        current_msg: Message,
+        worker: Any,
+        session_staging_dir: str,
+    ) -> None:
+        await orig_process_turn(self, current_msg=current_msg, worker=worker, session_staging_dir=session_staging_dir)
+        if current_msg.id == msg_a.id:
+            pending_after_a.append(getattr(worker, "_compaction_pending", None))
+        if current_msg.id == msg_b.id:
+            b_done.set()
+
+    with (
+        patch.object(TurnExecutor, "_manage_post_turn_explicit_cache", _spy_cache),
+        patch.object(TurnExecutor, "process_turn", _spy_process_turn),
+    ):
+        worker.start()
+        await worker.enqueue(msg_a)
+        await asyncio.wait_for(comp_started.wait(), timeout=3.0)
+
+        t_enq = time.monotonic()
+        await gw.post(msg_b)
+        await worker.enqueue(msg_b)
+
+        await asyncio.wait_for(comp_cancelled.wait(), timeout=1.0)
+        cancel_latency = time.monotonic() - t_enq
+        assert cancel_latency < 1.0
+
+        # Let Turn B's post-turn compaction complete quickly once B finishes replying.
+        comp_gate.set()
+        await asyncio.wait_for(b_done.wait(), timeout=3.0)
+        await worker.stop(immediate=True)
+
+    # Turn A skipped explicit cache management, marked deferred, and Turn B ran 0 pre-turn compaction calls.
+    assert pending_after_a == ["deferred"]
+    assert b_pre_turn_comp_calls == [1]  # Only Turn A's interrupted call existed before Turn B's LLM generate
+    assert cache_calls == 1  # Only Turn B ran post-turn cache management, NOT interrupted Turn A
+    row_b = await gw.db.get_message(msg_b.id)
+    assert row_b is not None and row_b.status == MessageStatus.PROCESSED
+
+
+@pytest.mark.asyncio
+async def test_deferred_compaction_triggers_at_hard_watermark_with_timeout(temp_db: str, tmp_path: Path) -> None:
+    """K1: deferred compaction runs pre-turn when est >= hard watermark, bounded by pre_turn_compaction_timeout."""
+    from kesoku.agent.agent import SessionWorker
+    from kesoku.constants import MessageRole, MessageStatus
+
+    DatabaseManager(temp_db).init_tables()
+    cfg = KesokuConfig(
+        workspace=WorkspaceConfig(db_path=temp_db, sessions_dir=str(tmp_path / "sessions")),
+    )
+    cfg.agent.protect_front_turns = 0
+    cfg.agent.protect_tail_turns = 1
+    cfg.agent.protect_tail_min_tokens = 1
+    cfg.agent.context_low_watermark = 10
+    cfg.agent.context_high_watermark = 20
+    cfg.agent.context_hard_watermark = 30
+    cfg.agent.watermark_chunk_tokens = 1
+    cfg.agent.watermark_chunk_min_turns = 1
+    cfg.agent.pre_turn_compaction_timeout_seconds = 0.05
+
+    gw = Gateway(context=KesokuContext(config=cfg))
+    await gw.create_session("sess_k1_hard", title="K1 Hard Watermark")
+
+    base_ts = time.time() - 50
+    for i in range(4):
+        await gw.post(
+            Message(
+                session_id="sess_k1_hard",
+                chatbot_id="cli",
+                channel_id="ch1",
+                sender="u1",
+                role=MessageRole.USER,
+                content=f"Turn {i} " + ("x" * 120),
+                status=MessageStatus.PROCESSED,
+                timestamp=base_ts + i * 2,
+            )
+        )
+        await gw.post(
+            Message(
+                session_id="sess_k1_hard",
+                chatbot_id="cli",
+                channel_id="ch1",
+                sender="Kesoku",
+                role=MessageRole.ASSISTANT,
+                content=f"Reply {i} " + ("y" * 120),
+                status=MessageStatus.RESPONDED,
+                timestamp=base_ts + i * 2 + 1,
+            )
+        )
+
+    pre_comp_calls = 0
+    main_calls = 0
+    never_set = asyncio.Event()
+
+    class MainLLM(BaseLLM):
+        async def generate(self, **kwargs: Any) -> LLMResponse:
+            nonlocal main_calls
+            main_calls += 1
+            return LLMResponse(content="Still replied after pre-turn timeout", total_tokens=5)
+
+    class HangingCompLLM(BaseLLM):
+        async def generate(self, **kwargs: Any) -> LLMResponse:
+            nonlocal pre_comp_calls
+            pre_comp_calls += 1
+            await never_set.wait()
+            return LLMResponse(content='{"timeline":["never"]}', total_tokens=5)
+
+    main_llm = MainLLM()
+    comp_llm = HangingCompLLM()
+    ctx = KesokuContext(config=cfg, llm=main_llm)
+    ctx.get_llm = (  # type: ignore[method-assign]
+        lambda *a, use_context_compression=False, **kw: comp_llm if use_context_compression else main_llm
+    )
+    gw.context = ctx
+
+    worker = SessionWorker("sess_k1_hard", gw, context=ctx)
+    worker._running = True
+    worker._compaction_pending = "deferred"
+
+    msg = Message(
+        session_id="sess_k1_hard",
+        chatbot_id="cli",
+        channel_id="ch1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="Urgent message",
+        status=MessageStatus.PENDING_AGENT,
+        timestamp=time.time(),
+    )
+    await gw.post(msg)
+    # Record `_set_compaction_pending` transitions so we assert `"failed"` right after the pre-turn timeout.
+    transitions: list[Any] = []
+    orig_set = TurnExecutor._set_compaction_pending
+
+    def _track_set(self: TurnExecutor, w: Any, reason: Any) -> None:
+        transitions.append(reason)
+        orig_set(self, w, reason)
+
+    tool_runner = MagicMock()
+    tool_runner.tool_registry.get_tools_list.return_value = []
+    tool_runner.tool_context = MagicMock(transitioned_to_session=None)
+    ex = TurnExecutor("sess_k1_hard", gw, tool_runner, context=ctx)
+    # Prevent post-turn from hanging on `never_set` by queuing a dummy message right after main LLM replies.
+    orig_gen = main_llm.generate
+
+    async def _gen_and_enqueue(**kwargs: Any) -> LLMResponse:
+        res = await orig_gen(**kwargs)
+        await worker.enqueue(
+            Message(
+                session_id="sess_k1_hard",
+                chatbot_id="cli",
+                channel_id="ch1",
+                sender="u1",
+                role=MessageRole.USER,
+                content="next",
+                status=MessageStatus.PENDING_AGENT,
+            )
+        )
+        return res
+
+    main_llm.generate = _gen_and_enqueue  # type: ignore[method-assign]
+
+    with patch.object(TurnExecutor, "_set_compaction_pending", _track_set):
+        await asyncio.wait_for(ex.process_turn(msg, worker, str(tmp_path / "sessions" / "sess_k1_hard")), timeout=2.0)
+
+    assert pre_comp_calls == 1
+    assert main_calls == 1
+    assert transitions[:2] == [None, "failed"]
+    row = await gw.db.get_message(msg.id)
+    assert row is not None and row.status == MessageStatus.PROCESSED

@@ -1697,3 +1697,45 @@ async def test_agent_empty_message_exception_includes_type_name(temp_db: str) ->
     err_msg = next(m for m in history if m.role == "assistant" and "⚠️ An error occurred" in m.content)
     assert "⚠️ An error occurred while processing your request: TimeoutError" in err_msg.content
 
+
+@pytest.mark.asyncio
+async def test_session_worker_wait_for_enqueue_both_orderings(temp_db: str) -> None:
+    """K1: `SessionWorker.wait_for_enqueue()` returns promptly whether `enqueue` happens before or after calling it."""
+    from kesoku.agent.agent import SessionWorker
+
+    DatabaseManager(temp_db).init_tables()
+    cfg = KesokuConfig(workspace=WorkspaceConfig(db_path=temp_db))
+    gw = Gateway(context=KesokuContext(config=cfg))
+    worker = SessionWorker("sess_wait_enq", gw)
+
+    m1 = Message(
+        session_id="sess_wait_enq",
+        chatbot_id="cli",
+        channel_id="c1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="before",
+    )
+    # 1. Enqueue BEFORE wait_for_enqueue() -> returns immediately without blocking.
+    await worker.enqueue(m1)
+    await asyncio.wait_for(worker.wait_for_enqueue(), timeout=0.5)
+    # Drain m1 so queue is empty again.
+    assert worker.queue.get_nowait().id == m1.id
+
+    # 2. Enqueue AFTER wait_for_enqueue() starts waiting -> wakes promptly.
+    wait_task = asyncio.create_task(worker.wait_for_enqueue())
+    await asyncio.sleep(0.02)
+    assert not wait_task.done()
+
+    m2 = Message(
+        session_id="sess_wait_enq",
+        chatbot_id="cli",
+        channel_id="c1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="after",
+    )
+    await worker.enqueue(m2)
+    await asyncio.wait_for(wait_task, timeout=0.5)
+    assert not worker.queue_empty()
+

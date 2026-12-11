@@ -109,6 +109,10 @@ HYDRATE_CACHE_SCOPE = "hydrate"
 HYDRATE_UPLOAD_CACHE_TTL_SECONDS = 24 * 3600.0
 # Upper bound on concurrent `media.hydrate` uploads (cache misses read + transfer whole files through the relay).
 HYDRATE_MAX_CONCURRENCY = 4
+# Shared total budget (< client's 60s hydrate timeout) and per-attempt RPC timeout for `media.hydrate`.
+HYDRATE_TOTAL_BUDGET_SECONDS = 50.0
+HYDRATE_ATTEMPT_TIMEOUT_SECONDS = 25.0
+HYDRATE_MIN_RETRY_REMAINING_SECONDS = 5.0
 PKMN_ART_REL = os.path.join("games", "pokemon_assistant", "data", "art")
 PREFS_LIST_MAX_ITEMS = 16
 PREFS_LIST_ITEM_MAX_CHARS = 40
@@ -281,6 +285,7 @@ class RequestHandlers:
         # `media.hydrate`: bounded concurrency + single-flight per (realpath, st_mtime_ns, st_size).
         self._hydrate_semaphore = asyncio.Semaphore(HYDRATE_MAX_CONCURRENCY)
         self._hydrate_inflight: dict[tuple[str, int, int], asyncio.Task[dict[str, Any]]] = {}
+        self._clock: Callable[[], float] = time.monotonic
         # Per-canonical-path ref-counted locks serializing workspace writes/deletes.
         self._workspace_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self._mode_defaults_lock = asyncio.Lock()
@@ -2033,14 +2038,37 @@ class RequestHandlers:
             task.exception()  # mark retrieved even when every waiter was cancelled
 
     async def _hydrate_upload_bounded(self, path: str, session_id: str | None) -> dict[str, Any]:
+        """Upload `path` for `media.hydrate` with bounded concurrency, per-attempt timeout, and one timeout retry."""
+        deadline = self._clock() + HYDRATE_TOTAL_BUDGET_SECONDS
         async with self._hydrate_semaphore:
-            return await self.app.media.upload_file(
-                path,
-                purpose="message" if session_id else "asset",
-                session_id=session_id,
-                cache_scope=HYDRATE_CACHE_SCOPE,
-                cache_ttl=HYDRATE_UPLOAD_CACHE_TTL_SECONDS,
-            )
+            max_attempts = 2
+            for attempt in range(max_attempts):
+                remaining = deadline - self._clock()
+                if remaining <= 0:
+                    raise TimeoutError("media.hydrate upload budget exhausted")
+                attempt_timeout = min(HYDRATE_ATTEMPT_TIMEOUT_SECONDS, remaining)
+                try:
+                    async with asyncio.timeout(attempt_timeout):
+                        return await self.app.media.upload_file(
+                            path,
+                            purpose="message" if session_id else "asset",
+                            session_id=session_id,
+                            cache_scope=HYDRATE_CACHE_SCOPE,
+                            cache_ttl=HYDRATE_UPLOAD_CACHE_TTL_SECONDS,
+                            request_timeout=attempt_timeout,
+                        )
+                except TimeoutError:
+                    remaining_after = deadline - self._clock()
+                    if attempt + 1 >= max_attempts or remaining_after < HYDRATE_MIN_RETRY_REMAINING_SECONDS:
+                        raise
+                    if not await asyncio.to_thread(os.path.isfile, path):
+                        raise
+                    logger.info(
+                        "Retrying media.hydrate upload for %s after timeout (%.1fs budget remaining)",
+                        os.path.basename(path),
+                        remaining_after,
+                    )
+            raise TimeoutError("media.hydrate upload timed out")  # pragma: no cover
 
     async def handle_media_hydrate(self, ctx: RequestContext, payload: dict[str, Any]) -> Reply:
         """`media.hydrate{session_id?, message_id?, ref}` -> `media.ready` (realpath-jailed lazy upload)."""
@@ -2331,7 +2359,7 @@ class RequestHandlers:
         cap = LEXICAL_PREFETCH_CAP if is_prefetch else LEXICAL_MAX_CONCURRENT
         if self._lexical_active_calls >= cap:
             msg = "prefetch concurrency cap reached" if is_prefetch else "too many concurrent lexical requests"
-            err = ProtocolError("BUSY", msg)
+            err = ProtocolError("BUSY", msg, quiet=is_prefetch)
             entry.queued = False
             if not entry.future.done():
                 entry.future.set_exception(err)
@@ -2371,7 +2399,7 @@ class RequestHandlers:
         cap = LEXICAL_PREFETCH_CAP if is_prefetch else LEXICAL_MAX_CONCURRENT
         if self._lexical_active_calls >= cap:
             msg = "prefetch concurrency cap reached" if is_prefetch else "too many concurrent lexical requests"
-            raise ProtocolError("BUSY", msg)
+            raise ProtocolError("BUSY", msg, quiet=is_prefetch)
 
         loop = asyncio.get_running_loop()
         entry = _InflightLexical(future=loop.create_future(), prefetch=is_prefetch, queued=False)

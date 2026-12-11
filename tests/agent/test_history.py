@@ -1117,3 +1117,58 @@ def test_compress_shell_command_adversarial_edge_cases() -> None:
         assert compress_shell_command(out) == out
     assert compress_shell_command(heredoc).startswith("cat <<'EOF' > /tmp/p.txt")
     assert compress_shell_command(heredoc).endswith("gen.py -o out.png")
+
+
+def test_failed_deferred_report_local_file_hint(tmp_path) -> None:
+    """K4: `failed_deferred_report` appends a local re-attach hint only when `entry['path']` exists on disk."""
+    existing = tmp_path / "ice_queen_A_M.png"
+    existing.write_bytes(b"png-bytes")
+    missing = tmp_path / "missing_voice.wav"
+
+    msg_existing = Message(
+        session_id="s1",
+        chatbot_id="wechat",
+        channel_id="c1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="Here is your image",
+        metadata={
+            "deferred_media": [
+                {
+                    "state": "failed",
+                    "raw_path": "img/ice_queen_A_M.png",
+                    "path": str(existing),
+                    "error": "附件上传失败",
+                }
+            ]
+        },
+    )
+    report_existing = failed_deferred_report([msg_existing])
+    assert (
+        "img/ice_queen_A_M.png — 附件上传失败 "
+        "(file exists locally; re-attach with [file: img/ice_queen_A_M.png] instead of regenerating)"
+    ) in report_existing
+
+    msg_missing = Message(
+        session_id="s1",
+        chatbot_id="wechat",
+        channel_id="c1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="Here is your voice",
+        metadata={
+            "deferred_media": [
+                {
+                    "state": "failed",
+                    "raw_path": "voice/missing_voice.wav",
+                    "path": str(missing),
+                    "error": "RemoteDisconnected",
+                }
+            ]
+        },
+    )
+    report_missing = failed_deferred_report([msg_missing])
+    assert "voice/missing_voice.wav — RemoteDisconnected" in report_missing
+    assert "file exists locally" not in report_missing

@@ -13,6 +13,7 @@ import os
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 from typing import Any
 
@@ -88,6 +89,101 @@ def _engine_version() -> str:
         return "0.0.0"
 
 
+@dataclass
+class _ThrottleBucket:
+    """Per-(event_type, kind) throttle window state for `_ThrottledLog`."""
+
+    window_start: float
+    emitted: int = 0
+    suppressed: int = 0
+    timer: asyncio.TimerHandle | None = None
+
+
+class _ThrottledLog:
+    """Rate-limit repetitive WARNING logs per `(event_type, kind)` with suppressed-count summaries."""
+
+    def __init__(
+        self,
+        *,
+        window: float = 10.0,
+        burst: int = 3,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        """Initialize throttle parameters.
+
+        Args:
+            window: Window length in seconds.
+            burst: Maximum verbatim warnings emitted per key within a single window.
+            clock: Injectable monotonic clock for deterministic tests.
+        """
+        self._window = float(window)
+        self._burst = max(1, int(burst))
+        self._clock = clock
+        self._buckets: dict[tuple[str, str], _ThrottleBucket] = {}
+
+    def _emit_summary(self, key: tuple[str, str], bucket: _ThrottleBucket) -> None:
+        if bucket.timer is not None:
+            bucket.timer.cancel()
+            bucket.timer = None
+        if bucket.suppressed > 0:
+            event_type, kind = key
+            logger.warning(
+                "... suppressed %d more '%s' %s in the last %.1fs",
+                bucket.suppressed,
+                event_type,
+                kind,
+                self._window,
+            )
+            bucket.suppressed = 0
+
+    def _on_window_end(self, key: tuple[str, str]) -> None:
+        bucket = self._buckets.get(key)
+        if bucket is None:
+            return
+        bucket.timer = None
+        if bucket.suppressed > 0:
+            self._emit_summary(key, bucket)
+        self._buckets.pop(key, None)
+
+    def warning(self, event_type: str, kind: str, message: str) -> None:
+        """Emit `message` as WARNING up to `burst` times per `window`, summarizing suppressed repeats."""
+        now = self._clock()
+        key = (event_type, kind)
+        bucket = self._buckets.get(key)
+        if bucket is not None and (now - bucket.window_start) >= self._window:
+            self._emit_summary(key, bucket)
+            bucket = None
+        if bucket is None:
+            bucket = _ThrottleBucket(window_start=now)
+            self._buckets[key] = bucket
+
+        if bucket.emitted < self._burst:
+            logger.warning(message)
+            bucket.emitted += 1
+            return
+
+        bucket.suppressed += 1
+        if bucket.timer is None:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                delay = max(0.0, self._window - (now - bucket.window_start))
+                bucket.timer = loop.call_later(delay, self._on_window_end, key)
+
+    def flush(self, *, force: bool = False) -> None:
+        """Flush expired throttle buckets (or all buckets when `force=True`)."""
+        now = self._clock()
+        for key in list(self._buckets):
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                continue
+            if force or (now - bucket.window_start) >= self._window:
+                self._emit_summary(key, bucket)
+                self._buckets.pop(key, None)
+
+
 class AppChatbot(Chatbot):
     """Channel adapter serving app clients through an outbound relay link."""
 
@@ -146,6 +242,7 @@ class AppChatbot(Chatbot):
         self._tasks: set[asyncio.Task[Any]] = set()
         self._last_inbound_id: str | None = None
         self._stopping = False
+        self._throttled_log = _ThrottledLog(window=10.0, burst=3)
         self._handlers = self._build_handlers()
 
         if self.link is None and app_config.relay_url:
@@ -347,6 +444,7 @@ class AppChatbot(Chatbot):
             except Exception as e:
                 logger.debug(f"Relay link stop failed: {e}")
         self.requests.cancel_prewarm()
+        self._throttled_log.flush(force=True)
         for task in list(self._tasks):
             task.cancel()
         Chatbot.stop(self)
@@ -509,11 +607,19 @@ class AppChatbot(Chatbot):
         except TimeoutError as e:
             # Expected under relay / engine stalls: log one line (no traceback rendering on the event loop). Only
             # existing wire error codes are used (relay / clients validate them).
-            logger.warning(f"App request '{event_type}' timed out: {str(e) or 'no reply'}")
+            self._throttled_log.warning(
+                event_type,
+                "timeouts",
+                f"App request '{event_type}' timed out: {str(e) or 'no reply'}",
+            )
             await self.send_raw(make_error("INTERNAL", "request timed out", reply_to=req_id, device_id=device_id))
             return
         except ConnectionError as e:
-            logger.warning(f"App request '{event_type}' failed, relay link unavailable: {str(e) or type(e).__name__}")
+            self._throttled_log.warning(
+                event_type,
+                "connection errors",
+                f"App request '{event_type}' failed, relay link unavailable: {str(e) or type(e).__name__}",
+            )
             await self.send_raw(
                 make_error("ENGINE_OFFLINE", "relay link is not connected", reply_to=req_id, device_id=device_id)
             )

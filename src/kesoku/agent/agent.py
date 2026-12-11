@@ -7,7 +7,7 @@ anti-stall mechanisms.
 
 import asyncio
 import os
-from typing import Any
+from typing import Any, Literal
 
 from kesoku.agent.llm import BaseLLM
 from kesoku.agent.memory_consolidator import MemoryConsolidator
@@ -50,6 +50,8 @@ class SessionWorker:
         self.gateway = gateway
         self.context = context or getattr(gateway, "context", KesokuContext())
         self.queue: asyncio.Queue[Message] = asyncio.Queue()
+        self._enqueued = asyncio.Event()
+        self._compaction_pending: Literal["failed", "deferred"] | None = None
         self._running = False
         self.task: asyncio.Task[None] | None = None
         self._processing_turn = False
@@ -112,6 +114,18 @@ class SessionWorker:
             msg: The user Message.
         """
         await self.queue.put(msg)
+        self._enqueued.set()
+
+    async def wait_for_enqueue(self) -> None:
+        """Wait until at least one message is queued in this worker.
+
+        Clears the wakeup event before checking `queue.empty()` so a concurrent
+        `enqueue()` cannot slip between the emptiness check and `wait()`.
+        """
+        self._enqueued.clear()
+        if not self.queue.empty():
+            return
+        await self._enqueued.wait()
 
     async def stop(self, grace_period: float = 5.0, immediate: bool = False) -> None:
         """Stop the worker loop gracefully, waiting up to grace_period seconds for the current turn.

@@ -241,6 +241,17 @@ class AgentConfig(BaseModel):
         default=24000,
         description="Once triggered, compress the oldest turns until the estimated prompt is below this",
     )
+    context_hard_watermark: int = Field(
+        default=0,
+        description=(
+            "Hard ceiling for deferred pre-turn compaction; 0 defaults to int(context_high_watermark * 1.25)"
+        ),
+    )
+    pre_turn_compaction_timeout_seconds: float = Field(
+        default=45.0,
+        gt=0,
+        description="Maximum seconds allowed for fallback pre-turn compaction before proceeding uncompacted",
+    )
     protect_tail_min_tokens: int = Field(
         default=12000,
         description="Minimum estimated tokens of the most recent uncompressed turns kept verbatim",
@@ -546,6 +557,13 @@ class AgentConfig(BaseModel):
             )
         return self
 
+    @property
+    def effective_context_hard_watermark(self) -> int:
+        """Return effective hard watermark, defaulting to int(context_high_watermark * 1.25) when unset (0)."""
+        if self.context_hard_watermark > 0:
+            return self.context_hard_watermark
+        return int(self.context_high_watermark * 1.25)
+
     @model_validator(mode="after")
     def _validate_watermarks(self) -> "AgentConfig":
         """Reject watermark settings that would make compaction thrash every turn."""
@@ -559,6 +577,16 @@ class AgentConfig(BaseModel):
                 f"protect_tail_min_tokens ({self.protect_tail_min_tokens}) must be < "
                 f"context_low_watermark ({self.context_low_watermark}); otherwise the protected tail alone "
                 "keeps the prompt above the low watermark and compaction runs every turn"
+            )
+        if self.context_hard_watermark < 0:
+            raise ValueError(
+                f"context_hard_watermark ({self.context_hard_watermark}) must be >= 0 "
+                "(0 defaults to int(context_high_watermark * 1.25))"
+            )
+        if self.context_hard_watermark > 0 and self.context_hard_watermark <= self.context_high_watermark:
+            raise ValueError(
+                f"context_hard_watermark ({self.context_hard_watermark}) must be > "
+                f"context_high_watermark ({self.context_high_watermark})"
             )
         return self
 
@@ -632,6 +660,13 @@ class GeminiConfig(BaseModel):
     request_timeout_seconds: float = Field(
         default=300.0,
         description="Timeout in seconds for Gemini API requests and streaming idle chunks",
+    )
+    stream_first_chunk_timeout_seconds: float = Field(
+        default=90.0,
+        description=(
+            "Timeout in seconds for the first chunk of a Gemini streaming response "
+            "(used when thought streaming is enabled or thinking is disabled)"
+        ),
     )
 
     @model_validator(mode="after")

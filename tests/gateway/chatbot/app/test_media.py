@@ -286,3 +286,74 @@ async def test_upload_cache_scope_and_ttl(tmp_path) -> None:
     relay.objects.clear()  # objects vanished from storage -> re-sign fails -> fresh upload replaces the entry
     r4 = await mgr.upload_file(str(f), purpose="message", session_id="s3", cache_scope="hydrate", cache_ttl=60)
     assert relay.puts == 4 and r4["object"] in relay.objects
+
+
+async def test_upload_file_and_sign_forward_request_timeout(tmp_path) -> None:
+    """K2: `upload_file` and `sign` forward `request_timeout` to relay RPCs and default to `None`."""
+    recorded: list[tuple[str, float | None]] = []
+
+    class RecordingRelay:
+        connected = True
+
+        def __init__(self) -> None:
+            self.seq = 0
+
+        async def request(self, envelope: dict[str, Any], timeout: float | None = None) -> dict[str, Any]:
+            recorded.append((str(envelope["type"]), timeout))
+            if envelope["type"] == "media.sign":
+                obj = envelope["payload"]["object"]
+                return {"type": "media.signed", "payload": {"object": obj, "url": f"https://s.invalid/{obj}"}}
+            if envelope["type"] == "media.upload.ticket":
+                self.seq += 1
+                obj = f"media/large/{self.seq}"
+                return {
+                    "type": "media.upload.ticket.ok",
+                    "payload": {
+                        "object": obj,
+                        "put_url": f"https://put.invalid/{obj}",
+                        "max_bytes": 10 * 1024 * 1024,
+                    },
+                }
+            raise AssertionError(f"unexpected envelope {envelope['type']}")
+
+        async def request_binary(self, frame: bytes, request_id: str, timeout: float | None = None) -> dict[str, Any]:
+            _ = (frame, request_id)
+            recorded.append(("media.put", timeout))
+            self.seq += 1
+            obj = f"media/small/{self.seq}"
+            return {"type": "media.put.ok", "payload": {"object": obj, "url": f"https://s.invalid/{obj}"}}
+
+    async def fake_put(_url: str, _data: bytes, _mime: str, _headers: dict[str, str] | None = None) -> None:
+        return None
+
+    relay = RecordingRelay()
+    mgr = MediaManager(lambda: relay, http_put=fake_put)
+
+    small = tmp_path / "small.png"
+    small.write_bytes(b"small-bytes")
+    # Default upload path passes timeout=None.
+    await mgr.upload_file(str(small), purpose="asset")
+    assert recorded[-1] == ("media.put", None)
+
+    # Cached re-sign forwards explicit request_timeout.
+    await mgr.upload_file(str(small), purpose="asset", request_timeout=25.0)
+    assert recorded[-1] == ("media.sign", 25.0)
+
+    # Direct sign forwards request_timeout (and defaults to None).
+    await mgr.sign("media/small/1")
+    assert recorded[-1] == ("media.sign", None)
+    await mgr.sign("media/small/1", request_timeout=12.5)
+    assert recorded[-1] == ("media.sign", 12.5)
+
+    # Fresh small upload with explicit request_timeout.
+    small2 = tmp_path / "small2.png"
+    small2.write_bytes(b"small-bytes-2")
+    await mgr.upload_file(str(small2), purpose="asset", request_timeout=18.0)
+    assert recorded[-1] == ("media.put", 18.0)
+
+    # Large file upload forwards request_timeout to ticket RPC and follow-up sign RPC.
+    large = tmp_path / "large.bin"
+    large.write_bytes(b"x" * (media_mod.BINARY_UPLOAD_MAX_BYTES + 128))
+    recorded.clear()
+    await mgr.upload_file(str(large), purpose="asset", request_timeout=22.0)
+    assert recorded == [("media.upload.ticket", 22.0), ("media.sign", 22.0)]
