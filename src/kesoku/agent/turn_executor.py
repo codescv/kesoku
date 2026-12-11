@@ -1728,10 +1728,7 @@ class TurnExecutor:
                         )
                     )
                     wait_fn = getattr(worker, "wait_for_enqueue", None)
-                    has_wait = callable(wait_fn) and (
-                        inspect.iscoroutinefunction(wait_fn)
-                        or inspect.iscoroutinefunction(getattr(wait_fn, "side_effect", None))
-                    )
+                    has_wait = callable(wait_fn) and inspect.iscoroutinefunction(wait_fn)
                     wake_task: asyncio.Task[None] | None = asyncio.create_task(wait_fn()) if has_wait else None
                     try:
                         if wake_task is not None:

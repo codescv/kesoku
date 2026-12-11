@@ -4819,3 +4819,45 @@ async def test_throttled_log_suppresses_timeout_burst(
     assert any("suppressed 97" in m and "media.hydrate" in m for m in warns), warns
 
 
+async def test_media_hydrate_multi_rpc_attempt_capped_by_total_budget(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """K2: an attempt running 2 sequential RPCs (each < request_timeout) is still cut off within the total budget."""
+    bot = env["bot"]
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    f = staging / "multi_rpc.png"
+    f.write_bytes(b"\x89PNG multi")
+
+    monkeypatch.setattr(commands_mod, "HYDRATE_TOTAL_BUDGET_SECONDS", 0.25)
+    monkeypatch.setattr(commands_mod, "HYDRATE_ATTEMPT_TIMEOUT_SECONDS", 0.12)
+    monkeypatch.setattr(commands_mod, "HYDRATE_MIN_RETRY_REMAINING_SECONDS", 0.03)
+
+    attempts = 0
+    second_rpc_completed = 0
+
+    async def _two_sequential_rpcs(path: str, *, request_timeout: float | None = None, **kwargs: Any) -> dict[str, Any]:
+        nonlocal attempts, second_rpc_completed
+        _ = (path, kwargs)
+        attempts += 1
+        per_rpc = float(request_timeout or 0.12) * 0.85
+        # RPC 1 (e.g. media.upload.ticket or cached sign) finishes just under request_timeout.
+        await asyncio.sleep(per_rpc)
+        # RPC 2 (e.g. follow-up sign or fallback media.put) would exceed attempt_timeout if not capped.
+        await asyncio.sleep(per_rpc)
+        second_rpc_completed += 1
+        return {"object": "media/message/late", "url": "https://store.invalid/late", "mime": "image/png", "bytes": 10}
+
+    monkeypatch.setattr(bot.media, "upload_file", _two_sequential_rpcs)
+
+    t0 = time.monotonic()
+    reply = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "multi_rpc.png"})
+    elapsed = time.monotonic() - t0
+
+    assert reply["type"] == "error" and reply["payload"]["code"] == "INTERNAL"
+    assert attempts == 2
+    assert second_rpc_completed == 0
+    assert elapsed < 0.34, f"multi-RPC hydrate exceeded bounded budget: {elapsed:.3f}s"
+
+

@@ -2048,14 +2048,15 @@ class RequestHandlers:
                     raise TimeoutError("media.hydrate upload budget exhausted")
                 attempt_timeout = min(HYDRATE_ATTEMPT_TIMEOUT_SECONDS, remaining)
                 try:
-                    return await self.app.media.upload_file(
-                        path,
-                        purpose="message" if session_id else "asset",
-                        session_id=session_id,
-                        cache_scope=HYDRATE_CACHE_SCOPE,
-                        cache_ttl=HYDRATE_UPLOAD_CACHE_TTL_SECONDS,
-                        request_timeout=attempt_timeout,
-                    )
+                    async with asyncio.timeout(attempt_timeout):
+                        return await self.app.media.upload_file(
+                            path,
+                            purpose="message" if session_id else "asset",
+                            session_id=session_id,
+                            cache_scope=HYDRATE_CACHE_SCOPE,
+                            cache_ttl=HYDRATE_UPLOAD_CACHE_TTL_SECONDS,
+                            request_timeout=attempt_timeout,
+                        )
                 except TimeoutError:
                     remaining_after = deadline - self._clock()
                     if attempt + 1 >= max_attempts or remaining_after < HYDRATE_MIN_RETRY_REMAINING_SECONDS:

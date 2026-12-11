@@ -4160,8 +4160,7 @@ async def test_deferred_compaction_triggers_at_hard_watermark_with_timeout(temp_
         timestamp=time.time(),
     )
     await gw.post(msg)
-    # Keep another message queued so post-turn compaction does not overwrite the `"failed"` status set by timeout.
-    # Actually capture `_set_compaction_pending` transitions so we assert `"failed"` directly.
+    # Record `_set_compaction_pending` transitions so we assert `"failed"` right after the pre-turn timeout.
     transitions: list[Any] = []
     orig_set = TurnExecutor._set_compaction_pending
 
