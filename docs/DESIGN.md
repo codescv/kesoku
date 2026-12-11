@@ -245,6 +245,17 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
 5. **Quiet lexical prefetch `BUSY` (`gateway/chatbot/app/commands.py`)**: Prefetch concurrency-cap rejections set
    `ProtocolError(..., quiet=True)` so expected backpressure logs at `INFO`.
 
+### 2.9 WeChat HD Image Threshold & UI Multiselect Prompt Hygiene (v0.3.38)
+
+1. **Higher WeChat automatic image compression threshold (`gateway/chatbot/wechat/adapter.py`)**:
+   `WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES` is raised from `1 MiB` to `5 MiB` so high-resolution/print-ready
+   images up to `5 MiB` upload lossless without JPEG downscaling, while `> 5 MiB` files auto-compress within
+   the `5 MiB` ceiling and CDN-500 retry attempts (`force_compress=True` from attempt 3) retain the `1 MiB`
+   JPEG recompression fallback.
+2. **Game-agnostic `ui` `multiselect` & anti-repetition guidance (`agent/prompt.py`)**:
+   `OUTPUT_FORMATTING_INSTRUCTIONS` instructs models to always set an explicit `max` and organize `multiselect`
+   categories via `group`/`mutex_group`, and not to repeat ignored options across consecutive turns.
+
 ---
 
 ## 3. Evaluation Benchmark & Headless Testing (`src/kesoku/testing/`, `benchmarks/kesoku_bench/`)

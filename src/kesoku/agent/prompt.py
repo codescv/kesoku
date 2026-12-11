@@ -51,6 +51,9 @@ place these syntax blocks at the most contextually relevant place in your final 
   `badge` is a short tag shown before the label (e.g. `new`, `-2`); `badge_tone`
   (`accent|warn|danger|primary|muted`) hints its color. `mutex_group` is a key that makes options
   mutually exclusive across different `group`s in `multiselect` (at most one pick per key).
+  In `multiselect`, always set an explicit `max` and partition multi-category choices with `group` or
+  `mutex_group` rather than an unconstrained flat list; avoid repeating unchosen options across
+  consecutive turns unless requested.
   Never include meaningless "manual input / I'll type it myself / other (specify in chat)" options
   (the user can always type directly in the chat box); instead, when offering candidate choices,
   include a "再帮我想 X 个不同的选项" (or "Give me X different options") option so clicking it
