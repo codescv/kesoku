@@ -960,3 +960,68 @@ async def test_lexical_prefetch_busy_is_quiet_while_interactive_busy_warns(
     release.set()
     await asyncio.gather(p1, p2, t3, t4)
 
+
+async def test_lexical_queued_inflight_entry_busy_quiet_for_prefetch_only(
+    lex_env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """K6a: `_execute_inflight_entry` BUSY via shared future is quiet for prefetch and warns for interactive."""
+    import logging
+
+    from kesoku.gateway.chatbot.app.commands import _InflightLexical
+    from kesoku.gateway.chatbot.app.protocol import ProtocolError
+
+    sid = await _create_session(lex_env)
+    bot = lex_env["bot"]
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.adapter"), "propagate", True)
+
+    llm = _StubLexLLM(lambda _p: asyncio.sleep(0, result="[]"))
+    monkeypatch.setattr(lex_env["ctx"], "get_llm", lambda *a, **k: llm)
+
+    # 1. Queued prefetch entry rejected inside `_execute_inflight_entry` -> waiter gets quiet BUSY (INFO, 0 WARNINGs).
+    model_key = llm.model_name
+    pref_key = (model_key, "テスト己")
+    loop = asyncio.get_running_loop()
+    pref_entry = _InflightLexical(future=loop.create_future(), prefetch=True, queued=True)
+    bot.requests._sentence_inflight[pref_key] = pref_entry
+    bot.requests._lexical_active_calls = LEXICAL_PREFETCH_CAP
+
+    waiter_pref = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト己", "prefetch": True})
+    )
+    await asyncio.sleep(0.02)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="kesoku.gateway.chatbot.app.adapter"):
+        with pytest.raises(ProtocolError) as pref_exc:
+            await bot.requests._execute_inflight_entry(
+                pref_key, pref_entry, "テスト己", "", llm=llm, is_prefetch=True
+            )
+        pref_res = await waiter_pref
+
+    assert pref_exc.value.code == "BUSY" and pref_exc.value.quiet is True
+    assert pref_res["type"] == "error" and pref_res["payload"]["code"] == "BUSY"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(r.levelno == logging.INFO and "BUSY" in r.getMessage() for r in caplog.records)
+
+    # 2. Queued interactive entry rejected inside `_execute_inflight_entry` -> waiter gets non-quiet BUSY (WARNING).
+    inter_key = (model_key, "テスト庚")
+    inter_entry = _InflightLexical(future=loop.create_future(), prefetch=False, queued=True)
+    bot.requests._sentence_inflight[inter_key] = inter_entry
+    bot.requests._lexical_active_calls = LEXICAL_MAX_CONCURRENT
+
+    waiter_inter = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト庚", "token": "テスト"})
+    )
+    await asyncio.sleep(0.02)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="kesoku.gateway.chatbot.app.adapter"):
+        with pytest.raises(ProtocolError) as inter_exc:
+            await bot.requests._execute_inflight_entry(
+                inter_key, inter_entry, "テスト庚", "テスト", llm=llm, is_prefetch=False
+            )
+        inter_res = await waiter_inter
+
+    bot.requests._lexical_active_calls = 0
+    assert inter_exc.value.code == "BUSY" and inter_exc.value.quiet is False
+    assert inter_res["type"] == "error" and inter_res["payload"]["code"] == "BUSY"
+    assert any(r.levelno == logging.WARNING and "BUSY" in r.getMessage() for r in caplog.records)
+
