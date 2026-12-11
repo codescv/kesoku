@@ -1345,23 +1345,37 @@ You are interacting with the user via WeChat (Weixin).
         context_token = self._token_store.get(self._account_id, channel_id)
         logger.info("WeChat: Starting file transmission for %s to channel %s...", Path(file_path).name, channel_id)
 
-        max_attempts = 4  # 1 original attempt + 3 retries
+        retry_delays = (2, 5, 10)
+        max_attempts = len(retry_delays) + 1  # 1 original attempt + 3 retries
+        is_image = (mimetypes.guess_type(file_path)[0] or "").startswith("image/")
         attempt = 0
         while attempt < max_attempts:
             attempt += 1
+            force_compress = is_image and attempt >= 3
             if attempt > 1:
-                logger.info(
-                    "WeChat: Retrying file transmission for %s [Attempt %d/%d]...",
-                    Path(file_path).name,
-                    attempt,
-                    max_attempts,
-                )
+                if force_compress:
+                    logger.info(
+                        "WeChat: Retrying file transmission for %s [Attempt %d/%d, recompressed]...",
+                        Path(file_path).name,
+                        attempt,
+                        max_attempts,
+                    )
+                else:
+                    logger.info(
+                        "WeChat: Retrying file transmission for %s [Attempt %d/%d]...",
+                        Path(file_path).name,
+                        attempt,
+                        max_attempts,
+                    )
             try:
-                await self._send_file(
-                    chat_id=channel_id,
-                    path=file_path,
-                    context_token=context_token,
-                )
+                send_kwargs: dict[str, Any] = {
+                    "chat_id": channel_id,
+                    "path": file_path,
+                    "context_token": context_token,
+                }
+                if force_compress:
+                    send_kwargs["force_compress"] = True
+                await self._send_file(**send_kwargs)
                 logger.info(
                     "WeChat: File transmission completed successfully for %s to channel %s on attempt %d/%d.",
                     Path(file_path).name,
@@ -1373,13 +1387,15 @@ You are interacting with the user via WeChat (Weixin).
             except Exception as e:
                 err_msg = "timeout" if isinstance(e, asyncio.TimeoutError) else str(e)
                 if attempt < max_attempts:
+                    delay = retry_delays[attempt - 1]
                     logger.warning(
-                        "WeChat: File transmission failed on attempt %d/%d due to %s. Retrying in 2 seconds...",
+                        "WeChat: File transmission failed on attempt %d/%d due to %s. Retrying in %d seconds...",
                         attempt,
                         max_attempts,
                         err_msg,
+                        delay,
                     )
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(delay)
                 else:
                     logger.error(
                         "WeChat: File transmission failed completely for %s to channel %s after %d attempts: %s",
@@ -1463,16 +1479,20 @@ You are interacting with the user via WeChat (Weixin).
         path: str,
         context_token: str | None,
         playtime_sec: int | None = None,
+        *,
+        force_compress: bool = False,
     ) -> str:
+        """Encrypt and upload a local file to WeChat CDN, then send the media message."""
         plaintext = await async_read_bytes(path)
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
 
-        # Compress outbound images if they are too large to prevent CDN upload 500 errors
-        if mime.startswith("image/") and len(plaintext) > 1024 * 1024:
+        # Compress outbound images when oversized or when forced on later CDN retry attempts
+        if mime.startswith("image/") and (force_compress or len(plaintext) > 1024 * 1024):
             logger.info(
-                "WeChat: Outbound image %s is large (%d bytes), compressing...",
+                "WeChat: Outbound image %s (%d bytes, %s), compressing...",
                 Path(path).name,
                 len(plaintext),
+                "recompressed" if force_compress else "large",
             )
             plaintext = _compress_image(plaintext)
             mime = "image/jpeg"

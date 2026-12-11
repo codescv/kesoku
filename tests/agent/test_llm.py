@@ -3206,3 +3206,100 @@ async def test_gemini_stream_zero_chunk_429_retries_once_with_backoff(
     assert calls_3 == 1
 
 
+@pytest.mark.asyncio
+async def test_gemini_stream_first_chunk_timeout_and_include_thoughts_guard(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """K3: first-chunk timeout retries fast on silent first chunk, spares later gaps, and respects include_thoughts."""
+    monkeypatch.setattr(logging.getLogger("kesoku.agent.llm"), "propagate", True)
+
+    # 1. First chunk slower than `stream_first_chunk_timeout_seconds` (0.05s) but < `request_timeout_seconds` (1.0s):
+    #    triggers retry with warning naming 0.05s and succeeds on attempt 2.
+    cfg_thoughts = GeminiConfig(
+        stream=True,
+        thinking_level="high",
+        request_timeout_seconds=1.0,
+        stream_first_chunk_timeout_seconds=0.05,
+    )
+    calls_1 = 0
+
+    def _slow_first_then_ok(**_: Any) -> Any:
+        nonlocal calls_1
+        calls_1 += 1
+        if calls_1 == 1:
+            time.sleep(0.25)
+            yield _gemini_chunk([types.Part.from_text(text="TOO_LATE")])
+            return
+        yield _gemini_chunk([types.Part.from_text(text="Fast retry!")], finish=types.FinishReason.STOP)
+
+    mock_c1 = MagicMock()
+    mock_c1.models.generate_content_stream.side_effect = _slow_first_then_ok
+    with (
+        caplog.at_level(logging.WARNING, logger="kesoku.agent.llm"),
+        patch("google.genai.Client", return_value=mock_c1),
+    ):
+        res1 = await GeminiLLM(cfg_thoughts, include_thoughts=True).generate(prompt="Hi", stream=True)
+    assert res1.content == "Fast retry!"
+    assert calls_1 == 2
+    assert any("no chunk in 0.05s" in r.getMessage() for r in caplog.records if r.levelno == logging.WARNING)
+
+    # 2. First item arrives promptly, second item gap > first_chunk_timeout (0.05s) but < idle (1.0s): NO retry!
+    calls_2 = 0
+
+    def _fast_first_slow_second(**_: Any) -> Any:
+        nonlocal calls_2
+        calls_2 += 1
+        yield _gemini_chunk([types.Part.from_text(text="Part 1 ")])
+        time.sleep(0.12)
+        yield _gemini_chunk([types.Part.from_text(text="Part 2")], finish=types.FinishReason.STOP)
+
+    mock_c2 = MagicMock()
+    mock_c2.models.generate_content_stream.side_effect = _fast_first_slow_second
+    with patch("google.genai.Client", return_value=mock_c2):
+        res2 = await GeminiLLM(cfg_thoughts, include_thoughts=True).generate(prompt="Hi", stream=True)
+    assert res2.content == "Part 1 Part 2"
+    assert calls_2 == 1
+
+    # 3. `include_thoughts=False` with thinking enabled -> first_chunk_timeout is NOT applied (silent thinking safe).
+    calls_3 = 0
+
+    def _silent_thinking_delay(**_: Any) -> Any:
+        nonlocal calls_3
+        calls_3 += 1
+        time.sleep(0.12)
+        yield _gemini_chunk([types.Part.from_text(text="Silent thought answer")], finish=types.FinishReason.STOP)
+
+    mock_c3 = MagicMock()
+    mock_c3.models.generate_content_stream.side_effect = _silent_thinking_delay
+    with patch("google.genai.Client", return_value=mock_c3):
+        res3 = await GeminiLLM(cfg_thoughts, include_thoughts=False).generate(prompt="Hi", stream=True)
+    assert res3.content == "Silent thought answer"
+    assert calls_3 == 1
+
+    # 4. `include_thoughts=False` with thinking disabled (`thinking_level=None`) -> first_chunk_timeout IS applied.
+    cfg_no_think = GeminiConfig(
+        stream=True,
+        thinking_level=None,
+        request_timeout_seconds=1.0,
+        stream_first_chunk_timeout_seconds=0.05,
+    )
+    calls_4 = 0
+
+    def _no_think_slow_first(**_: Any) -> Any:
+        nonlocal calls_4
+        calls_4 += 1
+        if calls_4 == 1:
+            time.sleep(0.25)
+            yield _gemini_chunk([types.Part.from_text(text="LATE")])
+            return
+        yield _gemini_chunk([types.Part.from_text(text="Recovered no-think")], finish=types.FinishReason.STOP)
+
+    mock_c4 = MagicMock()
+    mock_c4.models.generate_content_stream.side_effect = _no_think_slow_first
+    with patch("google.genai.Client", return_value=mock_c4):
+        res4 = await GeminiLLM(cfg_no_think, include_thoughts=False).generate(prompt="Hi", stream=True)
+    assert res4.content == "Recovered no-think"
+    assert calls_4 == 2
+
+

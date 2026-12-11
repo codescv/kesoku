@@ -219,6 +219,32 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    after the LLM call returns and skips writing titles or posting `session_rename` messages if the session was deleted
    in the meantime.
 
+### 2.8 Interruptible Post-Turn Compaction, Hydrate Budgeting & Streaming Resilience (v0.3.36)
+
+1. **Interruptible post-turn compaction & atomic commits (`agent/agent.py`, `agent/turn_executor.py`, `agent/compressor.py`, `config.py`)**:
+   `SessionWorker` exposes `wait_for_enqueue()` (backed by `_enqueued`, clearing before emptiness check). Post-turn
+   compaction races `_run_auto_compaction` against `wait_for_enqueue()` via `FIRST_COMPLETED`: an arriving message
+   cancels and awaits the compaction task, skips `_manage_post_turn_explicit_cache`, and records `_compaction_pending = "deferred"`.
+   Summary and parent-node DB commits (`_commit_summary_node`, `_commit_parent_node`) are shielded with `ensure_future` +
+   `shield` + `except CancelledError: await task; raise` so cancellation never leaves in-flight writes after `_locked`
+   releases. Pre-turn fallback compaction runs only on `"failed"`, or on `"deferred"` when `estimate_prompt_total(...)`
+   reaches `context_hard_watermark` (default `int(context_high_watermark * 1.25)`), bounded by
+   `pre_turn_compaction_timeout_seconds` (default 45 s).
+2. **Bounded `media.hydrate` retries & throttled failure logs (`gateway/chatbot/app/media.py`, `commands.py`, `adapter.py`)**:
+   `MediaManager.upload_file` and `sign` forward `request_timeout` to relay RPCs. `_hydrate_upload_bounded` enforces a
+   shared 50 s total budget with 25 s per-attempt timeout and at most one retry on `TimeoutError` when ≥ 5 s remain
+   and the file still exists. `AppChatbot` rate-limits repeated `TimeoutError` and `ConnectionError` warnings per
+   `(event_type, kind)` via `_ThrottledLog(window=10s, burst=3)`.
+3. **First-chunk streaming timeout (`config.py`, `agent/llm.py`)**: `GeminiConfig.stream_first_chunk_timeout_seconds`
+   (default 90 s) tightens only the first `queue.get()` in `_drain_blocking_stream` when `include_thoughts` is enabled
+   or thinking is disabled, avoiding 300 s stalls before zero-chunk retry while keeping silent thinking runs safe.
+4. **WeChat CDN retry backoff & local-file delivery report (`gateway/chatbot/wechat/adapter.py`, `agent/history.py`)**:
+   WeChat `send_file_segment` uses `(2, 5, 10)` s backoff and forces JPEG recompression (`force_compress=True`) for
+   images starting on attempt 3. `failed_deferred_report` appends a local re-attach hint when `entry["path"]` exists on
+   disk.
+5. **Quiet lexical prefetch `BUSY` (`gateway/chatbot/app/commands.py`)**: Prefetch concurrency-cap rejections set
+   `ProtocolError(..., quiet=True)` so expected backpressure logs at `INFO`.
+
 ---
 
 ## 3. Evaluation Benchmark & Headless Testing (`src/kesoku/testing/`, `benchmarks/kesoku_bench/`)

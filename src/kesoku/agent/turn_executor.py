@@ -1,6 +1,7 @@
 """Turn execution logic for the Kesoku Agent."""
 
 import asyncio
+import contextlib
 import dataclasses
 import datetime
 import fnmatch
@@ -12,7 +13,7 @@ import time
 import traceback
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import tzlocal
 
@@ -706,7 +707,7 @@ class TurnExecutor:
         self._last_final_assistant_msg: Message | None = None
         self._turn_start_digest_task: asyncio.Task[None] | None = None
         self._has_summaries: bool | None = None
-        self._compaction_pending: bool = False
+        self._compaction_pending: Literal["failed", "deferred"] | None = None
         self._bg_compaction_tasks: set[asyncio.Task[Any]] = set()
 
     def _schedule_thought_signature_prune(self, current_msg: Message) -> None:
@@ -793,15 +794,24 @@ class TurnExecutor:
             metrics["subagent_tokens"] = self._subagent_tokens
         return metrics
 
-    def _is_compaction_pending(self, worker: "SessionWorker") -> bool:
-        """Return True if a prior turn deferred or failed post-turn compaction."""
-        return self._compaction_pending or (getattr(worker, "_compaction_pending", False) is True)
+    def _get_compaction_pending(self, worker: "SessionWorker") -> Literal["failed", "deferred"] | None:
+        """Return the pending compaction reason ('failed' or 'deferred'), or None."""
+        if self._compaction_pending in ("failed", "deferred"):
+            return self._compaction_pending
+        worker_val = getattr(worker, "_compaction_pending", None)
+        if worker_val in ("failed", "deferred"):
+            return worker_val
+        return None
 
-    def _set_compaction_pending(self, worker: "SessionWorker", pending: bool) -> None:
-        """Persist the compaction safety-net flag on both this executor and the session worker."""
-        self._compaction_pending = pending
+    def _set_compaction_pending(
+        self,
+        worker: "SessionWorker",
+        reason: Literal["failed", "deferred"] | None,
+    ) -> None:
+        """Persist the compaction safety-net reason on both this executor and the session worker."""
+        self._compaction_pending = reason
         try:
-            worker._compaction_pending = pending  # type: ignore[attr-defined]
+            worker._compaction_pending = reason  # type: ignore[attr-defined]
         except Exception:
             pass
 
@@ -1282,28 +1292,64 @@ class TurnExecutor:
                     active_only=True,
                 )
 
-                # Safety net: only run pre-turn compaction if a previous turn skipped/failed post-turn compaction.
-                if self._is_compaction_pending(worker):
-                    self._set_compaction_pending(worker, False)
-                    compacted_pre = await self._run_auto_compaction(
-                        history=raw_history,
-                        system_prompt=system_prompt,
-                        tools_list=tools_list,
-                        llm=llm,
-                        cfg=cfg,
-                        staging_dir=session_staging_dir,
-                        fictional_clock=clock_policy == CLOCK_POLICY_FICTIONAL,
-                    )
-                    if compacted_pre:
-                        raw_history = await build_history(
-                            gateway=self.gateway,
+                # Safety net: run pre-turn compaction only when a previous post-turn compaction failed,
+                # or was deferred and the estimated prompt has reached the hard watermark.
+                pending_reason = self._get_compaction_pending(worker)
+                if pending_reason is not None:
+                    self._set_compaction_pending(worker, None)
+                    should_compact_pre = pending_reason == "failed"
+                    if pending_reason == "deferred":
+                        compressor = HistoryCompressor(self.context.db)
+                        est_total = await compressor.estimate_prompt_total(
                             session_id=self.session_id,
-                            heal_orphans=False,
-                            active_only=True,
+                            history=raw_history,
+                            config=cfg,
+                            overhead_tokens=estimate_fixed_prompt_overhead(system_prompt, tools_list),
+                            fictional_clock=clock_policy == CLOCK_POLICY_FICTIONAL,
                         )
-                        logger.info("Pre-turn fallback compaction occurred. Clearing obsolete explicit caches...")
-                        async with _get_session_cache_lock(self.session_id):
-                            await _clear_worker_explicit_caches(worker, fallback_llm=llm)
+                        should_compact_pre = est_total >= cfg.agent.effective_context_hard_watermark
+                    if should_compact_pre:
+                        compacted_pre = False
+                        pre_timeout = float(cfg.agent.pre_turn_compaction_timeout_seconds)
+                        try:
+                            compacted_pre = await asyncio.wait_for(
+                                self._run_auto_compaction(
+                                    history=raw_history,
+                                    system_prompt=system_prompt,
+                                    tools_list=tools_list,
+                                    llm=llm,
+                                    cfg=cfg,
+                                    staging_dir=session_staging_dir,
+                                    fictional_clock=clock_policy == CLOCK_POLICY_FICTIONAL,
+                                ),
+                                timeout=pre_timeout,
+                            )
+                        except TimeoutError:
+                            logger.warning(
+                                "Pre-turn fallback compaction timed out after %.1fs for session %s; "
+                                "continuing with uncompacted history.",
+                                pre_timeout,
+                                self.session_id,
+                            )
+                            self._set_compaction_pending(worker, "failed")
+                        except Exception as pre_err:
+                            logger.warning(
+                                "Pre-turn fallback compaction failed for session %s: %s; "
+                                "continuing with uncompacted history.",
+                                self.session_id,
+                                pre_err,
+                            )
+                            self._set_compaction_pending(worker, "failed")
+                        if compacted_pre:
+                            raw_history = await build_history(
+                                gateway=self.gateway,
+                                session_id=self.session_id,
+                                heal_orphans=False,
+                                active_only=True,
+                            )
+                            logger.info("Pre-turn fallback compaction occurred. Clearing obsolete explicit caches...")
+                            async with _get_session_cache_lock(self.session_id):
+                                await _clear_worker_explicit_caches(worker, fallback_llm=llm)
 
                 last_raw_history = raw_history
                 last_system_prompt = system_prompt
@@ -1662,14 +1708,16 @@ class TurnExecutor:
                         f"Skipping post-turn compaction and cache management for session {self.session_id} "
                         "due to queued message; deferring to next turn."
                     )
-                    self._set_compaction_pending(worker, True)
+                    self._set_compaction_pending(worker, "deferred")
                 else:
                     compacted_post = False
+                    interrupted_post = False
                     # Re-read the clock policy after the turn: a tool may have switched the session's mode during
                     # this turn (e.g. a fictional game started), and the next turn renders with the new policy.
                     post_clock_policy = await self._read_clock_policy(session_staging_dir)
-                    try:
-                        compacted_post = await self._run_auto_compaction(
+                    comp_t0 = time.monotonic()
+                    comp_task = asyncio.create_task(
+                        self._run_auto_compaction(
                             history=last_raw_history,
                             system_prompt=last_system_prompt,
                             tools_list=last_tools_list,
@@ -1678,33 +1726,82 @@ class TurnExecutor:
                             staging_dir=session_staging_dir,
                             fictional_clock=post_clock_policy == CLOCK_POLICY_FICTIONAL,
                         )
-                    except Exception as ce:
-                        logger.warning(
-                            f"Post-turn history compaction failed for session {self.session_id}: {ce}. "
-                            "Will retry pre-turn on next message."
-                        )
-                        self._set_compaction_pending(worker, True)
-
+                    )
+                    wait_fn = getattr(worker, "wait_for_enqueue", None)
+                    has_wait = callable(wait_fn) and (
+                        inspect.iscoroutinefunction(wait_fn)
+                        or inspect.iscoroutinefunction(getattr(wait_fn, "side_effect", None))
+                    )
+                    wake_task: asyncio.Task[None] | None = asyncio.create_task(wait_fn()) if has_wait else None
                     try:
-                        await self._manage_post_turn_explicit_cache(
-                            worker=worker,
-                            llm=last_llm,
-                            cfg=cfg,
-                            current_msg=current_msg,
-                            system_prompt=last_system_prompt,
-                            tools_list=last_tools_list,
-                            session_staging_dir=session_staging_dir,
-                            compacted_post=compacted_post,
-                            used_explicit_cache_last_round=last_round_used_explicit_cache,
-                            last_context_tokens=last_context_tokens,
-                            last_cached_tokens=last_cached_tokens,
-                            last_generate_est_tokens=last_round_generate_est_tokens,
-                            clock_policy=post_clock_policy,
-                        )
-                    except Exception as cache_err:
-                        logger.warning(
-                            f"Post-turn explicit cache management failed for session {self.session_id}: {cache_err}"
-                        )
+                        if wake_task is not None:
+                            await asyncio.wait({comp_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+                            if not wake_task.done():
+                                wake_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await wake_task
+                        else:
+                            await asyncio.wait({comp_task})
+
+                        if not comp_task.done():
+                            comp_task.cancel()
+                            try:
+                                await comp_task
+                            except asyncio.CancelledError:
+                                pass
+                            except Exception as ce:
+                                logger.warning(
+                                    f"Post-turn history compaction failed during cancellation for session "
+                                    f"{self.session_id}: {ce}"
+                                )
+                            logger.info(
+                                "Post-turn compaction interrupted after %.1fs by a queued message; deferring",
+                                time.monotonic() - comp_t0,
+                            )
+                            self._set_compaction_pending(worker, "deferred")
+                            interrupted_post = True
+                        else:
+                            try:
+                                compacted_post = comp_task.result()
+                            except Exception as ce:
+                                logger.warning(
+                                    f"Post-turn history compaction failed for session {self.session_id}: {ce}. "
+                                    "Will retry pre-turn on next message."
+                                )
+                                self._set_compaction_pending(worker, "failed")
+                    except asyncio.CancelledError:
+                        if wake_task is not None and not wake_task.done():
+                            wake_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await wake_task
+                        if not comp_task.done():
+                            comp_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, Exception):
+                                await comp_task
+                        raise
+
+                    if not interrupted_post:
+                        try:
+                            await self._manage_post_turn_explicit_cache(
+                                worker=worker,
+                                llm=last_llm,
+                                cfg=cfg,
+                                current_msg=current_msg,
+                                system_prompt=last_system_prompt,
+                                tools_list=last_tools_list,
+                                session_staging_dir=session_staging_dir,
+                                compacted_post=compacted_post,
+                                used_explicit_cache_last_round=last_round_used_explicit_cache,
+                                last_context_tokens=last_context_tokens,
+                                last_cached_tokens=last_cached_tokens,
+                                last_generate_est_tokens=last_round_generate_est_tokens,
+                                clock_policy=post_clock_policy,
+                            )
+                        except Exception as cache_err:
+                            logger.warning(
+                                f"Post-turn explicit cache management failed for session "
+                                f"{self.session_id}: {cache_err}"
+                            )
         except asyncio.CancelledError:
             await self._cancel_inline_media()
             if active_publisher is not None:

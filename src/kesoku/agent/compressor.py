@@ -770,6 +770,47 @@ class HistoryCompressor:
             src += turn_tokens[i]
         return chunk_idx, src
 
+    async def estimate_prompt_total(
+        self,
+        session_id: str,
+        history: list[Message],
+        config: KesokuConfig,
+        overhead_tokens: int = 0,
+        *,
+        fictional_clock: bool = False,
+    ) -> int:
+        """Estimate total prompt tokens (fixed overhead + scaffold + uncompressed history) without LLM calls.
+
+        Args:
+            session_id: Session identifier.
+            history: Raw session history.
+            config: Kesoku configuration.
+            overhead_tokens: Estimated fixed prompt overhead (system prompt + tool schemas).
+            fictional_clock: Whether the session runs on a fictional clock.
+
+        Returns:
+            Estimated total prompt token count.
+        """
+        agent = config.agent
+        turns = self.segment_turns(history)
+        compressed = [any(m.summary_node_id is not None for m in t) for t in turns]
+        turn_tokens = [
+            0 if compressed[i] else self.estimate_prepared_turn_tokens(t)
+            for i, t in enumerate(turns)
+        ]
+        roots = await self.db.get_root_summary_nodes(session_id)
+        scaffold_tokens = sum(estimate_tokens_calibrated(self.strip_legacy_sections(n.summary)) for n in roots)
+        scaffold_tokens += estimate_tokens_calibrated(
+            self.build_recent_user_messages_block(
+                turns,
+                agent.recent_user_messages_limit,
+                agent.recent_user_messages_total_chars,
+                agent.recent_user_message_ceiling_chars,
+                fictional_clock=fictional_clock,
+            )
+        )
+        return overhead_tokens + scaffold_tokens + sum(turn_tokens)
+
     async def _compact_watermark(
         self,
         session_id: str,
@@ -926,7 +967,22 @@ class HistoryCompressor:
             parent_id=None,
             created_at=time.time(),
         )
-        # Save the summary node in DB and point the source messages at it
+        # Save the summary node in DB and point the source messages at it atomically with respect to cancellation.
+        commit_task = asyncio.ensure_future(self._commit_summary_node(session_id, node, chunk))
+        try:
+            await asyncio.shield(commit_task)
+        except asyncio.CancelledError:
+            await commit_task
+            raise
+        return node
+
+    async def _commit_summary_node(
+        self,
+        session_id: str,
+        node: SummaryNode,
+        chunk: list[list[Message]],
+    ) -> None:
+        """Persist a Level-0 summary node, link its source messages, and update in-memory references."""
         message_ids = [msg.id for t in chunk for msg in t]
         await self.db.insert_summary_node(node)
         await self.db.update_messages_summary_node(message_ids, node.id)
@@ -940,7 +996,6 @@ class HistoryCompressor:
         for t in chunk:
             for msg in t:
                 msg.summary_node_id = node.id
-        return node
 
     async def consolidate_forest(
         self,
@@ -1064,11 +1119,24 @@ class HistoryCompressor:
                     created_at=time.time(),
                 )
 
-                # Save parent summary node and link children roots to it
-                await self.db.insert_summary_node(parent_node)
-                for nd in chunk:
-                    await self.db.update_summary_node_parent(nd.id, parent_id)
+                # Save parent summary node and link children roots atomically with respect to cancellation.
+                commit_task = asyncio.ensure_future(self._commit_parent_node(parent_node, chunk))
+                try:
+                    await asyncio.shield(commit_task)
+                except asyncio.CancelledError:
+                    await commit_task
+                    raise
 
                 i += K
 
             level += 1
+
+    async def _commit_parent_node(
+        self,
+        parent_node: SummaryNode,
+        chunk: list[SummaryNode],
+    ) -> None:
+        """Persist a consolidated parent summary node and link all child roots to it."""
+        await self.db.insert_summary_node(parent_node)
+        for nd in chunk:
+            await self.db.update_summary_node_parent(nd.id, parent_node.id)

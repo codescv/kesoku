@@ -900,3 +900,63 @@ async def test_thinking_budget_zero_rejected_falls_back_to_low_then_unset(lex_en
     assert attempts[-1] == ("gemini-custom-test", None, None)
     assert len(attempts) == 4
 
+
+async def test_lexical_prefetch_busy_is_quiet_while_interactive_busy_warns(
+    lex_env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """K6: prefetch BUSY rejections log at INFO (quiet=True), while interactive BUSY logs at WARNING."""
+    import logging
+
+    sid = await _create_session(lex_env)
+    entered = 0
+    all_two = asyncio.Event()
+    all_four = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _blocked(_prompt: str) -> str:
+        nonlocal entered
+        entered += 1
+        if entered >= LEXICAL_PREFETCH_CAP:
+            all_two.set()
+        if entered >= LEXICAL_MAX_CONCURRENT:
+            all_four.set()
+        await release.wait()
+        return json.dumps([{"surface": "テスト", "reading": "てすと", "gloss_zh": "测试"}], ensure_ascii=False)
+
+    llm = _StubLexLLM(_blocked)
+    monkeypatch.setattr(lex_env["ctx"], "get_llm", lambda *a, **k: llm)
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.adapter"), "propagate", True)
+
+    p1 = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト甲", "prefetch": True})
+    )
+    p2 = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト乙", "prefetch": True})
+    )
+    await all_two.wait()
+
+    # Prefetch BUSY -> INFO only, zero WARNINGs.
+    with caplog.at_level(logging.INFO, logger="kesoku.gateway.chatbot.app.adapter"):
+        p3 = await _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト丙", "prefetch": True})
+    assert p3["type"] == "error" and p3["payload"]["code"] == "BUSY"
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(r.levelno == logging.INFO and "BUSY" in r.getMessage() for r in caplog.records)
+
+    # Interactive BUSY -> WARNING.
+    t3 = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト丙", "token": "テスト"})
+    )
+    t4 = asyncio.create_task(
+        _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト丁", "token": "テスト"})
+    )
+    await all_four.wait()
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="kesoku.gateway.chatbot.app.adapter"):
+        t5 = await _rpc(lex_env, "lexical.explain", {"session_id": sid, "text": "テスト戊", "token": "テスト"})
+    assert t5["type"] == "error" and t5["payload"]["code"] == "BUSY"
+    assert any(r.levelno == logging.WARNING and "BUSY" in r.getMessage() for r in caplog.records)
+
+    release.set()
+    await asyncio.gather(p1, p2, t3, t4)
+

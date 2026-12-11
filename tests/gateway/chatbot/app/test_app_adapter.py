@@ -4632,3 +4632,190 @@ async def test_media_hydrate_pending_sidecar_and_workspace_read_not_found_are_qu
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
 
+async def test_media_hydrate_retry_budget_and_single_flight(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """K2: hydrate enforces 50s total budget, retries TimeoutError once, and preserves single-flight."""
+    bot = env["bot"]
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+
+    # 1. Injected clock verifies 25.0s first attempt, min(25, remaining) retry attempt, <=50s total budget,
+    #    and 50 concurrent waiters share exactly 2 upload_file calls and all succeed.
+    f1 = staging / "shared_avatar.png"
+    f1.write_bytes(b"\x89PNG shared")
+    now = [1000.0]
+    bot.requests._clock = lambda: now[0]
+    seen_timeouts: list[float | None] = []
+    call_count = 0
+    gate1 = asyncio.Event()
+    attached1 = 0
+    all_attached1 = asyncio.Event()
+    orig_hydrate = bot.requests._hydrate_upload
+
+    async def _counting_hydrate_1(path: str, session_id: str | None) -> dict[str, Any]:
+        nonlocal attached1
+        task = asyncio.create_task(orig_hydrate(path, session_id))
+        attached1 += 1
+        if attached1 >= 50:
+            all_attached1.set()
+        return await task
+
+    async def _timeout_then_ok(path: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        seen_timeouts.append(kwargs.get("request_timeout"))
+        if call_count == 1:
+            await gate1.wait()
+            now[0] += 30.0  # leaves 20.0s remaining (< 25.0s attempt cap, >= 5.0s retry floor)
+            raise TimeoutError("relay stalled")
+        return {
+            "object": "media/message/ok1",
+            "url": "https://store.invalid/ok1",
+            "expires_at": 9999999999,
+            "mime": "image/png",
+            "bytes": 11,
+        }
+
+    monkeypatch.setattr(bot.media, "upload_file", _timeout_then_ok)
+    monkeypatch.setattr(bot.requests, "_hydrate_upload", _counting_hydrate_1)
+    tasks1 = [
+        asyncio.create_task(rpc(env, "media.hydrate", {"session_id": sid, "ref": "shared_avatar.png"}))
+        for _ in range(50)
+    ]
+    await asyncio.wait_for(all_attached1.wait(), timeout=5.0)
+    # Give every waiter a tick to finish `os.realpath`/`os.stat` and attach to `_hydrate_inflight`.
+    while len(bot.requests._hydrate_inflight) == 0:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    gate1.set()
+    replies = await asyncio.gather(*tasks1)
+    assert all(r["type"] == "media.ready" for r in replies)
+    assert call_count == 2
+    assert seen_timeouts == [25.0, 20.0]
+    assert sum(t or 0.0 for t in seen_timeouts) <= commands_mod.HYDRATE_TOTAL_BUDGET_SECONDS
+
+    # 2. Both attempts time out -> all 50 concurrent waiters receive INTERNAL request timed out, only 2 upload calls.
+    f2 = staging / "always_timeout.png"
+    f2.write_bytes(b"\x89PNG fail")
+    now[0] = 2000.0
+    call_count = 0
+    seen_timeouts.clear()
+    gate2 = asyncio.Event()
+    attached2 = 0
+    all_attached2 = asyncio.Event()
+
+    async def _counting_hydrate_2(path: str, session_id: str | None) -> dict[str, Any]:
+        nonlocal attached2
+        task = asyncio.create_task(orig_hydrate(path, session_id))
+        attached2 += 1
+        if attached2 >= 50:
+            all_attached2.set()
+        return await task
+
+    async def _always_timeout(path: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        seen_timeouts.append(kwargs.get("request_timeout"))
+        if call_count == 1:
+            await gate2.wait()
+        now[0] += 25.0
+        raise TimeoutError("relay hung")
+
+    monkeypatch.setattr(bot.media, "upload_file", _always_timeout)
+    monkeypatch.setattr(bot.requests, "_hydrate_upload", _counting_hydrate_2)
+    tasks2 = [
+        asyncio.create_task(rpc(env, "media.hydrate", {"session_id": sid, "ref": "always_timeout.png"}))
+        for _ in range(50)
+    ]
+    await asyncio.wait_for(all_attached2.wait(), timeout=5.0)
+    while len(bot.requests._hydrate_inflight) == 0:
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(0.1)
+    gate2.set()
+    replies_fail = await asyncio.gather(*tasks2)
+    monkeypatch.setattr(bot.requests, "_hydrate_upload", orig_hydrate)
+    assert all(r["type"] == "error" and r["payload"]["code"] == "INTERNAL" for r in replies_fail)
+    assert call_count == 2
+    assert seen_timeouts == [25.0, 25.0]
+
+    # 3. Remaining budget < 5s after attempt 1 -> NO retry.
+    f3 = staging / "low_budget.png"
+    f3.write_bytes(b"\x89PNG low")
+    now[0] = 3000.0
+    call_count = 0
+
+    async def _slow_46s(path: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        now[0] += 46.0  # remaining = 4.0 < 5.0
+        raise TimeoutError("too slow")
+
+    monkeypatch.setattr(bot.media, "upload_file", _slow_46s)
+    r_low = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "low_budget.png"})
+    assert r_low["type"] == "error" and r_low["payload"]["code"] == "INTERNAL"
+    assert call_count == 1
+
+    # 4. Non-TimeoutError (e.g. ProtocolError) is NOT retried.
+    f4 = staging / "proto_err.png"
+    f4.write_bytes(b"\x89PNG proto")
+    now[0] = 4000.0
+    call_count = 0
+
+    async def _proto_fail(path: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        raise ProtocolError("ENGINE_OFFLINE", "link down")
+
+    monkeypatch.setattr(bot.media, "upload_file", _proto_fail)
+    r_proto = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "proto_err.png"})
+    assert r_proto["type"] == "error" and r_proto["payload"]["code"] == "ENGINE_OFFLINE"
+    assert call_count == 1
+
+    # 5. File removed before retry -> NO retry.
+    f5 = staging / "vanished.png"
+    f5.write_bytes(b"\x89PNG gone")
+    now[0] = 5000.0
+    call_count = 0
+
+    async def _timeout_and_unlink(path: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal call_count
+        call_count += 1
+        os.unlink(path)
+        now[0] += 10.0
+        raise TimeoutError("timed out as file vanished")
+
+    monkeypatch.setattr(bot.media, "upload_file", _timeout_and_unlink)
+    r_vanished = await rpc(env, "media.hydrate", {"session_id": sid, "ref": "vanished.png"})
+    assert r_vanished["type"] == "error" and r_vanished["payload"]["code"] == "INTERNAL"
+    assert call_count == 1
+
+
+async def test_throttled_log_suppresses_timeout_burst(
+    env, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """K2: 100 TimeoutErrors in one window produce <=4 WARNING logs including `suppressed 97`."""
+    from kesoku.gateway.chatbot.app.adapter import _ThrottledLog
+
+    bot = env["bot"]
+    now = [100.0]
+    bot._throttled_log = _ThrottledLog(window=10.0, burst=3, clock=lambda: now[0])
+
+    async def _always_timeout(_ctx, _payload):
+        raise TimeoutError("no reply")
+
+    monkeypatch.setitem(bot._handlers, "media.hydrate", _always_timeout)
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.adapter"), "propagate", True)
+
+    with caplog.at_level(logging.WARNING, logger="kesoku.gateway.chatbot.app.adapter"):
+        for _ in range(100):
+            reply = await rpc(env, "media.hydrate", {})
+            assert reply["type"] == "error" and reply["payload"]["code"] == "INTERNAL"
+        # Advance past window and flush to emit the suppressed summary.
+        now[0] += 10.5
+        bot._throttled_log.flush()
+
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warns) <= 4, warns
+    assert any("suppressed 97" in m and "media.hydrate" in m for m in warns), warns
+
+

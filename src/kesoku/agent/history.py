@@ -328,13 +328,19 @@ def failed_deferred_report(turn: list[Message]) -> str:
             if not isinstance(entry, dict) or entry.get("state") != "failed":
                 continue
             raw_path = str(entry.get("raw_path") or "").strip()
+            path_val = str(entry.get("path") or "").strip()
             if raw_path:
                 name = raw_path
             else:
-                path_val = str(entry.get("path") or "").strip()
                 name = os.path.basename(path_val) or path_val or "attachment"
             error_text = str(entry.get("error") or "").strip() or "后台生成失败"
-            items.append(f"{name} — {error_text}")
+            item = f"{name} — {error_text}"
+            if path_val and os.path.isfile(path_val):
+                reattach_target = raw_path or path_val
+                item += (
+                    f" (file exists locally; re-attach with [file: {reattach_target}] instead of regenerating)"
+                )
+            items.append(item)
     if not items:
         return ""
     return f"<delivery_report>previous reply attachments NOT delivered: {'; '.join(items)}</delivery_report>"

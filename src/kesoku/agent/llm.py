@@ -201,6 +201,7 @@ async def _drain_blocking_stream(
     on_item: Callable[[Any], Awaitable[None]],
     *,
     idle_timeout: float | None = None,
+    first_item_timeout: float | None = None,
 ) -> None:
     """Iterate a blocking SDK stream in a worker thread while awaiting `on_item` on the event loop.
 
@@ -208,6 +209,7 @@ async def _drain_blocking_stream(
         open_stream: Zero-arg callable invoked on a worker thread that returns an iterator of stream items.
         on_item: Async callback awaited on the event loop for each yielded item in order.
         idle_timeout: Optional per-item idle timeout in seconds; raises `TimeoutError` if exceeded.
+        first_item_timeout: Optional tighter timeout applied only while waiting for the first item.
     """
     loop = asyncio.get_running_loop()
     queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
@@ -236,12 +238,21 @@ async def _drain_blocking_stream(
     pump_task = asyncio.create_task(asyncio.to_thread(_pump))
     stream_error: Exception | None = None
     finished_pump = False
+    received_first = False
     try:
         while True:
-            if idle_timeout is not None and idle_timeout > 0:
-                kind, payload = await asyncio.wait_for(queue.get(), timeout=idle_timeout)
+            eff_idle = idle_timeout if idle_timeout is not None and idle_timeout > 0 else None
+            if not received_first and first_item_timeout is not None and first_item_timeout > 0:
+                wait_timeout: float | None = (
+                    min(first_item_timeout, eff_idle) if eff_idle is not None else first_item_timeout
+                )
+            else:
+                wait_timeout = eff_idle
+            if wait_timeout is not None:
+                kind, payload = await asyncio.wait_for(queue.get(), timeout=wait_timeout)
             else:
                 kind, payload = await queue.get()
+            received_first = True
             if kind == "item":
                 await on_item(payload)
             elif kind == "error":
@@ -1298,6 +1309,13 @@ class GeminiLLM(BaseLLM):
                             logger.warning(f"Stream chunk callback failed in GeminiLLM: {cb_err}")
 
         timeout_secs = float(getattr(self.config, "request_timeout_seconds", 300.0) or 300.0)
+        thinking_cfg = getattr(native_input.get("config"), "thinking_config", None)
+        thinking_enabled = thinking_cfg is not None and getattr(thinking_cfg, "thinking_budget", None) != 0
+        raw_first_timeout = getattr(self.config, "stream_first_chunk_timeout_seconds", 90.0)
+        first_chunk_timeout: float | None = None
+        if (self._include_thoughts or not thinking_enabled) and raw_first_timeout and float(raw_first_timeout) > 0:
+            first_chunk_timeout = min(float(raw_first_timeout), timeout_secs)
+
         for attempt in range(STREAM_ZERO_CHUNK_RETRIES + 1):
             parts.clear()
             accumulated = ""
@@ -1308,13 +1326,19 @@ class GeminiLLM(BaseLLM):
             last_safety_ratings = None
             last_prompt_feedback = None
             try:
-                await _drain_blocking_stream(_open_stream, _on_chunk, idle_timeout=timeout_secs)
+                await _drain_blocking_stream(
+                    _open_stream,
+                    _on_chunk,
+                    idle_timeout=timeout_secs,
+                    first_item_timeout=first_chunk_timeout,
+                )
                 break
             except TimeoutError as e:
                 if not parts and not saw_candidate and attempt < STREAM_ZERO_CHUNK_RETRIES:
+                    eff_wait = first_chunk_timeout if first_chunk_timeout is not None else timeout_secs
                     logger.warning(
                         "Gemini stream produced no chunk in %ss; retrying once",
-                        timeout_secs,
+                        eff_wait,
                     )
                     continue
                 logger.error(f"GeminiLLM streaming generation failed: {str(e) or type(e).__name__}")
