@@ -219,7 +219,7 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    after the LLM call returns and skips writing titles or posting `session_rename` messages if the session was deleted
    in the meantime.
 
-### 2.8 Interruptible Post-Turn Compaction, Hydrate Budgeting & Streaming Resilience (v0.3.36)
+### 2.8 Interruptible Post-Turn Compaction, Hydrate Budgeting & Streaming Resilience (v0.3.37)
 
 1. **Interruptible post-turn compaction & atomic commits (`agent/agent.py`, `agent/turn_executor.py`, `agent/compressor.py`, `config.py`)**:
    `SessionWorker` exposes `wait_for_enqueue()` (backed by `_enqueued`, clearing before emptiness check). Post-turn

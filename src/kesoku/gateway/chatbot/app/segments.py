@@ -9,6 +9,7 @@ import os
 import re
 import stat
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -17,6 +18,7 @@ from kesoku.constants import MessageRole
 from kesoku.db.models import Message
 from kesoku.gateway.chatbot.app.host import realpath_within
 from kesoku.gateway.chatbot.base import parse_message_content
+from kesoku.gateway.chatbot.deferred_media import clamp_timeout_sec, is_deferred_target_ready, read_json_dict
 from kesoku.logger import setup_logger
 from kesoku.utils.text import normalize_spoiler_html_br
 from kesoku.utils.ui_markup import card_media_refs
@@ -41,6 +43,8 @@ class MediaJob:
     placeholder_id: str
     kind: str  # "file" | "voice"
     ref: str
+    # Set once `media.pending` was emitted ahead of `message.final`, so deferred tracking never re-announces it.
+    pending_announced: bool = False
 
 
 def new_placeholder_id() -> str:
@@ -161,6 +165,112 @@ def _resolve_segment_file(
                 return real
 
     return None
+
+
+# Markers whose `created_at + timeout_sec` lies further in the past than this are stale (worker died, recovery
+# pending): they must not keep history segments spinning forever.
+_STALE_PENDING_GRACE_SEC = 60.0
+
+
+def _segment_candidates(ref: str, workspace_dir: str | None, staging_dir: str | None) -> list[tuple[str, str]]:
+    """Return `(root, candidate)` pairs for `ref` using the same jailed roots as `_resolve_segment_file`.
+
+    Candidates need not exist on disk yet (a deferred target is created only once generation finishes).
+    """
+    if not isinstance(ref, str):
+        return []
+    raw = ref.strip()
+    if not raw or "\x00" in raw:
+        return []
+    if staging_dir:
+        raw = raw.replace("$STAGING_DIR", staging_dir).replace("${STAGING_DIR}", staging_dir)
+
+    allowed_roots: list[str] = []
+    if staging_dir and os.path.isdir(staging_dir):
+        allowed_roots.append(staging_dir)
+    ws = workspace_dir
+    if ws and os.path.isdir(ws):
+        for name in _WORKSPACE_MEDIA_ROOTS:
+            root = os.path.join(ws, name)
+            if os.path.isdir(root) and realpath_within(ws, root):
+                allowed_roots.append(root)
+
+    out: list[tuple[str, str]] = []
+    if os.path.isabs(raw):
+        for root in allowed_roots:
+            if realpath_within(root, raw):
+                out.append((root, raw))
+        return out
+
+    if ".." in raw.replace("\\", "/").split("/"):
+        return []
+    norm = os.path.normpath(raw.replace("/", os.sep))
+    parts = norm.split(os.sep)
+    if ".." in parts or norm in (".", ""):
+        return []
+
+    if staging_dir and os.path.isdir(staging_dir):
+        out.append((staging_dir, os.path.join(staging_dir, norm)))
+    if not ws or not os.path.isdir(ws):
+        return out
+    if parts[0] == "pkmn" and len(parts) >= 2:
+        art_root = os.path.join(ws, _PKMN_ART_REL)
+        if os.path.isdir(art_root) and realpath_within(ws, art_root):
+            out.append((art_root, os.path.join(art_root, os.path.basename(norm))))
+    if parts[0] in _WORKSPACE_MEDIA_ROOTS:
+        root = os.path.join(ws, parts[0])
+        if os.path.isdir(root) and realpath_within(ws, root):
+            out.append((root, os.path.join(ws, norm)))
+    return out
+
+
+def _marker_still_pending(target: str, pending_path: str, marker: dict[str, Any]) -> bool:
+    """Return True when `pending_path` (already read as `marker`) still marks `target` as generating (read-only)."""
+    if is_deferred_target_ready(target, pending_path, marker):
+        return False
+    err = read_json_dict(f"{target}.error.json")
+    if err is not None:
+        expected = str(marker.get("job_id") or "").strip()
+        err_jid = str(err.get("job_id") or "").strip()
+        if not expected or not err_jid or err_jid == expected:
+            return False
+    try:
+        created_at = float(marker.get("created_at") or 0) or os.path.getmtime(pending_path)
+    except (OSError, TypeError, ValueError):
+        created_at = 0.0
+    if created_at:
+        if time.time() - created_at > clamp_timeout_sec(marker) + _STALE_PENDING_GRACE_SEC:
+            return False
+    return True
+
+
+def _is_segment_file_pending(ref: str, workspace_dir: str | None, staging_dir: str | None = None) -> bool:
+    """Return True when a jailed `<target>.pending.json` marks `ref` as an attachment still being generated.
+
+    Strictly read-only: never unlinks or rewrites sidecars (it runs on every `message.final` and history page).
+    Checks the lexical candidate and, for symlinked candidates, the realpath, both jailed inside the same roots
+    `_resolve_segment_file` uses.
+    """
+    try:
+        for root, cand in _segment_candidates(ref, workspace_dir, staging_dir):
+            if not realpath_within(root, cand):
+                continue
+            targets = [cand]
+            real = os.path.realpath(cand)
+            if real != cand:
+                targets.append(real)
+            for target in targets:
+                pending_path = f"{target}.pending.json"
+                if not realpath_within(root, pending_path):
+                    continue
+                marker = read_json_dict(pending_path)
+                if marker is None:
+                    continue
+                if _marker_still_pending(target, pending_path, marker):
+                    return True
+    except OSError as e:
+        logger.debug(f"Pending-marker inspection failed for {ref!r}: {e}")
+    return False
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -567,7 +677,10 @@ def to_wire_segments(
             mime = _mime_for(ref)
             if mime:
                 item["mime"] = mime
-            if stype == "file" and not (mime and mime.startswith("audio/")):
+            if _is_segment_file_pending(ref, workspace_dir, staging_dir):
+                # Still generating: clients show "generating" (never "failed") until `media.ready`/`media.failed`.
+                item["pending"] = True
+            elif stype == "file" and not (mime and mime.startswith("audio/")):
                 resolved = _resolve_segment_file(ref, workspace_dir, staging_dir, skip_pending=True)
                 if resolved:
                     rev = media_file_rev(resolved)
@@ -579,6 +692,8 @@ def to_wire_segments(
             voice = seg.get("voice")
             if isinstance(voice, dict) and voice.get("ref"):
                 v = {**voice, **_media("voice", str(voice["ref"]))}
+                if _is_segment_file_pending(str(voice["ref"]), workspace_dir, staging_dir):
+                    v["pending"] = True
                 item["voice"] = v
             wire.append(item)
         elif stype == "card":

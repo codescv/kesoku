@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -658,3 +659,116 @@ def test_list_layout_and_mutex_only_emit_choice_items(workspace: Path) -> None:
     wire2 = _wire(q2, workspace)
     assert "layout" not in wire2
     assert wire2["choice_items"] == [{"value": "A", "mutex_group": "k"}, {"value": "B"}]
+
+
+# ------------------------------------------------------------------------------ deferred `pending` wire flag
+
+
+def _pending_marker(path: Path, *, created_at: float | None = None, job_id: str = "j1", **extra: Any) -> Path:
+    marker = Path(f"{path}.pending.json")
+    marker.write_text(
+        json.dumps({"v": 1, "job_id": job_id, "created_at": time.time() if created_at is None else created_at,
+                    "pid": 0, **extra}),
+        encoding="utf-8",
+    )
+    return marker
+
+
+def test_to_wire_segments_flags_pending_file_voice_and_bilingual_live_and_history(tmp_path: Path) -> None:
+    """Active `.pending.json` sidecars set `pending: True` (no `rev`) for live finals and history alike."""
+    ws = tmp_path / "ws"
+    (ws / "roles").mkdir(parents=True)
+    staging = tmp_path / "sessions" / "s1"
+    staging.mkdir(parents=True)
+    img_marker = _pending_marker(staging / "yoda_ice_trap.png")
+    _pending_marker(staging / "line.wav")
+    _pending_marker(staging / "bi.wav")
+    (staging / "ready.png").write_bytes(b"\x89PNG-ready")
+    segs = [
+        {"type": "file", "path": "yoda_ice_trap.png"},
+        {"type": "file", "path": "$STAGING_DIR/yoda_ice_trap.png"},
+        {"type": "file", "path": str(staging / "yoda_ice_trap.png")},
+        {"type": "voice", "path": "line.wav"},
+        {"type": "bilingual", "ja": "はい", "zh": "是", "voice": {"ref": "bi.wav"}},
+        {"type": "file", "path": "ready.png"},
+    ]
+    for live in (True, False):
+        wire, jobs = to_wire_segments(segs, message_id="m1", live=live, workspace_dir=str(ws), staging_dir=str(staging))
+        assert [w.get("pending") for w in wire[:4]] == [True, True, True, True], live
+        assert all("rev" not in w for w in wire[:4])
+        assert wire[4]["voice"]["pending"] is True
+        assert "pending" not in wire[5] and wire[5]["rev"] == media_file_rev(str(staging / "ready.png"))
+        assert len(jobs) == (6 if live else 0)
+        if live:
+            assert all("placeholder_id" in w for w in wire[:4])
+
+    # Strictly read-only: inspecting never removed or rewrote the sidecar.
+    assert img_marker.exists()
+
+    # Once the producer writes the target (mtime >= created_at) the flag disappears and `rev` is emitted, even
+    # though the marker has not been cleaned up yet.
+    target = staging / "yoda_ice_trap.png"
+    target.write_bytes(b"\x89PNG-fresh")
+    wire, _ = to_wire_segments(segs[:1], message_id="m1", live=False, workspace_dir=str(ws), staging_dir=str(staging))
+    assert "pending" not in wire[0] and wire[0].get("rev") is None  # marker still on disk -> no rev yet
+    assert img_marker.exists()
+    img_marker.unlink()
+    wire, _ = to_wire_segments(segs[:1], message_id="m1", live=False, workspace_dir=str(ws), staging_dir=str(staging))
+    assert "pending" not in wire[0] and wire[0]["rev"] == media_file_rev(str(target))
+
+
+def test_to_wire_segments_pending_flag_ignores_stale_failed_reused_and_escaping_markers(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    (ws / "games" / "pokemon_assistant" / "data" / "art").mkdir(parents=True)
+    (ws / "roles" / "helper").mkdir(parents=True)
+    staging = tmp_path / "sessions" / "s1"
+    staging.mkdir(parents=True)
+
+    # Failed: matching `.error.json` next to the marker.
+    _pending_marker(staging / "failed.png", job_id="jf")
+    (staging / "failed.png.error.json").write_text(json.dumps({"job_id": "jf", "error": "boom"}), encoding="utf-8")
+    # Stale: created long before its timeout window.
+    _pending_marker(staging / "stale.png", created_at=time.time() - 3600, timeout_sec=60)
+    # Reused filename with an old file: still pending (old mtime < created_at).
+    old = staging / "reused.png"
+    old.write_bytes(b"old")
+    os.utime(old, (time.time() - 600, time.time() - 600))
+    _pending_marker(old)
+    # Workspace roots and pkmn art are honoured.
+    _pending_marker(ws / "roles" / "helper" / "gen.png")
+    _pending_marker(ws / "games" / "pokemon_assistant" / "data" / "art" / "0150.webp")
+    # Outside any jailed root: never flagged.
+    _pending_marker(tmp_path / "outside.png")
+
+    segs = [
+        {"type": "file", "path": "failed.png"},
+        {"type": "file", "path": "stale.png"},
+        {"type": "file", "path": "reused.png"},
+        {"type": "file", "path": "roles/helper/gen.png"},
+        {"type": "file", "path": "pkmn/0150.webp"},
+        {"type": "file", "path": "../outside.png"},
+        {"type": "file", "path": str(tmp_path / "outside.png")},
+        {"type": "file", "path": "nothing_here.png"},
+    ]
+    wire, _ = to_wire_segments(segs, message_id="m1", live=False, workspace_dir=str(ws), staging_dir=str(staging))
+    assert [bool(w.get("pending")) for w in wire] == [False, False, True, True, True, False, False, False]
+    assert (staging / "failed.png.pending.json").exists() and (staging / "failed.png.error.json").exists()
+
+
+def test_message_to_record_history_carries_pending_flag(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    staging = tmp_path / "sessions" / "s1"
+    staging.mkdir(parents=True)
+    _pending_marker(staging / "cg.png")
+    msg = Message(
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="app:s1",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        content="text\n[file: cg.png]",
+    )
+    rec = message_to_record(msg, "app", workspace_dir=str(ws), staging_dir=str(staging))
+    files = [s for s in rec["segments"] if s["type"] == "file"]
+    assert files == [{"type": "file", "ref": "cg.png", "name": "cg.png", "mime": "image/png", "pending": True}]
