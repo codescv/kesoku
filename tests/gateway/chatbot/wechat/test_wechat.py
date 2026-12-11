@@ -1032,4 +1032,45 @@ async def test_wechat_send_file_segment_backoff_and_recompress_on_attempt_3(
         with patch("kesoku.gateway.chatbot.wechat.adapter._compress_image", return_value=b"jpeg-bytes") as mock_comp:
             await bot_real._send_file("user_alice", str(img_file), "tok", force_compress=True)
             mock_comp.assert_called_once()
+            assert "max_size" not in mock_comp.call_args.kwargs
             assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == b"jpeg-bytes"
+
+
+@pytest.mark.asyncio
+@patch("aiohttp.ClientSession")
+async def test_wechat_send_file_compress_threshold_5mb(
+    mock_session_cls: MagicMock,
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+) -> None:
+    """D26: Images 1-5 MiB upload lossless without compression; >5 MiB auto-compress under the 5 MiB ceiling."""
+    from kesoku.gateway.chatbot.wechat.adapter import WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES
+
+    mock_session_cls.return_value = MagicMock()
+    assert WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES == 5 * 1024 * 1024
+
+    mid_img = tmp_path / "mid.png"
+    mid_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x01" * (2 * 1024 * 1024))
+    mid_img.write_bytes(mid_bytes)
+
+    huge_img = tmp_path / "huge.png"
+    huge_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x02" * (WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES + 256))
+    huge_img.write_bytes(huge_bytes)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        bot = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+        bot.media_manager = MagicMock()
+        bot.media_manager.encrypt_and_upload = AsyncMock(return_value="enc_param")
+        bot.send_client = MagicMock()
+        bot.send_client.send_raw_message = AsyncMock(return_value="sent_id")
+
+        with patch("kesoku.gateway.chatbot.wechat.adapter._compress_image", return_value=b"compressed") as mock_comp:
+            await bot._send_file("user_alice", str(mid_img), "tok", force_compress=False)
+            mock_comp.assert_not_called()
+            assert bot.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == mid_bytes
+
+            await bot._send_file("user_alice", str(huge_img), "tok", force_compress=False)
+            mock_comp.assert_called_once_with(huge_bytes, max_size=WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES)
+            assert bot.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == b"compressed"
+

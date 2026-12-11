@@ -77,6 +77,7 @@ TYPING_REFRESH_INTERVAL_SECONDS = 5.0
 TYPING_MAX_DURATION_SECONDS = 600.0
 TYPING_MAX_CONSECUTIVE_ERRORS = 3
 ATTACHMENT_DOWNLOAD_CONCURRENCY = 6
+WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES = 5 * 1024 * 1024
 
 _WECHAT_TOOL_LABELS: dict[str, str] = {
     "web_search": "🔍 正在联网查询…",
@@ -1486,15 +1487,19 @@ You are interacting with the user via WeChat (Weixin).
         plaintext = await async_read_bytes(path)
         mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
 
-        # Compress outbound images when oversized or when forced on later CDN retry attempts
-        if mime.startswith("image/") and (force_compress or len(plaintext) > 1024 * 1024):
+        # Compress outbound images when > 5 MiB or when forced on later CDN retry attempts.
+        if mime.startswith("image/") and (force_compress or len(plaintext) > WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES):
             logger.info(
                 "WeChat: Outbound image %s (%d bytes, %s), compressing...",
                 Path(path).name,
                 len(plaintext),
                 "recompressed" if force_compress else "large",
             )
-            plaintext = _compress_image(plaintext)
+            plaintext = (
+                _compress_image(plaintext)
+                if force_compress
+                else _compress_image(plaintext, max_size=WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES)
+            )
             mime = "image/jpeg"
             logger.info("WeChat: Compressed image size: %d bytes", len(plaintext))
 
