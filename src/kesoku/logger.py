@@ -20,6 +20,7 @@ from rich.logging import RichHandler
 console = Console()
 
 PLAIN_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+NOISY_THIRD_PARTY_LOGGERS: tuple[str, ...] = ("httpx", "httpx2", "httpcore", "google_genai.models")
 _TRUTHY = ("1", "true", "yes", "on")
 
 
@@ -78,6 +79,10 @@ def configure_logging(level: int = logging.INFO) -> None:
         root_logger.removeHandler(handler)
 
     root_logger.addHandler(make_log_handler())
+
+    noisy_level = logging.INFO if _env_flag("KESOKU_VERBOSE_HTTP") else logging.WARNING
+    for logger_name in NOISY_THIRD_PARTY_LOGGERS:
+        logging.getLogger(logger_name).setLevel(noisy_level)
 
 
 def setup_logger(name: str, level: int = logging.INFO) -> logging.Logger:

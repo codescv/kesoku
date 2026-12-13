@@ -23,6 +23,7 @@ PAIRING_TTL_SECONDS = 120
 DEVICE_INACTIVITY_REVOKE_SECONDS = 180 * 86400
 DEVICE_NAME_MAX = 80
 TOUCH_INTERVAL_SECONDS = 60.0
+EXPIRY_SWEEP_SECONDS = 30.0
 GENERIC_DEVICE_NAMES = frozenset(
     {"", "device", "android", "iphone", "ios", "ipad", "web", "macos", "windows", "linux"}
 )
@@ -64,6 +65,8 @@ class PairingService:
         send: Callable[[dict[str, Any]], Awaitable[bool]],
         make_frame: Callable[[str, dict[str, Any]], dict[str, Any]],
         clock: Callable[[], float] = time.time,
+        expiry_sweep_seconds: float = EXPIRY_SWEEP_SECONDS,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         """Initialize the service.
 
@@ -71,12 +74,17 @@ class PairingService:
             db: Synchronous database manager.
             send: Async sender of engine->relay frames (returns False when offline).
             make_frame: Envelope factory `(type, payload) -> envelope`.
-            clock: Injectable time source.
+            clock: Injectable wall-clock time source.
+            expiry_sweep_seconds: Minimum monotonic interval between expired-pairing DB sweeps.
+            monotonic: Injectable monotonic clock for throttling sweeps.
         """
         self.db = db
         self._send = send
         self._make = make_frame
         self._clock = clock
+        self._expiry_sweep_seconds = float(expiry_sweep_seconds)
+        self._monotonic = monotonic
+        self._last_sweep_at: float | None = None
         self._offered_hash: str | None = None
         self._sent_revoked: set[str] = set()
         self._last_touch: dict[str, float] = {}
@@ -95,7 +103,14 @@ class PairingService:
     async def poll_once(self) -> None:
         """Forward a new pairing offer and newly revoked devices to the relay (called ~1 s)."""
         now = self._clock()
-        await asyncio.to_thread(self.db.delete_expired_app_pairings, now)
+        mono = self._monotonic()
+        if self._last_sweep_at is None or mono - self._last_sweep_at >= self._expiry_sweep_seconds:
+            try:
+                await asyncio.to_thread(self.db.delete_expired_app_pairings, now)
+            except Exception as exc:
+                logger.debug("Expired pairing sweep skipped: %s", exc)
+            finally:
+                self._last_sweep_at = mono
         offer = await asyncio.to_thread(self.db.get_active_app_pairing, now)
         if offer is not None and offer["code_hash"] != self._offered_hash:
             frame = self._make(

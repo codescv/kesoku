@@ -2,12 +2,17 @@
 
 import io
 import logging
+import os
+from importlib import metadata as importlib_metadata
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
 from rich.logging import RichHandler
 
 from kesoku import logger as logger_mod
+from kesoku.cli import entrypoint as entrypoint_mod
+from kesoku.utils.version import get_kesoku_version
 
 
 class _Stream(io.StringIO):
@@ -23,6 +28,7 @@ class _Stream(io.StringIO):
 def clean_env(monkeypatch):
     monkeypatch.delenv("KESOKU_PLAIN_LOGS", raising=False)
     monkeypatch.delenv("KESOKU_RICH_TRACEBACKS", raising=False)
+    monkeypatch.delenv("KESOKU_VERBOSE_HTTP", raising=False)
     return monkeypatch
 
 
@@ -102,3 +108,84 @@ def test_configure_logging_replaces_root_handlers(clean_env) -> None:
 
 def test_shared_console_export() -> None:
     assert isinstance(logger_mod.console, Console)
+
+
+def test_configure_logging_quiets_noisy_third_party_loggers(clean_env) -> None:
+    _set_streams(clean_env, stderr_tty=False)
+    root = logging.getLogger()
+    saved_handlers, saved_level = list(root.handlers), root.level
+    saved_levels = {name: logging.getLogger(name).level for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS}
+    llm_logger = logging.getLogger("kesoku.agent.llm")
+    saved_llm_level = llm_logger.level
+    try:
+        llm_logger.setLevel(logging.NOTSET)
+        logger_mod.configure_logging(logging.INFO)
+        for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS:
+            assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+        assert llm_logger.getEffectiveLevel() == logging.INFO
+
+        clean_env.setenv("KESOKU_VERBOSE_HTTP", "1")
+        logger_mod.configure_logging(logging.INFO)
+        for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS:
+            assert logging.getLogger(name).getEffectiveLevel() == logging.INFO
+    finally:
+        root.handlers[:] = saved_handlers
+        root.setLevel(saved_level)
+        llm_logger.setLevel(saved_llm_level)
+        for name, lvl in saved_levels.items():
+            logging.getLogger(name).setLevel(lvl)
+
+
+def test_get_kesoku_version_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    version = get_kesoku_version()
+    assert isinstance(version, str) and version != ""
+
+    def _raise_not_found(_pkg: str) -> str:
+        raise importlib_metadata.PackageNotFoundError("kesoku")
+
+    monkeypatch.setattr(importlib_metadata, "version", _raise_not_found)
+    assert get_kesoku_version() == "0.0.0"
+
+
+def test_entrypoint_start_logs_version_and_pid(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _DummyGateway:
+        def __init__(self) -> None:
+            self.context = SimpleNamespace(sync_db=None)
+
+    class _DummyAgent:
+        def __init__(self, gateway: object) -> None:
+            self.gateway = gateway
+
+        async def start(self) -> None:
+            return None
+
+    class _DummyAppBot:
+        def __init__(self, chatbot_id: str, gateway: object, app_config: object) -> None:
+            self.chatbot_id = chatbot_id
+
+        async def start(self) -> None:
+            return None
+
+    fake_cfg = SimpleNamespace(
+        active_discords=[],
+        active_google_chats=[],
+        active_wechats=[],
+        active_apps=[SimpleNamespace(chatbot_id="app-1")],
+        active_xiaoais=[],
+        agent_working_dir="",
+    )
+    monkeypatch.setattr(entrypoint_mod, "load_config", lambda _c: fake_cfg)
+    monkeypatch.setattr(entrypoint_mod, "get_config", lambda: fake_cfg)
+    monkeypatch.setattr(entrypoint_mod, "Gateway", _DummyGateway)
+    monkeypatch.setattr(entrypoint_mod, "Agent", _DummyAgent)
+    monkeypatch.setattr("kesoku.gateway.chatbot.app.AppChatbot", _DummyAppBot)
+    monkeypatch.setattr(entrypoint_mod.logger, "propagate", True)
+
+    expected_version = get_kesoku_version()
+    with caplog.at_level(logging.INFO, logger=entrypoint_mod.__name__):
+        entrypoint_mod.start_cmd(config="config.toml")
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(f"Kesoku v{expected_version} starting (pid {os.getpid()})" in msg for msg in messages)

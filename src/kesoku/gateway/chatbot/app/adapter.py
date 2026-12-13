@@ -14,7 +14,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from importlib import metadata as importlib_metadata
 from typing import Any
 
 from kesoku.agent.memory_proposals import ProposalStore
@@ -59,6 +58,7 @@ from kesoku.gateway.chatbot.base import (
 from kesoku.gateway.chatbot.deferred_media import sanitize_error_reason
 from kesoku.gateway.gateway import Gateway
 from kesoku.logger import setup_logger
+from kesoku.utils.version import get_kesoku_version
 
 logger = setup_logger(__name__)
 
@@ -79,14 +79,6 @@ TRANSLATOR_PURE_AUDIO_PROMPT = (
 )
 
 _CURRENT_MEDIA: contextvars.ContextVar[MediaJob | None] = contextvars.ContextVar("app_current_media", default=None)
-
-
-def _engine_version() -> str:
-    """Return the installed kesoku version string."""
-    try:
-        return importlib_metadata.version("kesoku")
-    except importlib_metadata.PackageNotFoundError:
-        return "0.0.0"
 
 
 @dataclass
@@ -260,7 +252,7 @@ class AppChatbot(Chatbot):
                     on_connected=self._on_link_connected,
                     on_disconnected=self._on_link_disconnected,
                     hello_extra=self._hello_extra,
-                    engine_version=_engine_version(),
+                    engine_version=get_kesoku_version(),
                 )
 
     # ------------------------------------------------------------------ AppHost surface

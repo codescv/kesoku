@@ -25,6 +25,7 @@ from kesoku.db import DatabaseManager
 from kesoku.gateway.chatbot.cronjob import CronjobChatbot
 from kesoku.gateway.gateway import Gateway
 from kesoku.logger import configure_logging, setup_logger
+from kesoku.utils.version import get_kesoku_version
 
 # Setup global colored logging configuration
 configure_logging(logging.INFO)
@@ -346,6 +347,7 @@ def start_cmd(
             cron_task = asyncio.create_task(cron_manager.start())
             tasks.append(cron_task)
 
+        logger.info("Kesoku v%s starting (pid %d)", get_kesoku_version(), os.getpid())
         logger.info("Kesoku service started in foreground mode. Press Ctrl+C to stop.")
         await asyncio.gather(*tasks)
 
