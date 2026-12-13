@@ -219,16 +219,42 @@ def test_cronjob_and_system_messages_ignored_and_scaffold_stops_scan() -> None:
     assert is_scaffold_message(scaffold_flag) is True
     assert is_scaffold_message(scaffold_hdr) is True
 
-    # 1. Current message is cronjob or system -> always returns [].
+    # 1. Current message is cronjob (even after 3 full unpicked human turns!) -> always returns [].
     history_cron_latest = [
         _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do A"]), "a1"),
         _msg(MessageRole.USER, "Do A", "u1"),
         _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do B"]), "a2"),
         _msg(MessageRole.USER, "Do B", "u2"),
         _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do C"]), "a3"),
-        _msg(MessageRole.USER, "Hourly reminder", "u3", sender="cronjob"),
+        _msg(MessageRole.USER, "Do C", "u3"),
+        _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do D"]), "a4"),
+        _msg(MessageRole.USER, "Hourly reminder", "u_cron_cur", sender="cronjob"),
     ]
     assert detect_repeated_unpicked_ui_options(history_cron_latest, latest_user_idx=len(history_cron_latest) - 1) == []
+    # Replacing the final cronjob message with a human reply on the same history DOES detect streak 4.
+    history_human_latest = [*history_cron_latest[:-1], _msg(MessageRole.USER, "Do D", "u4")]
+    assert detect_repeated_unpicked_ui_options(history_human_latest, latest_user_idx=len(history_human_latest) - 1) == [
+        ("Old task", 4)
+    ]
+
+    # 1b. Assistant message followed ONLY by cronjob (no human USER reply) must NOT form a turn group (D34-17).
+    history_no_human_middle = [
+        _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do A"]), "a1"),
+        _msg(MessageRole.USER, "Do A", "u1"),
+        _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do B"]), "a2"),
+        _msg(MessageRole.USER, "Scheduled check", "u_cron_mid", sender="cronjob"),
+        _msg(MessageRole.ASSISTANT, _ui_block(["Old task", "Do C"]), "a3"),
+        _msg(MessageRole.USER, "Do C", "u3"),
+    ]
+    assert (
+        detect_repeated_unpicked_ui_options(
+            history_no_human_middle, latest_user_idx=len(history_no_human_middle) - 1, min_streak=3
+        )
+        == []
+    )
+    assert detect_repeated_unpicked_ui_options(
+        history_no_human_middle, latest_user_idx=len(history_no_human_middle) - 1, min_streak=2
+    ) == [("Old task", 2)]
 
     # 2. Cronjob/system/tool/thought messages interspersed between 2 real turns do NOT inflate streak to 3.
     history_interspersed = [
@@ -323,6 +349,17 @@ def test_sticky_and_reroll_options_skipped() -> None:
 
     stale = detect_repeated_unpicked_ui_options(history, latest_user_idx=len(history) - 1, min_streak=3)
     assert stale == [("Repeated normal", 5)]
+
+    # Even with min_streak=1 (no prior group scan), sticky: true options are filtered out of candidates (D34-5).
+    single_turn = [
+        _msg(
+            MessageRole.ASSISTANT,
+            _ui_block([{"name": "View summary", "sticky": "true"}, {"name": "Normal option"}, {"name": "Pick me"}]),
+            "a_s1",
+        ),
+        _msg(MessageRole.USER, "Pick me", "u_s1"),
+    ]
+    assert detect_repeated_unpicked_ui_options(single_turn, latest_user_idx=1, min_streak=1) == [("Normal option", 1)]
 
 
 def test_picks_via_metadata_number_text_or_current_mention_reset_streak() -> None:
@@ -578,3 +615,48 @@ async def test_frozen_key_change_recomputes_stale_ui_suffix(turn_exec_cfg: Kesok
     assert recomputed_msg is not None
     assert "<ui_options_constraint>" not in recomputed_msg.content
     assert recomputed_msg.content.endswith("</current_message>")
+
+
+@pytest.mark.asyncio
+async def test_turn_executor_respects_custom_stale_ui_option_streak_threshold(turn_exec_cfg: KesokuConfig) -> None:
+    """TurnExecutor forwards cfg.agent.stale_ui_option_streak dynamically (not hardcoded to 3) (D34-14)."""
+    base_ts = time.time() - 300.0
+    two_turn_history = [
+        _msg(MessageRole.USER, "Start", "u0", ts=base_ts),
+        _msg(MessageRole.ASSISTANT, _ui_block(["Ignored option", "Step 1"]), "a1", ts=base_ts + 10.0),
+        _msg(MessageRole.USER, "Step 1", "u1", ts=base_ts + 20.0),
+        _msg(MessageRole.ASSISTANT, _ui_block(["Ignored option", "Step 2"]), "a2", ts=base_ts + 30.0),
+        _msg(MessageRole.USER, "Step 2", "u2", ts=base_ts + 40.0),
+    ]
+
+    # Threshold = 2 -> 2 unpicked turns triggers injection.
+    turn_exec_cfg.agent.stale_ui_option_streak = 2
+    ex_two, _, staging_two = await _make_turn_executor(turn_exec_cfg)
+    msg_two = await ex_two._inject_context_and_trigger_consolidation(
+        [m.model_copy() for m in two_turn_history],
+        two_turn_history[-1],
+        MagicMock(),
+        session_staging_dir=str(staging_two),
+    )
+    assert msg_two is not None
+    assert "<ui_options_constraint>" in msg_two.content
+    assert "Ignored option" in msg_two.content
+    assert "(2 turns unpicked)" in msg_two.content
+
+    # Threshold = 4 -> 3 unpicked turns must NOT trigger injection.
+    three_turn_history = [
+        *two_turn_history,
+        _msg(MessageRole.ASSISTANT, _ui_block(["Ignored option", "Step 3"]), "a3", ts=base_ts + 50.0),
+        _msg(MessageRole.USER, "Step 3", "u3", ts=base_ts + 60.0),
+    ]
+    turn_exec_cfg.agent.stale_ui_option_streak = 4
+    ex_two._reset_turn_state()
+    msg_four = await ex_two._inject_context_and_trigger_consolidation(
+        [m.model_copy() for m in three_turn_history],
+        three_turn_history[-1],
+        MagicMock(),
+        session_staging_dir=str(staging_two),
+    )
+    assert msg_four is not None
+    assert "<ui_options_constraint>" not in msg_four.content
+    assert msg_four.content.endswith("</current_message>")

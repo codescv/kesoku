@@ -1455,6 +1455,31 @@ async def test_wechat_voice_message_never_graced(
         assert len(merged_vf.metadata["attachments"]) == 2
         assert not bot._pending_attachment_batches
 
+        # Single message carrying BOTH text and image (mixed payload) must ingest immediately with zero grace delay.
+        mixed_text_image_payload = {
+            "from_user_id": "user_alice",
+            "to_user_id": "test_bot_id",
+            "message_id": "m_mixed_1",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "Caption with inline photo"}},
+                {
+                    "type": 2,  # ITEM_IMAGE
+                    "image_item": {
+                        "aeskey": "1234567890abcdef1234567890abcdef",
+                        "media": {"encrypt_query_param": "q_mixed"},
+                    },
+                },
+            ],
+        }
+        bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nmixed")
+        await bot._process_message(mixed_text_image_payload)
+        assert mock_gateway.post.await_count == 4
+        assert not bot._pending_attachment_batches
+        mixed_posted = mock_gateway.post.call_args[0][0]
+        assert "Caption with inline photo" in mixed_posted.content
+        assert len(mixed_posted.metadata["attachments"]) == 1
+        assert mixed_posted.metadata["attachments"][0]["mime_type"] == "image/png"
+
 
 @pytest.mark.asyncio
 async def test_wechat_multiple_attachments_extend_grace_and_respect_max_hold_cap(
