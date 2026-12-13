@@ -485,6 +485,9 @@ async def test_wechat_inbound_image_mime_sniffing(
     mock_session.get = MagicMock()
     mock_http_method(mock_session.get)
 
+    # Explicitly disable attachment-only grace window so the image ingests immediately in this MIME-sniffing test.
+    mock_config.wechat.attachment_only_grace_seconds = 0.0
+
     # Setup decrypted data with PNG magic bytes
     png_bytes = b"\x89PNG\r\n\x1a\nfake_png_content"
 
@@ -1073,4 +1076,671 @@ async def test_wechat_send_file_compress_threshold_5mb(
             await bot._send_file("user_alice", str(huge_img), "tok", force_compress=False)
             mock_comp.assert_called_once_with(huge_bytes, max_size=WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES)
             assert bot.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == b"compressed"
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# D28: WeChat attachment-only grace merge window, ordering barrier, and at-least-once crash recovery
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _make_image_payload(
+    *,
+    msg_id: str,
+    sender: str = "user_alice",
+    room_id: str | None = None,
+    context_token: str = "ctx_img",
+    query_param: str = "q_img",
+) -> dict:
+    payload: dict = {
+        "from_user_id": sender,
+        "to_user_id": "test_bot_id",
+        "message_id": msg_id,
+        "context_token": context_token,
+        "item_list": [
+            {
+                "type": 2,  # ITEM_IMAGE
+                "image_item": {
+                    "aeskey": "1234567890abcdef1234567890abcdef",
+                    "media": {"encrypt_query_param": query_param},
+                },
+            }
+        ],
+    }
+    if room_id:
+        payload["room_id"] = room_id
+    return payload
+
+
+def _make_text_payload(
+    *,
+    msg_id: str,
+    text: str,
+    sender: str = "user_alice",
+    room_id: str | None = None,
+    context_token: str = "ctx_txt",
+) -> dict:
+    payload: dict = {
+        "from_user_id": sender,
+        "to_user_id": "test_bot_id",
+        "message_id": msg_id,
+        "context_token": context_token,
+        "item_list": [{"type": 1, "text_item": {"text": text}}],
+    }
+    if room_id:
+        payload["room_id"] = room_id
+    return payload
+
+
+def _configure_wechat_bot_for_grace(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    *,
+    grace: float,
+    awd: str | None = None,
+) -> tuple[WechatChatbot, MagicMock]:
+    mock_config.wechat.attachment_only_grace_seconds = grace
+    mock_config.agent_working_dir = awd
+    mock_session = MagicMock()
+    mock_session.closed = False
+    mock_session.close = AsyncMock()
+    mock_session.post = MagicMock()
+    mock_http_method(mock_session.post)
+    mock_session.get = MagicMock()
+    mock_http_method(mock_session.get)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        bot = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+    bot._poll_session = mock_session
+    bot._send_session = mock_session
+    bot.attachment_manager.save_attachment = AsyncMock(
+        side_effect=lambda filename, workspace_name, data, collision_id: {
+            "path": f"/tmp/{workspace_name}/{collision_id}_{filename}"
+        }
+    )
+    return bot, mock_session
+
+
+def test_wechat_config_attachment_only_grace_bounds() -> None:
+    """WechatConfig exposes attachment_only_grace_seconds with default 15.0 and [0.0, 300.0] bounds."""
+    from pydantic import ValidationError
+
+    assert WechatConfig().attachment_only_grace_seconds == 15.0
+    assert WechatConfig(attachment_only_grace_seconds=0.0).attachment_only_grace_seconds == 0.0
+    assert WechatConfig(attachment_only_grace_seconds=300.0).attachment_only_grace_seconds == 300.0
+    with pytest.raises(ValidationError):
+        WechatConfig(attachment_only_grace_seconds=-0.1)
+    with pytest.raises(ValidationError):
+        WechatConfig(attachment_only_grace_seconds=300.1)
+
+
+@pytest.mark.asyncio
+async def test_wechat_attachment_only_merges_followup_text_even_when_prompt_compile_is_slow(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """B2-1: Image arrives while prompt compile is slow (50ms); text 10ms later still merges into 1 turn."""
+    import asyncio
+
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=1.0)
+    png_bytes = b"\x89PNG\r\n\x1a\nfake_png"
+    bot.media_manager.download_and_decrypt = AsyncMock(return_value=png_bytes)
+
+    compile_calls = 0
+
+    async def _slow_first_compile(channel_id: str, chat_type: str) -> str:
+        nonlocal compile_calls
+        compile_calls += 1
+        if compile_calls == 1:
+            await asyncio.sleep(0.05)
+        return bot._build_wechat_custom_prompt(channel_id, chat_type)
+
+    bot._compile_custom_prompt = _slow_first_compile  # type: ignore[method-assign]
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        img_task = asyncio.create_task(bot._process_message(_make_image_payload(msg_id="m_img_1")))
+        await asyncio.sleep(0.01)
+        await bot._process_message(_make_text_payload(msg_id="m_txt_1", text="Please inspect this screenshot"))
+        await img_task
+
+    assert compile_calls == 1
+    mock_gateway.post.assert_awaited_once()
+    posted = mock_gateway.post.call_args[0][0]
+    assert "Please inspect this screenshot" in posted.content
+    assert len(posted.metadata["attachments"]) == 1
+    assert posted.metadata["attachments"][0]["mime_type"] == "image/png"
+    assert posted.metadata["wechat_merged_message_ids"] == ["m_img_1", "m_txt_1"]
+    assert not bot._pending_attachment_batches
+    assert not bot._flushing_batches
+
+
+@pytest.mark.asyncio
+async def test_wechat_inflight_flush_orders_before_late_text(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """B2-2: Timer fires and starts slow media download; late text waits so order stays [image, text]."""
+    import asyncio
+
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.02)
+    png_bytes = b"\x89PNG\r\n\x1a\nfake_png"
+    download_started = asyncio.Event()
+
+    async def _slow_download(**kwargs):
+        download_started.set()
+        await asyncio.sleep(0.06)
+        return png_bytes
+
+    bot.media_manager.download_and_decrypt = AsyncMock(side_effect=_slow_download)
+
+    posted_order: list[tuple[str, int]] = []
+
+    async def _record_post(msg: Message) -> None:
+        posted_order.append((msg.content, len(msg.metadata.get("attachments") or [])))
+
+    mock_gateway.post = AsyncMock(side_effect=_record_post)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot._process_message(_make_image_payload(msg_id="m_img_barrier"))
+        # Wait until the grace timer has fired and entered download_and_decrypt.
+        await asyncio.wait_for(download_started.wait(), timeout=1.0)
+        # Follow-up text arrives while the image batch is still downloading.
+        await bot._process_message(_make_text_payload(msg_id="m_txt_late", text="Late follow-up text"))
+
+    assert len(posted_order) == 2
+    assert posted_order[0][1] == 1  # Image batch posted FIRST
+    assert "Late follow-up text" in posted_order[1][0] and posted_order[1][1] == 0  # Late text SECOND
+
+
+@pytest.mark.asyncio
+async def test_wechat_pending_batches_persist_and_replay_on_restart(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+) -> None:
+    """B1 (buffering crash): Persists with 0600, survives hard kill, replays on restart, drops >24h entries."""
+    import stat
+    import time
+
+    from kesoku.gateway.chatbot.wechat.adapter import PENDING_BATCH_MAX_AGE_SECONDS
+
+    awd = str(tmp_path)
+    bot_a, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0, awd=awd)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_a._process_message(_make_image_payload(msg_id="m_crash_buf", context_token="ctx_saved"))
+
+    # context_token must be persisted synchronously during buffering (before flush).
+    assert bot_a._token_store.get("test_bot_id", "user_alice") == "ctx_saved"
+
+    persist_path = bot_a._pending_store.path
+    assert persist_path is not None and os.path.exists(persist_path)
+    mode = stat.S_IMODE(os.stat(persist_path).st_mode)
+    assert mode == 0o600
+
+    disk_data = json.loads(open(persist_path, encoding="utf-8").read())
+    assert len(disk_data) == 1
+    stored_entry = next(iter(disk_data.values()))
+    assert stored_entry["state"] == "buffering"
+    assert stored_entry["message_ids"] == ["m_crash_buf"]
+
+    # Inject one expired (>24h) entry and one corrupt entry alongside the valid batch.
+    expired_ts = time.time() - PENDING_BATCH_MAX_AGE_SECONDS - 600
+    disk_data["expired_batch"] = {
+        **stored_entry,
+        "batch_id": "expired_batch",
+        "message_ids": ["m_expired"],
+        "first_timestamp": expired_ts,
+        "last_timestamp": expired_ts,
+    }
+    disk_data["corrupt_batch"] = {"batch_id": "corrupt_batch", "items": "not_a_list"}
+    with open(persist_path, "w", encoding="utf-8") as f:
+        json.dump(disk_data, f)
+
+    # Simulate hard kill (SIGTERM) of bot_a: cancel timers without calling stop().
+    for batch in bot_a._pending_attachment_batches.values():
+        if batch.timer_task and not batch.timer_task.done():
+            batch.timer_task.cancel()
+    mock_gateway.post.assert_not_awaited()
+
+    # Bot B starts with the same workspace and replays persisted batches.
+    bot_b, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0, awd=awd)
+    bot_b.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nreplayed")
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        replayed = await bot_b._replay_persisted_batches()
+
+    assert replayed == 1
+    mock_gateway.post.assert_awaited_once()
+    posted = mock_gateway.post.call_args[0][0]
+    assert posted.metadata["wechat_message_id"] == "m_crash_buf"
+    assert len(posted.metadata["attachments"]) == 1
+    assert json.loads(open(persist_path, encoding="utf-8").read()) == {}
+
+
+@pytest.mark.asyncio
+async def test_wechat_mid_flush_crash_replays_flushing_batch_on_restart(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+) -> None:
+    """B1 (mid-flush SIGTERM): CancelledError mid-download keeps state='flushing' on disk until replay succeeds."""
+    import asyncio
+
+    awd = str(tmp_path)
+    bot_a, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.02, awd=awd)
+    persist_path = bot_a._pending_store.path
+    assert persist_path is not None
+
+    saw_flushing_on_disk = False
+    crash_fired = asyncio.Event()
+
+    async def _crash_mid_download(**kwargs):
+        nonlocal saw_flushing_on_disk
+        disk = json.loads(open(persist_path, encoding="utf-8").read())
+        saw_flushing_on_disk = len(disk) == 1 and next(iter(disk.values()))["state"] == "flushing"
+        crash_fired.set()
+        raise asyncio.CancelledError()
+
+    bot_a.media_manager.download_and_decrypt = AsyncMock(side_effect=_crash_mid_download)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_a._process_message(_make_image_payload(msg_id="m_mid_flush"))
+        await asyncio.wait_for(crash_fired.wait(), timeout=1.0)
+        await asyncio.sleep(0.02)
+
+    assert saw_flushing_on_disk is True
+    # Entry must STILL remain on disk with state == "flushing" after mid-download CancelledError.
+    remaining = json.loads(open(persist_path, encoding="utf-8").read())
+    assert len(remaining) == 1
+    assert next(iter(remaining.values()))["state"] == "flushing"
+    assert next(iter(remaining.values()))["message_ids"] == ["m_mid_flush"]
+    mock_gateway.post.assert_not_awaited()
+
+    # Bot B starts and replays; verify disk entry is still present during ingest and removed only after return.
+    bot_b, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0, awd=awd)
+    bot_b.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nrecovered")
+    disk_during_post: list[dict] = []
+
+    async def _inspect_disk_during_post(msg: Message) -> None:
+        disk_during_post.append(json.loads(open(persist_path, encoding="utf-8").read()))
+
+    mock_gateway.post = AsyncMock(side_effect=_inspect_disk_during_post)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        replayed = await bot_b._replay_persisted_batches()
+
+    assert replayed == 1
+    assert len(disk_during_post) == 1 and len(disk_during_post[0]) == 1
+    assert next(iter(disk_during_post[0].values()))["state"] == "flushing"
+    # Removed only after ingest_message returned normally.
+    assert json.loads(open(persist_path, encoding="utf-8").read()) == {}
+
+
+@pytest.mark.asyncio
+async def test_wechat_voice_message_never_graced(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """Untranscribed voice notes (ITEM_VOICE) and quoted media text messages ingest immediately without grace."""
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"fake_silk_audio")
+
+    voice_payload = {
+        "from_user_id": "user_alice",
+        "to_user_id": "test_bot_id",
+        "message_id": "m_voice_1",
+        "item_list": [
+            {
+                "type": 3,  # ITEM_VOICE without transcription text
+                "voice_item": {"media": {"encrypt_query_param": "q_voice", "aes_key": "k"}},
+            }
+        ],
+    }
+    quoted_payload = {
+        "from_user_id": "user_alice",
+        "to_user_id": "test_bot_id",
+        "message_id": "m_quote_1",
+        "item_list": [
+            {
+                "type": 1,  # ITEM_TEXT quoting an image
+                "text_item": {"text": ""},
+                "ref_msg": {"title": "photo.png", "message_item": {"type": 2}},
+            }
+        ],
+    }
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot._process_message(voice_payload)
+        assert mock_gateway.post.await_count == 1
+        assert not bot._pending_attachment_batches
+        voice_posted = mock_gateway.post.call_args[0][0]
+        assert len(voice_posted.metadata["attachments"]) == 1
+        assert voice_posted.metadata["attachments"][0]["mime_type"] == "audio/silk"
+
+        await bot._process_message(quoted_payload)
+        assert mock_gateway.post.await_count == 2
+        assert not bot._pending_attachment_batches
+        assert "[引用媒体: photo.png]" in mock_gateway.post.call_args[0][0].content
+
+        # Video (ITEM_VIDEO=5) and file (ITEM_FILE=4) attachments ARE eligible for grace merging.
+        video_payload = {
+            "from_user_id": "user_alice",
+            "to_user_id": "test_bot_id",
+            "message_id": "m_vid_1",
+            "item_list": [{"type": 5, "video_item": {"media": {"encrypt_query_param": "q_v", "aes_key": "k"}}}],
+        }
+        file_payload = {
+            "from_user_id": "user_alice",
+            "to_user_id": "test_bot_id",
+            "message_id": "m_file_1",
+            "item_list": [
+                {
+                    "type": 4,
+                    "file_item": {
+                        "file_name": "report.pdf",
+                        "media": {"encrypt_query_param": "q_f", "aes_key": "k"},
+                    },
+                }
+            ],
+        }
+        await bot._process_message(video_payload)
+        assert mock_gateway.post.await_count == 2  # buffered, not yet posted
+        await bot._process_message(file_payload)
+        assert mock_gateway.post.await_count == 2  # merged into same pending batch
+        assert len(bot._pending_attachment_batches[("user_alice", "user_alice")].items) == 2
+        await bot._process_message(_make_text_payload(msg_id="m_vf_txt", text="Here are the video and PDF"))
+        assert mock_gateway.post.await_count == 3
+        merged_vf = mock_gateway.post.call_args[0][0]
+        assert "Here are the video and PDF" in merged_vf.content
+        assert len(merged_vf.metadata["attachments"]) == 2
+        assert not bot._pending_attachment_batches
+
+        # Single message carrying BOTH text and image (mixed payload) must ingest immediately with zero grace delay.
+        mixed_text_image_payload = {
+            "from_user_id": "user_alice",
+            "to_user_id": "test_bot_id",
+            "message_id": "m_mixed_1",
+            "item_list": [
+                {"type": 1, "text_item": {"text": "Caption with inline photo"}},
+                {
+                    "type": 2,  # ITEM_IMAGE
+                    "image_item": {
+                        "aeskey": "1234567890abcdef1234567890abcdef",
+                        "media": {"encrypt_query_param": "q_mixed"},
+                    },
+                },
+            ],
+        }
+        bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nmixed")
+        await bot._process_message(mixed_text_image_payload)
+        assert mock_gateway.post.await_count == 4
+        assert not bot._pending_attachment_batches
+        mixed_posted = mock_gateway.post.call_args[0][0]
+        assert "Caption with inline photo" in mixed_posted.content
+        assert len(mixed_posted.metadata["attachments"]) == 1
+        assert mixed_posted.metadata["attachments"][0]["mime_type"] == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_wechat_multiple_attachments_extend_grace_and_respect_max_hold_cap(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """Consecutive pure attachments extend the timer, cap total hold at max_hold, and flush immediately at 20 items."""
+    import asyncio
+
+    # Part 1: Consecutive pure images extend the grace window and flush together as 1 turn.
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.25)
+    bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    part1_posted = asyncio.Event()
+
+    async def _on_part1_post(msg: Message) -> None:
+        part1_posted.set()
+
+    mock_gateway.post = AsyncMock(side_effect=_on_part1_post)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot._process_message(_make_image_payload(msg_id="m_ext_1", query_param="q1"))
+        await asyncio.sleep(0.05)
+        await bot._process_message(_make_image_payload(msg_id="m_ext_2", query_param="q2"))
+        await asyncio.sleep(0.05)
+        # Extended timer must still hold both images well before the refreshed 0.25s window expires.
+        assert mock_gateway.post.await_count == 0
+        await asyncio.wait_for(part1_posted.wait(), timeout=2.0)
+
+    assert mock_gateway.post.await_count == 1
+    posted = mock_gateway.post.call_args[0][0]
+    assert len(posted.metadata["attachments"]) == 2
+    assert posted.metadata["wechat_merged_message_ids"] == ["m_ext_1", "m_ext_2"]
+
+    # Part 2: Remaining max_hold shorter than grace clamps delay, and exceeding max_hold flushes immediately.
+    part2_posted = asyncio.Event()
+
+    async def _on_part2_post(msg: Message) -> None:
+        part2_posted.set()
+
+    mock_gateway.post = AsyncMock(side_effect=_on_part2_post)
+    bot_cap, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot_cap.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_cap._process_message(_make_image_payload(msg_id="m_clamp_1", query_param="q1"))
+        # Backdate first_timestamp to 44.95s ago -> remaining_cap is ~0.05s (< 15s grace), so timer clamps cleanly.
+        batch = bot_cap._pending_attachment_batches[("user_alice", "user_alice")]
+        batch.first_timestamp -= 44.95
+        await bot_cap._process_message(_make_image_payload(msg_id="m_clamp_2", query_param="q2"))
+        await asyncio.wait_for(part2_posted.wait(), timeout=2.0)
+    assert mock_gateway.post.await_count == 1
+    assert len(mock_gateway.post.call_args[0][0].metadata["attachments"]) == 2
+    assert not bot_cap._pending_attachment_batches
+
+    mock_gateway.post = AsyncMock()
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_cap._process_message(_make_image_payload(msg_id="m_cap_1", query_param="q1"))
+        # Backdate first_timestamp past max(grace * 3, 45s) == 45s -> flushes immediately.
+        batch = bot_cap._pending_attachment_batches[("user_alice", "user_alice")]
+        batch.first_timestamp -= 46.0
+        await bot_cap._process_message(_make_image_payload(msg_id="m_cap_2", query_param="q2"))
+        inflight = bot_cap._inflight_flushes.get(("user_alice", "user_alice"))
+        if inflight is not None:
+            await inflight
+
+    assert mock_gateway.post.await_count == 1
+    assert len(mock_gateway.post.call_args[0][0].metadata["attachments"]) == 2
+    assert not bot_cap._pending_attachment_batches
+
+    # Part 3: Hitting MAX_BUFFERED_ATTACHMENTS (20) flushes immediately.
+    mock_gateway.post.reset_mock()
+    bot_20, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot_20.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        for i in range(19):
+            await bot_20._process_message(_make_image_payload(msg_id=f"m_20_{i}", query_param=f"q{i}"))
+        assert mock_gateway.post.await_count == 0
+        assert len(bot_20._pending_attachment_batches[("user_alice", "user_alice")].items) == 19
+        await bot_20._process_message(_make_image_payload(msg_id="m_20_19", query_param="q19"))
+        inflight = bot_20._inflight_flushes.get(("user_alice", "user_alice"))
+        if inflight is not None:
+            await inflight
+
+    assert mock_gateway.post.await_count == 1
+    assert len(mock_gateway.post.call_args[0][0].metadata["attachments"]) == 20
+    assert not bot_20._pending_attachment_batches
+
+
+@pytest.mark.asyncio
+async def test_wechat_grace_slash_command_flushes_attachment_first(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """Slash command while an attachment is buffered flushes the attachment first, then executes the command."""
+    import asyncio
+
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+
+    events: list[str] = []
+
+    async def _slow_post(msg: Message) -> None:
+        await asyncio.sleep(0.03)
+        events.append(f"post:{len(msg.metadata.get('attachments') or [])}")
+
+    async def _record_cmd(cmd_text: str, reply_func, channel_id: str) -> None:
+        events.append(f"cmd:{cmd_text}")
+
+    mock_gateway.post = AsyncMock(side_effect=_slow_post)
+    bot.execute_command_from_text = AsyncMock(side_effect=_record_cmd)  # type: ignore[method-assign]
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot._process_message(_make_image_payload(msg_id="m_before_cmd"))
+        assert events == []
+        await bot._process_message(_make_text_payload(msg_id="m_cmd", text="/status"))
+
+    assert events == ["post:1", "cmd:/status"]
+    assert not bot._pending_attachment_batches
+
+
+@pytest.mark.asyncio
+async def test_wechat_grace_group_chat_isolates_different_senders(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+) -> None:
+    """Group chat buffers key on (channel_id, sender_id) so sender B never steals or interrupts sender A's image."""
+    bot, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot._process_message(_make_image_payload(msg_id="m_a_img", sender="user_A", room_id="room_1@chatroom"))
+        assert ("room_1@chatroom", "user_A") in bot._pending_attachment_batches
+        assert mock_gateway.post.await_count == 0
+
+        # Sender B posts text in the same group room -> ingests immediately without touching A's buffered image.
+        await bot._process_message(
+            _make_text_payload(msg_id="m_b_txt", text="Hello from B", sender="user_B", room_id="room_1@chatroom")
+        )
+        assert mock_gateway.post.await_count == 1
+        b_posted = mock_gateway.post.call_args[0][0]
+        assert b_posted.sender == "user_B"
+        assert "Hello from B" in b_posted.content
+        assert b_posted.metadata["attachments"] == []
+        assert ("room_1@chatroom", "user_A") in bot._pending_attachment_batches
+
+        # Sender A follows up with caption -> merges strictly with A's buffered image.
+        await bot._process_message(
+            _make_text_payload(msg_id="m_a_txt", text="Caption from A", sender="user_A", room_id="room_1@chatroom")
+        )
+        assert mock_gateway.post.await_count == 2
+        a_posted = mock_gateway.post.call_args[0][0]
+        assert a_posted.sender == "user_A"
+        assert "Caption from A" in a_posted.content
+        assert len(a_posted.metadata["attachments"]) == 1
+        assert not bot._pending_attachment_batches
+
+
+@pytest.mark.asyncio
+async def test_wechat_grace_disabled_timeout_stop_and_flush_exception_recovery(
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+) -> None:
+    """Covers grace=0 immediate ingest, timeout flush without text, stop() drain, and flush failure non-blocking."""
+    import asyncio
+
+    # 1. grace == 0 disables buffering completely.
+    bot_zero, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.0)
+    bot_zero.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_zero._process_message(_make_image_payload(msg_id="m_zero"))
+    assert mock_gateway.post.await_count == 1
+    assert not bot_zero._pending_attachment_batches
+
+    # 2. Timeout flush posts pure attachment as-is when no text arrives, without typing before flush.
+    timeout_done = asyncio.Event()
+
+    async def _on_timeout_post(msg: Message) -> None:
+        timeout_done.set()
+
+    mock_gateway.post = AsyncMock(side_effect=_on_timeout_post)
+    bot_to, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.05)
+    bot_to.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    bot_to._start_typing = MagicMock()  # type: ignore[method-assign]
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_to._process_message(_make_image_payload(msg_id="m_timeout"))
+        assert mock_gateway.post.await_count == 0
+        bot_to._start_typing.assert_not_called()
+        await asyncio.wait_for(timeout_done.wait(), timeout=2.0)
+        # Allow post_ingest_hook (_start_typing) to finish right after gateway.post.
+        inflight = bot_to._inflight_flushes.get(("user_alice", "user_alice"))
+        if inflight is not None:
+            await inflight
+    assert mock_gateway.post.await_count == 1
+    assert len(mock_gateway.post.call_args[0][0].metadata["attachments"]) == 1
+    bot_to._start_typing.assert_called_once()
+
+    # 3. Flush exception drops poison batch from disk and does not block subsequent messages.
+    awd = str(tmp_path)
+    bot_err, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=0.03, awd=awd)
+    bot_err.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+
+    post_attempts = 0
+    first_failed = asyncio.Event()
+
+    async def _fail_first_post(msg: Message) -> None:
+        nonlocal post_attempts
+        post_attempts += 1
+        if post_attempts == 1:
+            first_failed.set()
+            raise RuntimeError("transient gateway failure")
+
+    mock_gateway.post = AsyncMock(side_effect=_fail_first_post)
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_err._process_message(_make_image_payload(msg_id="m_err_img"))
+        await asyncio.wait_for(first_failed.wait(), timeout=2.0)
+        inflight = bot_err._inflight_flushes.get(("user_alice", "user_alice"))
+        if inflight is not None:
+            await inflight
+        # Poison batch was cleaned from disk and memory so the next message succeeds unblocked.
+        assert not bot_err._flushing_batches
+        assert json.loads(open(bot_err._pending_store.path, encoding="utf-8").read()) == {}
+        await bot_err._process_message(_make_text_payload(msg_id="m_after_err", text="Next message works"))
+
+    assert post_attempts == 2
+
+    # 4. stop() sets _stopping=True and best-effort drains buffered attachments before closing send session.
+    mock_gateway.post = AsyncMock()
+    bot_stop, mock_sess = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0)
+    bot_stop.media_manager.download_and_decrypt = AsyncMock(return_value=b"\x89PNG\r\n\x1a\nimg")
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        await bot_stop._process_message(_make_image_payload(msg_id="m_on_stop"))
+        assert mock_gateway.post.await_count == 0
+        bot_stop.stop()
+        assert bot_stop._stopping is True
+        assert bot_stop._stop_drain_task is not None
+        await bot_stop._stop_drain_task
+    assert mock_gateway.post.await_count == 1
+    assert mock_sess.close.await_count >= 1
+
+    # 5. start() replays persisted batches strictly BEFORE starting self.listener.
+    bot_start, _ = _configure_wechat_bot_for_grace(mock_config, mock_gateway, grace=15.0, awd=awd)
+    start_order: list[str] = []
+
+    async def _fake_replay() -> int:
+        start_order.append("replay")
+        return 0
+
+    def _fake_listener_start(self) -> None:
+        start_order.append("listener_start")
+
+    async def _done_subscriber() -> None:
+        return None
+
+    bot_start._replay_persisted_batches = _fake_replay  # type: ignore[method-assign]
+    bot_start.spawn_subscriber_task = lambda: asyncio.create_task(_done_subscriber())  # type: ignore[method-assign]
+    with (
+        patch("aiohttp.ClientSession", return_value=mock_sess),
+        patch("kesoku.gateway.chatbot.wechat.adapter.WeChatListener.start", _fake_listener_start),
+    ):
+        await bot_start.start()
+    assert start_order == ["replay", "listener_start"]
+
 
