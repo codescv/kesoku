@@ -112,21 +112,25 @@ def test_shared_console_export() -> None:
 
 def test_configure_logging_quiets_noisy_third_party_loggers(clean_env) -> None:
     _set_streams(clean_env, stderr_tty=False)
+    expected_noisy = ("httpx", "httpx2", "httpcore", "google_genai.models")
+    assert set(expected_noisy).issubset(set(logger_mod.NOISY_THIRD_PARTY_LOGGERS))
     root = logging.getLogger()
     saved_handlers, saved_level = list(root.handlers), root.level
-    saved_levels = {name: logging.getLogger(name).level for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS}
+    saved_levels = {name: logging.getLogger(name).level for name in expected_noisy}
     llm_logger = logging.getLogger("kesoku.agent.llm")
     saved_llm_level = llm_logger.level
     try:
         llm_logger.setLevel(logging.NOTSET)
+        for name in expected_noisy:
+            logging.getLogger(name).setLevel(logging.NOTSET)
         logger_mod.configure_logging(logging.INFO)
-        for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS:
+        for name in expected_noisy:
             assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
         assert llm_logger.getEffectiveLevel() == logging.INFO
 
         clean_env.setenv("KESOKU_VERBOSE_HTTP", "1")
         logger_mod.configure_logging(logging.INFO)
-        for name in logger_mod.NOISY_THIRD_PARTY_LOGGERS:
+        for name in expected_noisy:
             assert logging.getLogger(name).getEffectiveLevel() == logging.INFO
     finally:
         root.handlers[:] = saved_handlers
