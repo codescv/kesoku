@@ -256,6 +256,18 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    `OUTPUT_FORMATTING_INSTRUCTIONS` instructs models to always set an explicit `max` and organize `multiselect`
    categories via `group`/`mutex_group`, and not to repeat ignored options across consecutive turns.
 
+### 2.10 Pairing Sweep Throttling & Logging Hygiene (v0.3.39)
+
+1. **Throttled & resilient expired-pairing cleanup (`gateway/chatbot/app/pairing.py`)**:
+   `PairingService.poll_once` throttles `delete_expired_app_pairings` via an injectable monotonic clock
+   (`expiry_sweep_seconds = 30.0`, sweeping immediately on the first poll) and wraps the cleanup in `try/except Exception`
+   (logging at `DEBUG` and still advancing `_last_sweep_at`) so transient SQLite write contention never interrupts
+   `pair.offer` or `device.revoked` forwarding.
+2. **Third-party HTTP INFO log suppression & startup version line (`logger.py`, `utils/version.py`, `cli/entrypoint.py`)**:
+   `configure_logging` raises `NOISY_THIRD_PARTY_LOGGERS` (`httpx`, `httpx2`, `httpcore`, `google_genai.models`) to
+   `WARNING` by default (`KESOKU_VERBOSE_HTTP=1` restores `INFO`). `get_kesoku_version()` is shared by `app/adapter.py`
+   and `cli/entrypoint.py`, which logs `Kesoku v<version> starting (pid <pid>)` on foreground service start.
+
 ---
 
 ## 3. Evaluation Benchmark & Headless Testing (`src/kesoku/testing/`, `benchmarks/kesoku_bench/`)
