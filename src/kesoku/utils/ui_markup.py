@@ -37,6 +37,7 @@ from typing import Any
 
 import yaml
 
+from kesoku.constants import MessageRole, MessageType
 from kesoku.logger import setup_logger
 from kesoku.utils.text import normalize_html_br
 
@@ -48,8 +49,24 @@ UI_TYPES = (UI_TYPE_SELECT, UI_TYPE_MULTISELECT)
 UI_LAYOUTS = ("cards", "list")
 # Recognized keys of a structured option mapping (any other key means an accidental YAML mapping).
 _OPTION_ITEM_KEYS = frozenset(
-    {"value", "name", "label", "subtitle", "desc", "avatar", "group", "badge", "badge_tone", "mutex_group", "mutex"}
+    {
+        "value",
+        "name",
+        "label",
+        "subtitle",
+        "desc",
+        "avatar",
+        "group",
+        "badge",
+        "badge_tone",
+        "mutex_group",
+        "mutex",
+        "sticky",
+    }
 )
+# Valid boolean text tokens for optional `sticky` option flag.
+_STICKY_TRUE_VALUES = frozenset({"true", "1", "yes"})
+_STICKY_FALSE_VALUES = frozenset({"false", "0", "no"})
 # Recognized `badge_tone` values (presentation hints; unknown tones are silently dropped).
 _BADGE_TONES = frozenset({"accent", "warn", "danger", "primary", "muted"})
 
@@ -68,7 +85,7 @@ DETAILS_RE = re.compile(
 _TOP_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_]+)\s*:\s*(?P<value>.*)$")
 _SCALAR_FIELD_RE = re.compile(
     r"^(?P<prefix>[ \t]*(?:-[ \t]+)?"
-    r"(?P<key>prompt|value|name|label|subtitle|desc|group|badge_tone|badge|mutex_group|mutex)[ \t]*:[ \t]*)"
+    r"(?P<key>prompt|value|name|label|subtitle|desc|group|badge_tone|badge|mutex_group|mutex|sticky)[ \t]*:[ \t]*)"
     r"(?P<value>.+?)[ \t]*$",
     re.IGNORECASE,
 )
@@ -87,10 +104,10 @@ _YAML_INDICATOR_ONLY = frozenset({"-", "?", ":", "~"})
 _YAML_NON_TEXT_WORDS = frozenset({"yes", "no", "true", "false", "on", "off", "y", "n", "null"})
 # Option fields whose unquoted scalars are quoted by the pre-pass (keys of `_SCALAR_FIELD_RE` minus `prompt`).
 _OPTION_SCALAR_KEYS = frozenset(
-    {"value", "name", "label", "subtitle", "desc", "group", "badge", "badge_tone", "mutex_group", "mutex"}
+    {"value", "name", "label", "subtitle", "desc", "group", "badge", "badge_tone", "mutex_group", "mutex", "sticky"}
 )
 # Lenient parsing of structured options: a `- {key: v, ...}` flow item and a `key: v` field line.
-_OPTION_KEY_ALT = r"value|name|label|subtitle|desc|avatar|group|badge_tone|badge|mutex_group|mutex"
+_OPTION_KEY_ALT = r"value|name|label|subtitle|desc|avatar|group|badge_tone|badge|mutex_group|mutex|sticky"
 _FLOW_OPTION_SPLIT_RE = re.compile(rf",\s*(?=(?:{_OPTION_KEY_ALT})\s*:)", re.IGNORECASE)
 _OPTION_FIELD_LINE_RE = re.compile(
     rf"^(?P<key>{_OPTION_KEY_ALT})[ \t]*:(?:[ \t]+(?P<value>.*?))?[ \t]*$",
@@ -339,8 +356,13 @@ def _strict_parse(body: str) -> dict[str, Any] | None:
                 if not keys or not keys <= _OPTION_ITEM_KEYS:
                     return None
                 # A field YAML resolved to a list/mapping/bool/date (e.g. `name: [tag]`, `name: Yes`) would be
-                # silently dropped; the lenient parser keeps such text verbatim instead.
-                if any(v is not None and not _is_text_scalar(v) for v in o.values()):
+                # silently dropped; the lenient parser keeps such text verbatim instead (`sticky` allows bool).
+                if any(
+                    v is not None
+                    and not (str(k).lower() == "sticky" and isinstance(v, bool))
+                    and not _is_text_scalar(v)
+                    for k, v in o.items()
+                ):
                     return None
             elif not _is_text_scalar(o):
                 return None
@@ -383,6 +405,16 @@ def _normalize_option_dict(item: dict[Any, Any]) -> dict[str, str] | None:
     badge = _field("badge")
     badge_tone = _field("badge_tone").lower()
     mutex_group = _field("mutex_group", "mutex")
+    raw_sticky = lowered.get("sticky")
+    sticky_val = ""
+    if isinstance(raw_sticky, bool):
+        sticky_val = "true" if raw_sticky else "false"
+    elif isinstance(raw_sticky, (str, int, float)):
+        norm_sticky = str(raw_sticky).strip().lower()
+        if norm_sticky in _STICKY_TRUE_VALUES:
+            sticky_val = "true"
+        elif norm_sticky in _STICKY_FALSE_VALUES:
+            sticky_val = "false"
     if not value:
         value = f"{name}（{subtitle}）" if name and subtitle else name
     if not value:
@@ -402,6 +434,8 @@ def _normalize_option_dict(item: dict[Any, Any]) -> dict[str, str] | None:
         out["badge_tone"] = badge_tone
     if mutex_group:
         out["mutex_group"] = mutex_group
+    if sticky_val:
+        out["sticky"] = sticky_val
     return out
 
 
@@ -1159,3 +1193,429 @@ def flatten_rich_blocks(text: str) -> str:
         return render_rich_block_as_text(segment)
 
     return RICH_BLOCK_RE.sub(_replace, text)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Cross-turn repeated unpicked UI option detection (100% domain-agnostic)
+# ---------------------------------------------------------------------------------------------------------------
+
+_SCAFFOLD_HEADER_PREFIX = "[Note: This conversation uses custom turn-based"
+_LEGACY_QUESTION_CAPTURE_RE = re.compile(r"\[question:\s*([^\]]+)\]")
+_LEADING_BADGE_RE = re.compile(r"^(?:\[[^\]]{1,24}\]|【[^】]{1,24}】)\s*")
+_SUBTITLE_DASH_RE = re.compile(r"\s*(?:—|–|\s-\s)\s*")
+_TRAILING_PARENS_RE = re.compile(r"(?:\s*[（(][^()（）]{1,80}[）)])+\s*$")
+_OPT_PUNCT_STRIP = " \t\r\n。.!！?？:：;；,，·•\"'“”‘’「」『』"
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9 _-]+$")
+
+# Multilingual "reroll / show more options" meta-options excluded from staleness tracking.
+_REROLL_OPTION_RE = re.compile(
+    r"再帮我想|再想几个|换一批|换几个|换别的|换个思路|重新想|其他选项|更多选项|其他建议|给我更多|"
+    r"more options|other options|different options|something else|show more|refresh options|reroll|"
+    r"他の選択肢|別の選択肢|別の案|もっと見る",
+    re.IGNORECASE,
+)
+
+_SINGLE_NUM_PICK_RE = re.compile(
+    r"^\s*(?:选|選|选择|選択|option|opt|#)?\s*第?\s*"
+    r"(?P<num>[0-9０-９]{1,2}|十[一二三四五六七八九]|[一二三四五六七八九十])\s*"
+    r"(?:个|個|号|號|番|项|項)?\s*[.。、)）!！]?\s*$",
+    re.IGNORECASE,
+)
+_MULTI_NUM_PICK_RE = re.compile(
+    r"^\s*(?:选|選|选择|選択|options?|opts?)?\s*"
+    r"(?P<nums>(?:[0-9０-９]{1,2})(?:\s*[,，、/和与&+]\s*[0-9０-９]{1,2})+)\s*"
+    r"[.。!！]?\s*$",
+    re.IGNORECASE,
+)
+_CN_DIGIT_MAP: dict[str, int] = {
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+    "十": 10,
+}
+
+
+@dataclass(frozen=True)
+class UiOptionEntry:
+    """Normalized entry for a single interactive option in an assistant message."""
+
+    label: str
+    value: str
+    canonical_key: str
+    sticky: bool = False
+
+
+def is_scaffold_message(msg: Any) -> bool:
+    """Return True when ``msg`` is a compacted conversation history scaffold message."""
+    meta = getattr(msg, "metadata", None)
+    if isinstance(meta, dict) and meta.get("is_scaffold"):
+        return True
+    content = getattr(msg, "content", None) or ""
+    return _SCAFFOLD_HEADER_PREFIX in content
+
+
+def is_human_user_message(msg: Any) -> bool:
+    """Return True when ``msg`` is an interactive human USER message (excluding scaffold, cronjob, and system)."""
+    if getattr(msg, "role", None) != MessageRole.USER or is_scaffold_message(msg):
+        return False
+    meta = getattr(msg, "metadata", None)
+    meta_dict = meta if isinstance(meta, dict) else {}
+    raw_sender = str(getattr(msg, "sender", None) or "").strip().lower()
+    raw_sender_name = str(meta_dict.get("sender_name") or "").strip().lower()
+    return raw_sender not in ("cronjob", "system") and raw_sender_name not in ("cronjob", "system")
+
+
+def _strip_option_decorations(text: str) -> str:
+    """Strip leading badge markers and trailing dash/parenthetical subtitles while keeping the core phrase."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    without_badge = _LEADING_BADGE_RE.sub("", s).strip()
+    if without_badge:
+        s = without_badge
+    parts = _SUBTITLE_DASH_RE.split(s, maxsplit=1)
+    if len(parts) == 2 and parts[0].strip():
+        s = parts[0].strip()
+    without_parens = _TRAILING_PARENS_RE.sub("", s).strip()
+    if without_parens:
+        s = without_parens
+    return s
+
+
+def _normalize_choice_exact(text: str) -> str:
+    """Normalize a full option/choice string for exact comparison."""
+    return re.sub(r"\s+", "", text or "").strip(_OPT_PUNCT_STRIP).lower()
+
+
+def _normalize_option_core(text: str) -> str:
+    """Derive a subtitle-insensitive canonical key for an option label or choice string."""
+    core = _strip_option_decorations(text)
+    normalized = _normalize_choice_exact(core)
+    if normalized:
+        return normalized
+    return _normalize_choice_exact(text)
+
+
+def _is_reroll_option(entry: UiOptionEntry) -> bool:
+    """Return True when an option is a multilingual 'show more / reroll options' meta-action."""
+    return bool(_REROLL_OPTION_RE.search(entry.label) or _REROLL_OPTION_RE.search(entry.value))
+
+
+def extract_ui_option_entries(assistant_text: str | None) -> list[UiOptionEntry]:
+    """Extract normalized interactive option entries from an assistant reply.
+
+    Strictly uses ``find_first_ui_block`` so option extraction stays 100% aligned with gateway rendering
+    and ``is_clicked_option``. Falls back to legacy ``[question: ...]`` syntax only when no `````ui``
+    block is present.
+    """
+    if not assistant_text:
+        return []
+
+    ui_match, question = find_first_ui_block(assistant_text)
+    entries: list[UiOptionEntry] = []
+    if question is not None:
+        if question.option_items:
+            for item in question.option_items:
+                val = str(item.get("value") or "").strip()
+                name = str(item.get("name") or "").strip()
+                label = name or val
+                if not label:
+                    continue
+                sticky = str(item.get("sticky") or "").strip().lower() in _STICKY_TRUE_VALUES
+                key = _normalize_option_core(label)
+                if key:
+                    entries.append(UiOptionEntry(label=label, value=val or label, canonical_key=key, sticky=sticky))
+            return entries
+        for opt in question.options:
+            val = str(opt).strip()
+            if not val:
+                continue
+            key = _normalize_option_core(val)
+            if key:
+                entries.append(UiOptionEntry(label=val, value=val, canonical_key=key, sticky=False))
+        return entries
+
+    if ui_match is not None:
+        return []
+
+    # Fallback to legacy `[question: stem || opt1 | opt2]` (or `stem | opt1 | opt2`) when no ```ui block exists.
+    matches = _LEGACY_QUESTION_CAPTURE_RE.findall(assistant_text)
+    if not matches:
+        return []
+    inner = matches[-1].strip()
+    if "||" in inner:
+        _, choices_part = inner.split("||", 1)
+        legacy_opts = [c.strip() for c in choices_part.split("|") if c.strip()]
+    else:
+        parts = [p.strip() for p in inner.split("|")]
+        legacy_opts = [p for p in parts[1:] if p]
+    for opt in legacy_opts:
+        key = _normalize_option_core(opt)
+        if key:
+            entries.append(UiOptionEntry(label=opt, value=opt, canonical_key=key, sticky=False))
+    return entries
+
+
+def _parse_single_number_token(token: str) -> int | None:
+    """Parse an ASCII/fullwidth integer or Chinese numeral (1..19) into a positive int."""
+    s = token.strip()
+    if not s:
+        return None
+    if s in _CN_DIGIT_MAP:
+        return _CN_DIGIT_MAP[s]
+    if len(s) == 2 and s[0] == "十" and s[1] in _CN_DIGIT_MAP:
+        return 10 + _CN_DIGIT_MAP[s[1]]
+    ascii_digits = s.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+    if ascii_digits.isdigit():
+        val = int(ascii_digits)
+        return val if val > 0 else None
+    return None
+
+
+def _parse_numeric_picks(text: str, max_idx: int) -> set[int]:
+    """Return 1-based option indices selected by a numeric or multi-numeric reply."""
+    if not text or max_idx <= 0:
+        return set()
+    single = _SINGLE_NUM_PICK_RE.match(text)
+    if single:
+        num = _parse_single_number_token(single.group("num"))
+        return {num} if num is not None and 1 <= num <= max_idx else set()
+    multi = _MULTI_NUM_PICK_RE.match(text)
+    if multi:
+        nums_str = multi.group("nums")
+        picks: set[int] = set()
+        for raw_part in re.split(r"[,，、/和与&+\s]+", nums_str):
+            num = _parse_single_number_token(raw_part)
+            if num is not None and 1 <= num <= max_idx:
+                picks.add(num)
+        return picks
+    return set()
+
+
+def _selected_option_keys(
+    user_msg: Any,
+    options: list[UiOptionEntry],
+    *,
+    check_free_mention: bool,
+) -> set[str]:
+    """Return the set of ``canonical_key`` values selected (or explicitly mentioned on current turn) by ``user_msg``."""
+    if not options:
+        return set()
+
+    exact_map: dict[str, str] = {}
+    core_map: dict[str, str] = {}
+    for opt in options:
+        for raw in (opt.value, opt.label):
+            exact = _normalize_choice_exact(raw)
+            if exact:
+                exact_map.setdefault(exact, opt.canonical_key)
+            core = _normalize_option_core(raw)
+            if core:
+                core_map.setdefault(core, opt.canonical_key)
+        core_map.setdefault(opt.canonical_key, opt.canonical_key)
+
+    def _match_token(token: str) -> set[str]:
+        hits: set[str] = set()
+        cleaned = (token or "").strip()
+        if not cleaned:
+            return hits
+        exact = _normalize_choice_exact(cleaned)
+        if exact in exact_map:
+            hits.add(exact_map[exact])
+        core = _normalize_option_core(cleaned)
+        if core in core_map:
+            hits.add(core_map[core])
+        for idx in _parse_numeric_picks(cleaned, len(options)):
+            hits.add(options[idx - 1].canonical_key)
+        return hits
+
+    picked: set[str] = set()
+
+    # 1. Structured UI pick metadata (`metadata.ui_pick.choices`).
+    meta = getattr(user_msg, "metadata", None)
+    if isinstance(meta, dict):
+        ui_pick = meta.get("ui_pick")
+        if isinstance(ui_pick, dict):
+            choices = ui_pick.get("choices")
+            if isinstance(choices, list):
+                for ch in choices:
+                    if isinstance(ch, str) and ch.strip():
+                        picked |= _match_token(ch)
+
+    # 2. User text: numeric picks, multiselect `选择：A；B`, and exact/core single-option matches.
+    raw_text = (getattr(user_msg, "content", None) or "").strip()
+    if raw_text:
+        picked |= _match_token(raw_text)
+        multi_parts = parse_multi_selection(raw_text)
+        if multi_parts:
+            for part in multi_parts:
+                picked |= _match_token(part)
+
+        # 3. Current-group explicit free-text mention check (avoids false positives on 1-char tokens).
+        if check_free_mention:
+            compact_text = re.sub(r"\s+", "", raw_text).lower()
+            spaced_text = re.sub(r"\s+", " ", raw_text).lower()
+            for opt in options:
+                if opt.canonical_key in picked:
+                    continue
+                matched = False
+                for raw_cand in (_strip_option_decorations(opt.label), opt.label, opt.value):
+                    spaced_cand = re.sub(r"\s+", " ", raw_cand or "").strip(_OPT_PUNCT_STRIP).lower()
+                    compact_cand = re.sub(r"\s+", "", spaced_cand)
+                    if len(compact_cand) < 2:
+                        continue
+                    if _ASCII_WORD_RE.match(spaced_cand):
+                        if re.search(rf"(?<![a-z0-9_]){re.escape(spaced_cand)}(?![a-z0-9_])", spaced_text):
+                            matched = True
+                            break
+                    elif compact_cand in compact_text:
+                        matched = True
+                        break
+                if matched:
+                    picked.add(opt.canonical_key)
+
+    return picked
+
+
+def detect_repeated_unpicked_ui_options(
+    history: list[Any],
+    *,
+    latest_user_idx: int,
+    min_streak: int = 3,
+    max_scan_turns: int = 12,
+) -> list[tuple[str, int]]:
+    """Detect interactive `````ui`` options repeatedly offered and left unpicked across consecutive turns.
+
+    Groups messages by ``ASSISTANT`` text reply paired with all subsequent consecutive human ``USER``
+    messages (taking the union of picked options per group so consecutive user messages never double-count),
+    ignores ``TOOL``/``SYSTEM``/cronjob/system messages, stops at the latest compacted scaffold boundary,
+    and skips options marked ``sticky: true`` as well as multilingual reroll/more-options items.
+
+    Args:
+        history: Uncollapsed chronological message list (before ``prepare_history_for_llm``).
+        latest_user_idx: Index of the active user message in ``history``.
+        min_streak: Minimum consecutive unpicked turns required to report an option (<= 0 disables).
+        max_scan_turns: Maximum number of assistant-user turn groups to inspect backwards.
+
+    Returns:
+        List of ``(option_label, streak)`` pairs in display order from the latest assistant `````ui`` block.
+    """
+    if min_streak <= 0 or max_scan_turns <= 0 or not history:
+        return []
+    if latest_user_idx <= 0 or latest_user_idx >= len(history):
+        return []
+    if not is_human_user_message(history[latest_user_idx]):
+        return []
+
+    # Do not scan across compacted scaffold boundaries.
+    start_idx = 0
+    for idx in range(latest_user_idx - 1, -1, -1):
+        if is_scaffold_message(history[idx]):
+            start_idx = idx + 1
+            break
+    window = history[start_idx : latest_user_idx + 1]
+
+    # Group by ASSISTANT text message -> list of following consecutive human USER messages.
+    turn_groups: list[tuple[Any, list[Any]]] = []
+    current_assistant: Any = None
+    current_users: list[Any] = []
+    for msg in window:
+        role = getattr(msg, "role", None)
+        if role == MessageRole.ASSISTANT:
+            msg_type = getattr(msg, "type", MessageType.TEXT)
+            sender = getattr(msg, "sender", "")
+            content = (getattr(msg, "content", None) or "").strip()
+            if msg_type != MessageType.TEXT or sender == "Notification" or not content:
+                continue
+            if current_assistant is not None and current_users:
+                turn_groups.append((current_assistant, current_users))
+            current_assistant = msg
+            current_users = []
+        elif is_human_user_message(msg):
+            if current_assistant is not None:
+                current_users.append(msg)
+
+    if current_assistant is not None and current_users:
+        turn_groups.append((current_assistant, current_users))
+
+    if not turn_groups:
+        return []
+
+    last_assistant, last_users = turn_groups[-1]
+    opts_last = extract_ui_option_entries(getattr(last_assistant, "content", None))
+    if not opts_last:
+        return []
+
+    picked_last: set[str] = set()
+    for u_msg in last_users:
+        picked_last |= _selected_option_keys(u_msg, opts_last, check_free_mention=True)
+
+    candidates: list[UiOptionEntry] = []
+    seen_keys: set[str] = set()
+    for opt in opts_last:
+        if opt.sticky or _is_reroll_option(opt) or opt.canonical_key in picked_last:
+            continue
+        if opt.canonical_key in seen_keys:
+            continue
+        seen_keys.add(opt.canonical_key)
+        candidates.append(opt)
+
+    if not candidates:
+        return []
+
+    streaks: dict[str, int] = {opt.canonical_key: 1 for opt in candidates}
+    active_keys: set[str] = set(streaks.keys())
+
+    prior_groups = turn_groups[:-1]
+    if max_scan_turns > 1:
+        prior_groups = prior_groups[-(max_scan_turns - 1) :]
+    else:
+        prior_groups = []
+
+    for prev_assistant, prev_users in reversed(prior_groups):
+        if not active_keys:
+            break
+        opts_k = extract_ui_option_entries(getattr(prev_assistant, "content", None))
+        if not opts_k:
+            break
+        keys_k = {opt.canonical_key for opt in opts_k if not opt.sticky}
+        picked_k: set[str] = set()
+        for u_msg in prev_users:
+            picked_k |= _selected_option_keys(u_msg, opts_k, check_free_mention=False)
+
+        still_active: set[str] = set()
+        for key in active_keys:
+            if key in keys_k and key not in picked_k:
+                streaks[key] += 1
+                still_active.add(key)
+        active_keys = still_active
+
+    return [(opt.label, streaks[opt.canonical_key]) for opt in candidates if streaks[opt.canonical_key] >= min_streak]
+
+
+def format_stale_ui_options_constraint(stale_options: list[tuple[str, int]]) -> str:
+    """Format a compact, domain-agnostic XML constraint block for repeatedly unpicked `````ui`` options."""
+    if not stale_options:
+        return ""
+    formatted_items: list[str] = []
+    for label, streak in stale_options:
+        safe_label = re.sub(r"[\r\n]+", " ", str(label)).replace("<", "＜").replace(">", "＞").strip()
+        if safe_label:
+            formatted_items.append(f'"{safe_label}" ({streak} turns unpicked)')
+    if not formatted_items:
+        return ""
+    items_str = "; ".join(formatted_items)
+    return (
+        "<ui_options_constraint>\n"
+        f"Repeatedly unpicked ```ui options: {items_str}.\n"
+        "Do NOT repeat these options in your next ```ui block unless the user explicitly asks for them "
+        "or they are persistent navigation actions marked `sticky: true`. Replace them with fresh, context-relevant "
+        "alternatives or offer fewer options.\n"
+        "</ui_options_constraint>"
+    )

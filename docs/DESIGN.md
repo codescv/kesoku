@@ -268,6 +268,41 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
    `WARNING` by default (`KESOKU_VERBOSE_HTTP=1` restores `INFO`). `get_kesoku_version()` is shared by `app/adapter.py`
    and `cli/entrypoint.py`, which logs `Kesoku v<version> starting (pid <pid>)` on foreground service start.
 
+### 2.11 WeChat Attachment Grace Merge & Stale UI Option Constraints (v0.3.40)
+
+1. **WeChat attachment-only grace merge & crash-safe persistence (`config.py`, `gateway/chatbot/wechat/adapter.py`)**:
+   - `WechatConfig.attachment_only_grace_seconds` (default `15.0`, range `0.0–300.0`, `0` disables) holds inbound
+     textless `ITEM_IMAGE`/`ITEM_VIDEO`/`ITEM_FILE` messages (explicitly excluding `ITEM_VOICE` and quoted media
+     replies) keyed by `(channel_id, sender_id)` so a follow-up text message merges into a single turn (one session
+     resolution, one concurrent attachment download, one DB message).
+   - Synchronous pre-await registration in `_process_message()` eliminates prompt/role async reordering races, while
+     per-key `_inflight_flushes` FIFO task chaining prevents late text or slash commands from overtaking an active
+     media-download flush. Consecutive attachments extend the timer up to `max(grace * 3.0, 45.0)` seconds and flush
+     immediately upon reaching `MAX_BUFFERED_ATTACHMENTS` (20); slash commands flush buffered attachments before
+     executing.
+   - `_PendingBatchStore` persists active `buffering` and `flushing` batches atomically (`mkstemp` + `os.replace`,
+     mode `0600`, keyed by `batch_id`) to `.wechat_pending_attachments_<chatbot_id>.json` under `agent_working_dir`
+     with **at-least-once** delivery semantics: entries transition to `state="flushing"` on disk while downloading and
+     are removed only after `ingest_message()` returns normally (`CancelledError` preserves them on disk for
+     `start()` startup replay of entries ≤ 24h old; non-cancellation poison errors are logged and dropped). `stop()`
+     also sets `_stopping` and performs a best-effort bounded drain (`5.0s`) before closing `_send_session`.
+2. **Server-side cross-turn stale ```` ```ui ```` option constraint (`config.py`, `utils/ui_markup.py`, `agent/turn_executor.py`)**:
+   - `AgentConfig.stale_ui_option_streak` (default `3`, range `0–20`, `0` disables) activates a domain-agnostic
+     staleness detector over uncollapsed session history before `prepare_history_for_llm()`.
+   - Structured ```` ```ui ```` options accept an optional `sticky: true` boolean flag for persistent navigation items.
+     `extract_ui_option_entries()` strictly reuses `find_first_ui_block()` (matching gateway rendering and
+     `is_clicked_option()`) with legacy `[question: ...]` fallback only when no ```` ```ui ```` block exists.
+   - `detect_repeated_unpicked_ui_options()` groups turns by `ASSISTANT` text reply paired with all subsequent
+     consecutive human `USER` messages (shared `is_human_user_message()` / `is_scaffold_message()` predicates exclude
+     `cronjob`/`system`, stop at compacted scaffold boundaries, and union picks per group so consecutive user messages
+     never double-count). It skips `sticky: true` items and multilingual reroll/more-options entries, normalizes
+     subtitle/badge tweaks into a canonical key, and honors picks via `metadata.ui_pick.choices`, numeric replies,
+     multiselect/exact text, and current-turn explicit free-text mentions.
+   - `TurnExecutor` computes `stale_ui_options_suffix` once on R1 in `_FrozenContextPrefix` (recomputing only when
+     `frozen_key` changes on interruption merge) and appends `<ui_options_constraint>` after `</current_message>` on
+     the active user message only — keeping System Prompt, `prepared_all[:-1]` explicit cache prefixes, and R2..RN
+     frozen prefixes byte-identical.
+
 ---
 
 ## 3. Evaluation Benchmark & Headless Testing (`src/kesoku/testing/`, `benchmarks/kesoku_bench/`)

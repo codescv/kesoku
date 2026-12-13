@@ -78,6 +78,9 @@ subagent_max_per_turn = 3
 subagent_shell_timeout_seconds = 120
 subagent_model_name = ""
 
+# Consecutive turns an interactive ```ui option can go unpicked before reminding the model to drop or replace it (0 disables).
+# stale_ui_option_streak = 3
+
 # Optional: inline media handlers. The agent writes a fenced ```media YAML block (`kind: ...` plus fields) in its
 # final reply; the matching handler starts while the reply is still streaming (argv executed without a shell, cwd
 # = AWD, same AWD / STAGING_DIR / USER_TURN / KESOKU_DEFERRED_MEDIA environment as run_shell_command) and the
@@ -232,6 +235,10 @@ base_url = "https://ilinkai.weixin.qq.com"
 
 # Optional path to custom system prompt file relative to agent working directory.
 # sys_prompt_file = "memory/wechat_prompt.md"
+
+# Grace window in seconds to hold an attachment-only inbound message (image/video/file)
+# so a follow-up text message can merge into the same turn (0 disables).
+# attachment_only_grace_seconds = 15.0
 
 
 # App channel (optional): the engine host keeps ONE outbound WebSocket to a relay that serves app clients.

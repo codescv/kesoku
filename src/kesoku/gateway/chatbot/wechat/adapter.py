@@ -6,6 +6,7 @@ Provides command-line pairing via barcode and supports text and media messages.
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
 import mimetypes
@@ -13,18 +14,19 @@ import os
 import re
 import secrets
 import ssl
+import tempfile
 import textwrap
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import aiohttp
 import certifi
 import qrcode
 
-from kesoku.config import WechatConfig, get_config
+from kesoku.config import WechatConfig, get_config, resolve_gateway_default_role
 from kesoku.constants import MessageRole, MessageStatus, MessageType
 from kesoku.db import Message
 from kesoku.gateway.attachment_manager import AttachmentManager
@@ -78,6 +80,10 @@ TYPING_MAX_DURATION_SECONDS = 600.0
 TYPING_MAX_CONSECUTIVE_ERRORS = 3
 ATTACHMENT_DOWNLOAD_CONCURRENCY = 6
 WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES = 5 * 1024 * 1024
+MAX_BUFFERED_ATTACHMENTS = 20
+PENDING_BATCH_MAX_AGE_SECONDS = 24 * 3600  # Restart replay cutoff (CDN tickets stale past 24h)
+MIN_ATTACHMENT_MAX_HOLD_SECONDS = 45.0
+STOP_FLUSH_TIMEOUT_SECONDS = 5.0
 
 _WECHAT_TOOL_LABELS: dict[str, str] = {
     "web_search": "🔍 正在联网查询…",
@@ -111,6 +117,161 @@ class _WechatTurnProgress:
     has_new_tool_call: bool = False
     timer_task: asyncio.Task[None] | None = None
     closed: bool = False
+
+
+@dataclass
+class _PendingAttachmentBatch:
+    """Buffered or in-flight WeChat attachment batch held for follow-up text merging."""
+
+    batch_id: str
+    channel_id: str
+    sender_id: str
+    chat_type: str
+    context_token: str
+    message_ids: list[str]
+    items: list[dict[str, Any]]
+    first_timestamp: float
+    last_timestamp: float
+    generation: int = 0
+    state: Literal["buffering", "flushing"] = "buffering"
+    merged_text: str = ""
+    timer_task: asyncio.Task[None] | None = None
+
+
+def _has_graceable_media_item(item_list: list[dict[str, Any]]) -> bool:
+    """Return True if item_list contains at least one image/video/file attachment eligible for grace merging.
+
+    Voice messages (ITEM_VOICE) are intentionally excluded: a voice note is a complete utterance and must
+    never incur an artificial grace delay.
+    """
+    return any(item.get("type") in (ITEM_IMAGE, ITEM_VIDEO, ITEM_FILE) for item in item_list)
+
+
+class _PendingBatchStore:
+    """Atomic JSON persistence (mode 0600, keyed by batch_id) for buffering & flushing WeChat batches."""
+
+    def __init__(self, persist_path: str | None) -> None:
+        """Initialize the pending batch store with an optional disk path."""
+        self._path = persist_path
+
+    @property
+    def path(self) -> str | None:
+        """Return the configured persistence file path, or None when in-memory only."""
+        return self._path
+
+    @staticmethod
+    def _serialize_batch(batch: _PendingAttachmentBatch) -> dict[str, Any]:
+        """Convert a batch into a JSON-serializable dictionary."""
+        return {
+            "batch_id": batch.batch_id,
+            "channel_id": batch.channel_id,
+            "sender_id": batch.sender_id,
+            "chat_type": batch.chat_type,
+            "context_token": batch.context_token,
+            "message_ids": list(batch.message_ids),
+            "items": list(batch.items),
+            "first_timestamp": float(batch.first_timestamp),
+            "last_timestamp": float(batch.last_timestamp),
+            "state": batch.state,
+            "merged_text": batch.merged_text,
+        }
+
+    def save(
+        self,
+        buffering: dict[tuple[str, str], _PendingAttachmentBatch],
+        flushing: dict[str, _PendingAttachmentBatch],
+    ) -> None:
+        """Atomically persist all active buffering and in-flight flushing batches (mkstemp + os.replace)."""
+        if not self._path:
+            return
+        payload: dict[str, dict[str, Any]] = {}
+        for batch in buffering.values():
+            payload[batch.batch_id] = self._serialize_batch(batch)
+        for batch_id, batch in flushing.items():
+            payload[batch_id] = self._serialize_batch(batch)
+
+        if not payload and not os.path.exists(self._path):
+            return
+
+        tmp_path: str | None = None
+        try:
+            parent_dir = os.path.dirname(self._path) or "."
+            os.makedirs(parent_dir, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(prefix=".wechat_pending_", suffix=".tmp", dir=parent_dir)
+            secure_file_permissions(tmp_path)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._path)
+            tmp_path = None
+            secure_file_permissions(self._path)
+        except Exception as e:
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+            logger.warning("WeChat: Failed to save pending attachment batches: %s", e)
+
+    def load_all(self, *, now: float | None = None) -> list[_PendingAttachmentBatch]:
+        """Load all persisted batches (both `buffering` and `flushing`), dropping corrupt/expired (>24h) entries."""
+        if not self._path or not os.path.exists(self._path):
+            return []
+        try:
+            with open(self._path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception as e:
+            logger.warning("WeChat: Failed to load pending attachment batches: %s", e)
+            return []
+
+        if not isinstance(raw, dict):
+            return []
+
+        cutoff_now = time.time() if now is None else float(now)
+        loaded: list[_PendingAttachmentBatch] = []
+        for raw_key, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                batch_id = str(entry.get("batch_id") or raw_key or "").strip()
+                channel_id = str(entry.get("channel_id") or "").strip()
+                sender_id = str(entry.get("sender_id") or "").strip()
+                chat_type = str(entry.get("chat_type") or "dm").strip() or "dm"
+                context_token = str(entry.get("context_token") or "").strip()
+                raw_items = entry.get("items")
+                if not batch_id or not channel_id or not sender_id:
+                    continue
+                if not isinstance(raw_items, list) or not raw_items or not all(isinstance(i, dict) for i in raw_items):
+                    continue
+                first_ts = float(entry["first_timestamp"])
+                last_ts = float(entry.get("last_timestamp", first_ts))
+                if cutoff_now - first_ts > PENDING_BATCH_MAX_AGE_SECONDS:
+                    continue
+                raw_ids = entry.get("message_ids") or []
+                message_ids = [str(m) for m in raw_ids if str(m)] if isinstance(raw_ids, list) else []
+                raw_state = str(entry.get("state") or "buffering").strip().lower()
+                state: Literal["buffering", "flushing"] = "flushing" if raw_state == "flushing" else "buffering"
+                merged_text = str(entry.get("merged_text") or "")
+                loaded.append(
+                    _PendingAttachmentBatch(
+                        batch_id=batch_id,
+                        channel_id=channel_id,
+                        sender_id=sender_id,
+                        chat_type=chat_type,
+                        context_token=context_token,
+                        message_ids=message_ids,
+                        items=list(raw_items),
+                        first_timestamp=first_ts,
+                        last_timestamp=last_ts,
+                        generation=0,
+                        state=state,
+                        merged_text=merged_text,
+                    )
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+
+        loaded.sort(key=lambda b: (b.first_timestamp, b.last_timestamp, b.batch_id))
+        return loaded
 
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
@@ -697,13 +858,28 @@ class WechatChatbot(Chatbot):
             )
 
         self._running = False
+        self._stopping = False
         self._poll_session_val: aiohttp.ClientSession | None = None
         self._send_session_val: aiohttp.ClientSession | None = None
 
         persist_path = None
+        pending_persist_path = None
         if cfg.agent_working_dir:
             persist_path = os.path.join(cfg.agent_working_dir, ".wechat_context_tokens.json")
+            safe_chatbot_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.chatbot_id.strip() or "wechat").strip("._")
+            if not safe_chatbot_id:
+                safe_chatbot_id = "wechat"
+            pending_persist_path = os.path.join(
+                cfg.agent_working_dir,
+                f".wechat_pending_attachments_{safe_chatbot_id}.json",
+            )
         self._token_store = ContextTokenStore(persist_path)
+        self._pending_store = _PendingBatchStore(pending_persist_path)
+        self._pending_attachment_batches: dict[tuple[str, str], _PendingAttachmentBatch] = {}
+        self._flushing_batches: dict[str, _PendingAttachmentBatch] = {}
+        self._inflight_flushes: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._attachment_max_hold_min: float = MIN_ATTACHMENT_MAX_HOLD_SECONDS
+        self._stop_drain_task: asyncio.Task[None] | None = None
         self._typing_cache = TypingTicketCache()
         self._dedup = MessageDeduplicator()
 
@@ -779,6 +955,7 @@ You are interacting with the user via WeChat (Weixin).
     async def start(self) -> None:
         """Start the WeChat bot and Gateway listener subscriber loop."""
         self._running = True
+        self._stopping = False
         self._listener_task = self.spawn_subscriber_task()
 
         ssl_ctx = None
@@ -795,13 +972,15 @@ You are interacting with the user via WeChat (Weixin).
             timeout=aiohttp.ClientTimeout(total=None),
         )
 
+        await self._replay_persisted_batches()
         self.listener.start()
         logger.info(f"WeChat bot '{self.chatbot_id}' successfully connected.")
         await self._listener_task
 
     def stop(self) -> None:
-        """Stop the WeChat bot and disconnect sessions."""
+        """Stop the WeChat bot, best-effort flush pending attachment batches, and disconnect sessions."""
         self._running = False
+        self._stopping = True
         for task in list(self._typing_tasks.values()):
             if not task.done():
                 task.cancel()
@@ -811,10 +990,62 @@ You are interacting with the user via WeChat (Weixin).
         super().stop()
         if self.listener:
             self.listener.stop()
-        if self._poll_session and not self._poll_session.closed:
-            asyncio.create_task(self._poll_session.close())
-        if self._send_session and not self._send_session.closed:
-            asyncio.create_task(self._send_session.close())
+
+        poll_session = self._poll_session
+        send_session = self._send_session
+
+        try:
+            asyncio.get_running_loop()
+            has_loop = True
+        except RuntimeError:
+            has_loop = False
+
+        if not has_loop:
+            for batch in self._pending_attachment_batches.values():
+                if batch.timer_task is not None and not batch.timer_task.done():
+                    batch.timer_task.cancel()
+                    batch.timer_task = None
+            return
+
+        flush_tasks: list[asyncio.Task[None]] = []
+        for batch_key in list(self._pending_attachment_batches.keys()):
+            task = self._pop_and_start_flush_sync(batch_key)
+            if task is not None:
+                flush_tasks.append(task)
+        for task in list(self._inflight_flushes.values()):
+            if not task.done() and task not in flush_tasks:
+                flush_tasks.append(task)
+
+        if poll_session and not poll_session.closed:
+            asyncio.create_task(poll_session.close())
+
+        if flush_tasks:
+            self._stop_drain_task = asyncio.create_task(
+                self._drain_flushes_and_close_send_session(flush_tasks, send_session)
+            )
+        elif send_session and not send_session.closed:
+            asyncio.create_task(send_session.close())
+
+    async def _drain_flushes_and_close_send_session(
+        self,
+        flush_tasks: list[asyncio.Task[None]],
+        send_session: aiohttp.ClientSession | None,
+    ) -> None:
+        """Await best-effort shutdown flush tasks up to timeout before closing the send session."""
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*flush_tasks, return_exceptions=True),
+                timeout=STOP_FLUSH_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning(
+                "WeChat: timed out after %.1fs draining %d pending attachment batch(es) during stop()",
+                STOP_FLUSH_TIMEOUT_SECONDS,
+                len(flush_tasks),
+            )
+        finally:
+            if send_session and not send_session.closed:
+                await send_session.close()
 
     async def _handle_slash_command(self, chat_id: str, cmd_text: str, sender_id: str) -> None:
         """Process text-based slash commands for WeChat."""
@@ -1020,52 +1251,68 @@ You are interacting with the user via WeChat (Weixin).
         )
         self._start_typing(dto.channel_id, sender_id=dto.sender_id, context_token=context_token)
 
-    async def _process_message(self, message: dict[str, Any]) -> None:
-        sender_id = str(message.get("from_user_id") or "").strip()
-        if not sender_id or sender_id == self._account_id:
+    async def _await_inflight_flush(self, prev_flush: asyncio.Task[None] | None) -> None:
+        """Wait for a preceding inflight flush task without propagating its failure to later messages."""
+        if prev_flush is None or prev_flush.done():
             return
-
-        message_id = str(message.get("message_id") or "").strip()
-        if message_id and self._dedup.is_duplicate(message_id):
+        if prev_flush is asyncio.current_task():
             return
+        try:
+            await asyncio.shield(prev_flush)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise
+        except Exception:
+            pass
 
-        item_list = message.get("item_list") or []
-        text = _extract_text(item_list)
-
-        chat_type, effective_chat_id = _guess_chat_type(message, self._account_id)
-        channel_id = effective_chat_id
-
-        # Compile prompt
+    async def _ingest_wechat_turn(
+        self,
+        *,
+        sender_id: str,
+        channel_id: str,
+        chat_type: str,
+        text: str,
+        message_id: str,
+        merged_message_ids: list[str],
+        context_token: str,
+        timestamp: float,
+        raw_message: dict[str, Any],
+    ) -> None:
+        """Lazily resolve prompt/role and ingest a finalized WeChat turn into Gateway."""
         custom_prompt = await self._compile_custom_prompt(channel_id, chat_type)
 
-        # Resolve channel role
         db_role = await self.gateway.db.get_channel_role(self.chatbot_id, channel_id)
         if isinstance(db_role, str):
             role = db_role
         else:
-            from kesoku.config import resolve_gateway_default_role
-
             role = resolve_gateway_default_role(self.gateway, self.chatbot_id)
 
-        context_token = str(message.get("context_token") or "").strip()
+        raw_metadata: dict[str, Any] = {
+            "wechat_message_id": message_id,
+            "chat_type": chat_type,
+            "context_token": context_token,
+        }
+        if len(merged_message_ids) > 1:
+            raw_metadata["wechat_merged_message_ids"] = list(merged_message_ids)
 
         dto = InboundMessageDTO(
             sender_id=sender_id,
             channel_id=channel_id,
             text=text,
             message_id=message_id,
-            timestamp=time.time(),
-            raw_metadata={
-                "wechat_message_id": message_id,
-                "chat_type": chat_type,
-                "context_token": context_token,
-            },
+            timestamp=timestamp,
+            raw_metadata=raw_metadata,
             custom_prompt=custom_prompt,
             role=role,
         )
 
         async def reply_func(reply_text: str) -> None:
-            msg_context_token = context_token or self._token_store.get(self._account_id, sender_id)
+            msg_context_token = (
+                context_token
+                or self._token_store.get(self._account_id, channel_id)
+                or self._token_store.get(self._account_id, sender_id)
+            )
             client_id = f"kesoku-wechat-cmd-{uuid.uuid4().hex}"
             try:
                 await self.send_client.send_message(
@@ -1077,7 +1324,310 @@ You are interacting with the user via WeChat (Weixin).
             except Exception as e:
                 logger.error(f"WeChat: failed to send command reply: {e}")
 
-        await self.ingest_message(dto, raw_message=message, reply_callback=reply_func)
+        await self.ingest_message(dto, raw_message=raw_message, reply_callback=reply_func)
+
+    async def _flush_attachment_batch(self, batch: _PendingAttachmentBatch) -> None:
+        """Build the synthetic raw payload for ``batch`` and ingest it into Gateway."""
+        raw_message: dict[str, Any] = {
+            "from_user_id": batch.sender_id,
+            "item_list": list(batch.items),
+            "context_token": batch.context_token,
+            "message_id": batch.message_ids[-1] if batch.message_ids else "",
+        }
+        if batch.chat_type == "group":
+            raw_message["room_id"] = batch.channel_id
+        else:
+            raw_message["to_user_id"] = self._account_id
+
+        await self._ingest_wechat_turn(
+            sender_id=batch.sender_id,
+            channel_id=batch.channel_id,
+            chat_type=batch.chat_type,
+            text=batch.merged_text,
+            message_id=batch.message_ids[-1] if batch.message_ids else "",
+            merged_message_ids=list(batch.message_ids),
+            context_token=batch.context_token,
+            timestamp=batch.last_timestamp,
+            raw_message=raw_message,
+        )
+
+    async def _safe_flush_attachment_batch(self, batch: _PendingAttachmentBatch) -> None:
+        """Flush a batch with at-least-once disk cleanup semantics.
+
+        Removes the batch from ``_flushing_batches`` and disk only after ``ingest_message`` returns normally
+        (or after logging a non-cancellation permanent failure to prevent poison-pill restart loops). On
+        ``asyncio.CancelledError``, leaves the ``flushing`` entry intact on disk for startup replay.
+        """
+        try:
+            await self._flush_attachment_batch(batch)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "WeChat: failed to flush pending attachment batch %s for (%s, %s); dropping poison batch",
+                batch.batch_id,
+                _safe_id(batch.channel_id),
+                _safe_id(batch.sender_id),
+            )
+            self._flushing_batches.pop(batch.batch_id, None)
+            self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+            return
+        self._flushing_batches.pop(batch.batch_id, None)
+        self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+
+    async def _run_flush_with_barrier(
+        self,
+        batch_key: tuple[str, str],
+        batch: _PendingAttachmentBatch,
+        prev_flush: asyncio.Task[None] | None,
+    ) -> None:
+        """Execute a popped batch flush while maintaining the per-(channel, sender) FIFO ordering barrier."""
+        current = asyncio.current_task()
+        try:
+            await self._await_inflight_flush(prev_flush)
+            await self._safe_flush_attachment_batch(batch)
+        finally:
+            if current is not None and self._inflight_flushes.get(batch_key) is current:
+                self._inflight_flushes.pop(batch_key, None)
+
+    def _pop_and_start_flush_sync(self, batch_key: tuple[str, str]) -> asyncio.Task[None] | None:
+        """Synchronously pop a buffered batch, persist it as flushing, and launch its ordered flush task."""
+        batch = self._pending_attachment_batches.pop(batch_key, None)
+        if batch is None:
+            return None
+        batch.generation += 1
+        if batch.timer_task is not None and not batch.timer_task.done():
+            batch.timer_task.cancel()
+        batch.timer_task = None
+        batch.state = "flushing"
+        self._flushing_batches[batch.batch_id] = batch
+        self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+        prev_flush = self._inflight_flushes.get(batch_key)
+        task = asyncio.create_task(self._run_flush_with_barrier(batch_key, batch, prev_flush))
+        self._inflight_flushes[batch_key] = task
+        return task
+
+    async def _grace_timer_fire(self, batch_key: tuple[str, str], expected_gen: int, delay: float) -> None:
+        """Wait for the grace period, then synchronously transition the batch to flushing and ingest it."""
+        try:
+            await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            return
+
+        # Synchronous critical section (zero awaits):
+        batch = self._pending_attachment_batches.get(batch_key)
+        if batch is None or batch.generation != expected_gen:
+            return
+        self._pending_attachment_batches.pop(batch_key, None)
+        batch.timer_task = None
+        batch.state = "flushing"
+        self._flushing_batches[batch.batch_id] = batch
+        self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+        prev_flush = self._inflight_flushes.get(batch_key)
+        current = asyncio.current_task()
+        if current is not None:
+            self._inflight_flushes[batch_key] = current
+        try:
+            await self._await_inflight_flush(prev_flush)
+            await self._safe_flush_attachment_batch(batch)
+        finally:
+            if current is not None and self._inflight_flushes.get(batch_key) is current:
+                self._inflight_flushes.pop(batch_key, None)
+
+    async def _replay_persisted_batches(self) -> int:
+        """Replay unexpired persisted attachment batches (both buffering and flushing) on startup."""
+        had_file = bool(self._pending_store.path and await async_exists(self._pending_store.path))
+        batches = self._pending_store.load_all()
+        if not batches:
+            if had_file:
+                self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+            return 0
+
+        for batch in batches:
+            batch.state = "flushing"
+            self._flushing_batches[batch.batch_id] = batch
+        # Prune expired/corrupt entries immediately while preserving all valid batches as flushing.
+        self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+
+        replayed = 0
+        for batch in batches:
+            if batch.context_token:
+                self._token_store.set(self._account_id, batch.channel_id, batch.context_token)
+            await self._safe_flush_attachment_batch(batch)
+            replayed += 1
+        return replayed
+
+    async def _process_message(self, message: dict[str, Any]) -> None:
+        """Process one inbound WeChat message with synchronous attachment grace buffering and ordering barriers."""
+        # --- Synchronous critical section (zero awaits before buffer registration / merge / pop) ---
+        sender_id = str(message.get("from_user_id") or "").strip()
+        if not sender_id or sender_id == self._account_id:
+            return
+
+        message_id = str(message.get("message_id") or "").strip()
+        if message_id and self._dedup.is_duplicate(message_id):
+            return
+
+        item_list = list(message.get("item_list") or [])
+        text = _extract_text(item_list)
+        chat_type, channel_id = _guess_chat_type(message, self._account_id)
+        context_token = str(message.get("context_token") or "").strip()
+        if context_token:
+            self._token_store.set(self._account_id, channel_id, context_token)
+
+        batch_key = (channel_id, sender_id)
+        now = time.time()
+        grace = float(self.config.attachment_only_grace_seconds)
+        max_hold = max(grace * 3.0, self._attachment_max_hold_min)
+        is_attachment_only = (not text.strip()) and _has_graceable_media_item(item_list)
+
+        if grace <= 0.0 or self._stopping:
+            prev_flush = self._inflight_flushes.get(batch_key)
+            await self._await_inflight_flush(prev_flush)
+            await self._ingest_wechat_turn(
+                sender_id=sender_id,
+                channel_id=channel_id,
+                chat_type=chat_type,
+                text=text,
+                message_id=message_id,
+                merged_message_ids=[message_id] if message_id else [],
+                context_token=context_token,
+                timestamp=now,
+                raw_message=message,
+            )
+            return
+
+        # Branch 1: Pure image/video/file attachment -> buffer or extend grace timer.
+        if is_attachment_only:
+            batch = self._pending_attachment_batches.get(batch_key)
+            if batch is None:
+                batch = _PendingAttachmentBatch(
+                    batch_id=uuid.uuid4().hex,
+                    channel_id=channel_id,
+                    sender_id=sender_id,
+                    chat_type=chat_type,
+                    context_token=context_token,
+                    message_ids=[message_id] if message_id else [],
+                    items=list(item_list),
+                    first_timestamp=now,
+                    last_timestamp=now,
+                    generation=1,
+                    state="buffering",
+                )
+                self._pending_attachment_batches[batch_key] = batch
+                if len(batch.items) >= MAX_BUFFERED_ATTACHMENTS:
+                    self._pop_and_start_flush_sync(batch_key)
+                    return
+                self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+                batch.timer_task = asyncio.create_task(self._grace_timer_fire(batch_key, batch.generation, grace))
+                return
+
+            batch.items.extend(item_list)
+            if message_id:
+                batch.message_ids.append(message_id)
+            if context_token:
+                batch.context_token = context_token
+            batch.last_timestamp = now
+            batch.generation += 1
+            if batch.timer_task is not None and not batch.timer_task.done():
+                batch.timer_task.cancel()
+            batch.timer_task = None
+
+            remaining_cap = max_hold - max(0.0, now - batch.first_timestamp)
+            if remaining_cap <= 0.0 or len(batch.items) >= MAX_BUFFERED_ATTACHMENTS:
+                self._pop_and_start_flush_sync(batch_key)
+                return
+
+            delay = min(grace, remaining_cap)
+            self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+            batch.timer_task = asyncio.create_task(self._grace_timer_fire(batch_key, batch.generation, delay))
+            return
+
+        # Branch 2: Slash command -> flush any buffered attachments first, wait for completion, then run command.
+        if text.strip().startswith("/"):
+            flush_task = (
+                self._pop_and_start_flush_sync(batch_key)
+                if batch_key in self._pending_attachment_batches
+                else self._inflight_flushes.get(batch_key)
+            )
+            await self._await_inflight_flush(flush_task)
+            await self._ingest_wechat_turn(
+                sender_id=sender_id,
+                channel_id=channel_id,
+                chat_type=chat_type,
+                text=text,
+                message_id=message_id,
+                merged_message_ids=[message_id] if message_id else [],
+                context_token=context_token,
+                timestamp=now,
+                raw_message=message,
+            )
+            return
+
+        # Branch 3: Regular text, text+attachments, or voice -> merge with any buffered batch for this sender.
+        has_payload = bool(text.strip()) or bool(item_list)
+        merged_batch = self._pending_attachment_batches.pop(batch_key, None) if has_payload else None
+        if merged_batch is not None:
+            merged_batch.generation += 1
+            if merged_batch.timer_task is not None and not merged_batch.timer_task.done():
+                merged_batch.timer_task.cancel()
+            merged_batch.timer_task = None
+            merged_batch.state = "flushing"
+            merged_batch.merged_text = text
+            merged_batch.items = [*merged_batch.items, *item_list]
+            if message_id:
+                merged_batch.message_ids.append(message_id)
+            if context_token:
+                merged_batch.context_token = context_token
+            merged_batch.last_timestamp = now
+            self._flushing_batches[merged_batch.batch_id] = merged_batch
+            self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+
+            prev_flush = self._inflight_flushes.get(batch_key)
+            current_task = asyncio.current_task()
+            if current_task is not None:
+                self._inflight_flushes[batch_key] = current_task
+            merged_raw_message = {**message, "item_list": list(merged_batch.items)}
+            try:
+                await self._await_inflight_flush(prev_flush)
+                await self._ingest_wechat_turn(
+                    sender_id=sender_id,
+                    channel_id=channel_id,
+                    chat_type=chat_type,
+                    text=text,
+                    message_id=message_id or (merged_batch.message_ids[-1] if merged_batch.message_ids else ""),
+                    merged_message_ids=list(merged_batch.message_ids),
+                    context_token=merged_batch.context_token,
+                    timestamp=merged_batch.last_timestamp,
+                    raw_message=merged_raw_message,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._flushing_batches.pop(merged_batch.batch_id, None)
+                self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+                raise
+            else:
+                self._flushing_batches.pop(merged_batch.batch_id, None)
+                self._pending_store.save(self._pending_attachment_batches, self._flushing_batches)
+            finally:
+                if current_task is not None and self._inflight_flushes.get(batch_key) is current_task:
+                    self._inflight_flushes.pop(batch_key, None)
+            return
+
+        prev_flush = self._inflight_flushes.get(batch_key)
+        await self._await_inflight_flush(prev_flush)
+        await self._ingest_wechat_turn(
+            sender_id=sender_id,
+            channel_id=channel_id,
+            chat_type=chat_type,
+            text=text,
+            message_id=message_id,
+            merged_message_ids=[message_id] if message_id else [],
+            context_token=context_token,
+            timestamp=now,
+            raw_message=message,
+        )
 
     async def _fetch_typing_ticket(
         self,

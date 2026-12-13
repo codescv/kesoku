@@ -71,7 +71,16 @@ from kesoku.utils.async_fs import async_exists, async_read_text_file, async_writ
 from kesoku.utils.path import PathResolver
 from kesoku.utils.text import strip_injected_blocks, truncate_middle
 from kesoku.utils.time_utils import humanize_gap, load_user_clock, user_local_stamp
-from kesoku.utils.ui_markup import collapse_ui_blocks, extract_ui_options, find_first_ui_block, parse_multi_selection
+from kesoku.utils.ui_markup import (
+    collapse_ui_blocks,
+    detect_repeated_unpicked_ui_options,
+    extract_ui_options,
+    find_first_ui_block,
+    format_stale_ui_options_constraint,
+    is_human_user_message,
+    is_scaffold_message,
+    parse_multi_selection,
+)
 
 if TYPE_CHECKING:
     from kesoku.agent.agent import SessionWorker
@@ -250,14 +259,9 @@ def _escape_xml_attr(value: str) -> str:
 def _find_prev_human_user_timestamp(history: list[Message], current_idx: int) -> float | None:
     """Return timestamp of the last prior non-system/cronjob USER message before `current_idx`, or None."""
     for prev in reversed(history[:current_idx]):
-        meta = prev.metadata or {}
-        if meta.get("is_scaffold") or SCAFFOLD_HEADER in (prev.content or ""):
+        if is_scaffold_message(prev):
             break
-        if prev.role != MessageRole.USER:
-            continue
-        raw_sender = str(prev.sender or "").strip().lower()
-        raw_sender_name = str(meta.get("sender_name") or "").strip().lower()
-        if raw_sender in ("cronjob", "system") or raw_sender_name in ("cronjob", "system"):
+        if not is_human_user_message(prev):
             continue
         return float(prev.timestamp)
     return None
@@ -587,6 +591,8 @@ class _FrozenContextPrefix:
     extra_clock_attrs: str | None = None
     # Clock policy (`realtime` / `fictional`) resolved on R1 from `context/*.md`, reused verbatim on R2..RN.
     clock_policy: str = CLOCK_POLICY_REALTIME
+    # Per-turn constraint suffix appended after `</current_message>` for repeatedly unpicked ```ui options.
+    stale_ui_options_suffix: str = ""
 
 
 @dataclass
@@ -2157,6 +2163,7 @@ class TurnExecutor:
             instructions_prefix = frozen.instructions_prefix
             context_blocks_prefix = frozen.context_blocks_prefix
             clock_policy = frozen.clock_policy
+            stale_ui_options_suffix = frozen.stale_ui_options_suffix
             # Still re-read context entries every round for policy resolution only: a mid-turn `isolated` /
             # `confirm_only` context file must be enforced immediately even though its content is not rendered
             # until the next turn.
@@ -2216,12 +2223,28 @@ class TurnExecutor:
                     logger.warning(f"Failed to build context blocks for session '{self.session_id}': {e}")
 
             context_blocks_prefix += render_mode_prefs_block((current_msg.metadata or {}).get("mode_prefs"))
+
+            stale_ui_options_suffix = ""
+            cfg_agent = getattr(getattr(self.context, "config", None), "agent", None)
+            stale_threshold = int(getattr(cfg_agent, "stale_ui_option_streak", 3) or 0)
+            if stale_threshold > 0:
+                stale_items = detect_repeated_unpicked_ui_options(
+                    history,
+                    latest_user_idx=latest_user_idx,
+                    min_streak=stale_threshold,
+                    max_scan_turns=max(12, stale_threshold),
+                )
+                constraint_block = format_stale_ui_options_constraint(stale_items)
+                if constraint_block:
+                    stale_ui_options_suffix = f"\n{constraint_block}"
+
             self._frozen_context_prefix = _FrozenContextPrefix(
                 key=frozen_key,
                 is_bootstrap=is_bootstrap,
                 instructions_prefix=instructions_prefix,
                 context_blocks_prefix=context_blocks_prefix,
                 clock_policy=clock_policy,
+                stale_ui_options_suffix=stale_ui_options_suffix,
             )
 
         cfg = self.context.config
@@ -2413,7 +2436,7 @@ class TurnExecutor:
             f"{augmented_context_prefix}"
             f"<current_message {current_attrs}>\n"
             f"{copied_msg.content}\n"
-            "</current_message>"
+            f"</current_message>{stale_ui_options_suffix}"
         )
         history[msg_idx] = copied_msg
         latest_user_msg = copied_msg

@@ -478,6 +478,15 @@ class AgentConfig(BaseModel):
         ge=0,
         description="Maximum number of ```media blocks executed per final reply (extra blocks are dropped)",
     )
+    stale_ui_option_streak: int = Field(
+        default=3,
+        ge=0,
+        le=20,
+        description=(
+            "Consecutive turns an interactive ```ui option can go unpicked before injecting a "
+            "per-turn constraint reminding the model to drop or replace it (0 disables)."
+        ),
+    )
 
     @model_validator(mode="after")
     def _validate_inline_media(self) -> "AgentConfig":
@@ -867,6 +876,15 @@ class WechatConfig(BaseModel):
     thinking_level: Literal["minimal", "low", "medium", "high", "xhigh", "max"] | None = Field(
         default=None,
         description="Thinking/reasoning level override for WeChat",
+    )
+    attachment_only_grace_seconds: float = Field(
+        default=15.0,
+        ge=0.0,
+        le=300.0,
+        description=(
+            "Grace window in seconds to hold an attachment-only WeChat inbound message "
+            "(image/video/file) so a follow-up text message can merge into the same turn (0 disables)."
+        ),
     )
 
 
