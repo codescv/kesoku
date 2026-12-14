@@ -67,7 +67,7 @@
 *   **折叠段落**：`<details><summary>标题</summary>正文</details>`（Discord：`▸ 标题` + 「展开」按钮；其他平台：加粗标题 + 正文）。
 *   **隐藏文本**：`<spoiler>…</spoiler>` 行内隐藏文本（用户点击才显示）。由各平台适配器的 `format_text` 渲染：Discord 转为原生 `||…||`；不支持隐藏文本的平台（CLI、微信、Google Chat）去掉标签、内容直接可见。实现见 `kesoku.utils.text.render_spoilers`。
 *   **`MEMORY_AND_HISTORY_INSTRUCTIONS`**：指导模型如何读写 SQLite 数据库中的结构化记忆条目。
-*   **`SESSION_NOTES_INSTRUCTIONS`**：说明每回合注入的 `<context name="...">` 块（见第 7 节）、如何用 `update_file` 维护 `$STAGING_DIR/notes.md`，以及 `$STAGING_DIR/context/` 下的文件由工具维护、禁止用 `update_file` 编辑。
+*   **`SESSION_RULES_INSTRUCTIONS`**：说明每回合注入的 `<context name="...">` 块（见第 7 节）、如何用原生工具 `manage_rules` 维护会话规则（`$STAGING_DIR/game/rules.json` + `$STAGING_DIR/context/50-rules.md`，单条上限 600 UTF-8 字节），以及 `$STAGING_DIR/context/` 与 `$STAGING_DIR/game/` 下的文件由引擎/工具维护、禁止用 `update_file` 直接编辑。
 *   **`FILE_TOOL_INSTRUCTIONS`**：用 `read_file(file_name, start_line, end_line)` 代替 `cat`/`head`/`sed -n` 读文件；省略 `old_content` 调用 `update_file(file_name, new_content=...)` 创建文件；编辑时从 `read_file` 输出中原样复制一小段唯一的文本（去掉 `N: ` 行号前缀）；被截断的 shell 输出用 `read_file` 分页查看。
 *   **`BACKGROUND_EXECUTION_INSTRUCTIONS`**：指导模型在遇到耗时较长的 background 终端命令时，如何优雅地向用户发送中间提示并立即结束本回合，等待系统后台完成通知。
 
@@ -93,8 +93,8 @@
 
 1.  `<instructions>`：当前角色的 `roles/{role}/preferences.md`（每回合）。
 2.  `<context name="...">` 块（每回合，见 `kesoku.agent.context_dir`）：
-    *   `<context name="notes">`：会话置顶笔记，读取自 `$STAGING_DIR/notes.md`（Agent 可用 `update_file` 编辑）。
-    *   `$STAGING_DIR/context/*.md` 中每个文件一个块，按文件名排序。块名为去掉开头数字序号（`20-`、`05_`）和 `.md` 后的文件名，例如 `20-scene.md` → `<context name="scene">`。这些文件由工具/技能写入，Agent 不得编辑。 块名 `notes` 保留给置顶笔记：`context/notes.md`（或 `NN-notes.md`）会被渲染为 `<context name="notes-1">` 并记录 warning。
+    *   系统快照块（`running_jobs`、`staging_artifacts`）排在最前。
+    *   `$STAGING_DIR/context/*.md` 中每个文件一个块，按文件名排序。块名为去掉开头数字序号（`20-`、`05_`）和 `.md` 后的文件名，例如 `20-scene.md` → `<context name="scene">`，`50-rules.md` → `<context name="rules">`（由 `$STAGING_DIR/game/rules.json` 渲染，最多 20 条生效规则、10 条墓碑、60 行与 5500 字符渲染器预算，无 YAML frontmatter）。这些文件由引擎/工具写入，Agent 不得直接编辑。
     *   预算：单文件上限 6000 字符（截断尾部并追加 `[truncated]`）；总量上限为 `agent.context_dir_max_chars`（默认 20000），超出时从排序列表末尾开始丢弃文件并记录 warning。
 3.  `<facts>`：角色的 `facts.md`（仅当天第一条消息）。
 4.  启动引导 / 自动检索的历史片段，然后是 `<current_message ...>`。

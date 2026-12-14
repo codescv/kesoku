@@ -633,7 +633,7 @@ class _TurnState:
     # User-message count of the session, queried once per turn (not per round / metrics build).
     _turn_count_cache: int | None = None
     # Per-turn frozen rendered prefixes of the latest user message (bootstrap flag, `<instructions>` from
-    # preferences.md, `<context>` blocks from notes.md + context/*.md + state snapshot + mode_prefs). Built on R1 and
+    # preferences.md, `<context>` blocks from context/*.md + state snapshot + mode_prefs). Built on R1 and
     # reused verbatim on R2..RN so the wrapped user message stays byte-identical and the implicit prefix cache keeps
     # hitting. Context policy is still re-resolved from disk every round (see
     # `_inject_context_and_trigger_consolidation`).
@@ -2199,9 +2199,9 @@ class TurnExecutor:
                         except Exception as e:
                             logger.warning(f"Failed to read preferences.md for role '{active_role}': {e}")
 
-            # 2.2. Read per-turn context blocks (R1 of each turn; frozen afterwards): pinned notes
-            # ($STAGING_DIR/notes.md) first, then every $STAGING_DIR/context/*.md in filename order, each rendered as
-            # <context name="...">.
+            # 2.2. Read per-turn context blocks (R1 of each turn; frozen afterwards): every
+            # $STAGING_DIR/context/*.md in filename order (including 50-rules.md -> <context name="rules">),
+            # each rendered as <context name="...">.
             context_blocks_prefix = ""
             if target_staging_dir:
                 try:

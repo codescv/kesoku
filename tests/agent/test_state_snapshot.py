@@ -163,7 +163,7 @@ def test_human_readable_size() -> None:
 
 
 def test_is_internal_staging_name() -> None:
-    """Kesoku's own files, notes, context/ and dotfiles are internal."""
+    """Kesoku's own files, context/, game/, repo_rules.json and dotfiles are internal."""
     for name in [
         "llm-turn-3.log.yaml",
         "cmd_output_1_ab.txt",
@@ -171,8 +171,9 @@ def test_is_internal_staging_name() -> None:
         "background_job_1.stdout",
         "error_42.txt",
         "turn_1.json",
-        "notes.md",
         "context",
+        "game",
+        "repo_rules.json",
         ".hidden",
     ]:
         assert is_internal_staging_name(name), name
@@ -186,7 +187,8 @@ def test_render_staging_artifacts_missing_or_empty(tmp_path: Path) -> None:
     assert render_staging_artifacts(str(tmp_path / "nope")) is None
     assert render_staging_artifacts(str(tmp_path)) is None
     _touch(tmp_path / "llm-turn-1.log.yaml")
-    _touch(tmp_path / "notes.md")
+    _touch(tmp_path / "game" / "rules.json", "{}")
+    _touch(tmp_path / "game" / ".gm.lock", "")
     _touch(tmp_path / "context" / "10-a.md")
     assert render_staging_artifacts(str(tmp_path)) is None
 
@@ -200,7 +202,7 @@ def test_render_staging_artifacts_filters_and_sorts(tmp_path: Path) -> None:
     _touch(tmp_path / "cmd_output_1.txt", "log")
     _touch(tmp_path / "error_1.txt", "log")
     _touch(tmp_path / ".secret", "x")
-    _touch(tmp_path / "notes.md", "x")
+    _touch(tmp_path / "game" / "rules.json", "{}")
 
     text = render_staging_artifacts(str(tmp_path))
     assert text == (

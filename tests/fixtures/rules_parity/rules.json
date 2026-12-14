@@ -1,0 +1,365 @@
+{
+  "counter": 199,
+  "rules": [
+    {
+      "id": "R1",
+      "version": 2,
+      "scope": "global",
+      "status": "active",
+      "text": "alpha | pipe\r\nsecond line",
+      "turn": 1,
+      "created_at": "2026-12-01T00:00:00+00:00"
+    },
+    {
+      "id": "R2",
+      "version": 1,
+      "scope": "trpg#1",
+      "status": "active",
+      "text": "instance scoped rule",
+      "turn": 2,
+      "created_at": "2026-12-01T00:01:00+00:00"
+    },
+    {
+      "id": "R3",
+      "version": 1,
+      "scope": "trpg",
+      "status": "active",
+      "text": "game scoped rule",
+      "turn": 3,
+      "created_at": "2026-12-01T00:02:00+00:00"
+    },
+    {
+      "id": "R4",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 4",
+      "turn": 4,
+      "created_at": "2026-12-01T00:04:00+00:00"
+    },
+    {
+      "id": "R5",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 5",
+      "turn": 5,
+      "created_at": "2026-12-01T00:05:00+00:00"
+    },
+    {
+      "id": "R6",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 6",
+      "turn": 6,
+      "created_at": "2026-12-01T00:06:00+00:00"
+    },
+    {
+      "id": "R7",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 7",
+      "turn": 7,
+      "created_at": "2026-12-01T00:07:00+00:00"
+    },
+    {
+      "id": "R8",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 8",
+      "turn": 8,
+      "created_at": "2026-12-01T00:08:00+00:00"
+    },
+    {
+      "id": "R9",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 9",
+      "turn": 9,
+      "created_at": "2026-12-01T00:09:00+00:00"
+    },
+    {
+      "id": "R10",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 10",
+      "turn": 10,
+      "created_at": "2026-12-01T00:10:00+00:00"
+    },
+    {
+      "id": "R11",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 11",
+      "turn": 11,
+      "created_at": "2026-12-01T00:11:00+00:00"
+    },
+    {
+      "id": "R12",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 12",
+      "turn": 12,
+      "created_at": "2026-12-01T00:12:00+00:00"
+    },
+    {
+      "id": "R13",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 13",
+      "turn": 13,
+      "created_at": "2026-12-01T00:13:00+00:00"
+    },
+    {
+      "id": "R14",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 14",
+      "turn": 14,
+      "created_at": "2026-12-01T00:14:00+00:00"
+    },
+    {
+      "id": "R15",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 15",
+      "turn": 15,
+      "created_at": "2026-12-01T00:15:00+00:00"
+    },
+    {
+      "id": "R16",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 16",
+      "turn": 16,
+      "created_at": "2026-12-01T00:16:00+00:00"
+    },
+    {
+      "id": "R17",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 17",
+      "turn": 17,
+      "created_at": "2026-12-01T00:17:00+00:00"
+    },
+    {
+      "id": "R18",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 18",
+      "turn": 18,
+      "created_at": "2026-12-01T00:18:00+00:00"
+    },
+    {
+      "id": "R19",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 19",
+      "turn": 19,
+      "created_at": "2026-12-01T00:19:00+00:00"
+    },
+    {
+      "id": "R20",
+      "version": 1,
+      "scope": "global",
+      "status": "active",
+      "text": "active rule number 20",
+      "turn": 20,
+      "created_at": "2026-12-01T00:20:00+00:00"
+    },
+    {
+      "id": "R21",
+      "version": 3,
+      "scope": "global",
+      "status": "active",
+      "pinned": true,
+      "text": "pinned rule first",
+      "turn": 21,
+      "created_at": "2026-12-01T00:21:00+00:00"
+    },
+    {
+      "id": "R22",
+      "version": 1,
+      "scope": "trpg#1",
+      "status": "active",
+      "pinned": true,
+      "text": "pinned rule second",
+      "turn": 22,
+      "created_at": "2026-12-01T00:22:00+00:00"
+    },
+    {
+      "id": "R90",
+      "version": 1,
+      "scope": "galgame",
+      "status": "active",
+      "text": "inactive game hidden rule",
+      "turn": 90,
+      "created_at": "2026-12-01T01:30:00+00:00"
+    },
+    {
+      "id": "R91",
+      "version": 1,
+      "scope": "story_theater",
+      "status": "active",
+      "text": "archived game hidden rule",
+      "turn": 91,
+      "created_at": "2026-12-01T01:31:00+00:00"
+    },
+    {
+      "id": "R101",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 1",
+      "turn": 101,
+      "created_at": "2026-12-01T02:01:00+00:00",
+      "retired_at": "2026-12-01T03:01:00+00:00",
+      "retire_reason": "reason 1"
+    },
+    {
+      "id": "R102",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 2",
+      "turn": 102,
+      "created_at": "2026-12-01T02:02:00+00:00",
+      "retired_at": "2026-12-01T03:02:00+00:00",
+      "retire_reason": "reason 2"
+    },
+    {
+      "id": "R103",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 3 | old\nline",
+      "turn": 103,
+      "created_at": "2026-12-01T02:03:00+00:00",
+      "retired_at": "2026-12-01T03:03:00+00:00",
+      "retire_reason": "reason 3"
+    },
+    {
+      "id": "R104",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 4",
+      "turn": 104,
+      "created_at": "2026-12-01T02:04:00+00:00",
+      "retired_at": "2026-12-01T03:04:00+00:00"
+    },
+    {
+      "id": "R105",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 5",
+      "turn": 105,
+      "created_at": "2026-12-01T02:05:00+00:00",
+      "retired_at": "2026-12-01T03:05:00+00:00",
+      "retire_reason": "reason 5 | pipe"
+    },
+    {
+      "id": "R106",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 6",
+      "turn": 106,
+      "created_at": "2026-12-01T02:06:00+00:00",
+      "retired_at": "2026-12-01T03:06:00+00:00",
+      "retire_reason": "reason 6"
+    },
+    {
+      "id": "R107",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 7",
+      "turn": 107,
+      "created_at": "2026-12-01T02:07:00+00:00",
+      "retired_at": "2026-12-01T03:07:00+00:00",
+      "retire_reason": "reason 7"
+    },
+    {
+      "id": "R108",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 8",
+      "turn": 108,
+      "created_at": "2026-12-01T02:08:00+00:00",
+      "retired_at": "2026-12-01T03:08:00+00:00",
+      "retire_reason": "reason 8"
+    },
+    {
+      "id": "R109",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 9",
+      "turn": 109,
+      "created_at": "2026-12-01T02:09:00+00:00",
+      "retired_at": "2026-12-01T03:09:00+00:00",
+      "retire_reason": "reason 9"
+    },
+    {
+      "id": "R110",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 10",
+      "turn": 110,
+      "created_at": "2026-12-01T02:10:00+00:00",
+      "retired_at": "2026-12-01T03:10:00+00:00",
+      "retire_reason": "reason 10"
+    },
+    {
+      "id": "R111",
+      "version": 1,
+      "scope": "global",
+      "status": "retired",
+      "text": "retired rule 11",
+      "turn": 111,
+      "created_at": "2026-12-01T02:11:00+00:00",
+      "retired_at": "2026-12-01T03:11:00+00:00",
+      "retire_reason": "reason 11"
+    },
+    {
+      "id": "R112",
+      "version": 1,
+      "scope": "trpg",
+      "status": "retired",
+      "text": "retired rule 12",
+      "turn": 112,
+      "created_at": "2026-12-01T02:12:00+00:00",
+      "retired_at": "2026-12-01T03:12:00+00:00",
+      "retire_reason": "reason 12"
+    },
+    {
+      "id": "R199",
+      "version": 1,
+      "scope": "theater#1",
+      "status": "retired",
+      "text": "archived tombstone hidden",
+      "retire_reason": "archived",
+      "turn": 199,
+      "created_at": "2026-12-01T04:00:00+00:00",
+      "retired_at": "2026-12-01T04:01:00+00:00"
+    }
+  ]
+}

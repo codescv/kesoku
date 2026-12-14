@@ -19,6 +19,7 @@ from typing import Any, Protocol
 
 from kesoku.config import AppConfig, KesokuConfig
 from kesoku.db.manager import DatabaseManager
+from kesoku.utils.path import realpath_within
 
 
 @dataclass
@@ -116,16 +117,6 @@ class AppHost(Protocol):
     async def emit_session_event(self, session_id: str, event_type: str, payload: dict[str, Any]) -> int:
         """Persist a sequenced session event in the outbox, broadcast it, and return its `seq`."""
         ...
-
-
-def realpath_within(root: str, candidate: str) -> bool:
-    """Return True when `candidate` resolves (symlinks followed) strictly inside `root`.
-
-    Uses `os.path.realpath` on both paths plus a trailing `os.sep` prefix check, so `/a/bc` is not inside `/a/b`.
-    """
-    real_root = os.path.realpath(root)
-    real_cand = os.path.realpath(candidate)
-    return real_cand.startswith(real_root.rstrip(os.sep) + os.sep)
 
 
 def safe_resolve(root: str, rel_path: str) -> str | None:

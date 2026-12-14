@@ -41,7 +41,7 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
 3. **Deterministic Per-Turn State Snapshots (`src/kesoku/agent/state_snapshot.py`)**:
    - Frozen once per turn in `TurnExecutor._snapshot_cache` to keep the prompt prefix byte-identical across all tool iterations in a turn:
      - `<context name="running_jobs">`: Active and recently finished background jobs from `ActiveJobsRegistry.snapshot(session_id)`.
-     - `<context name="staging_artifacts">`: User-created artifacts in `$STAGING_DIR` (injected once the session has summary nodes; excludes internal `llm-turn-*`, `tool_*`, `err_*`, `background_job_*`, `subagent_*`, `notes.md`, `repo_rules.json`, and `context/`).
+     - `<context name="staging_artifacts">`: User-created artifacts in `$STAGING_DIR` (injected once the session has summary nodes; excludes internal `llm-turn-*`, `tool_*`, `err_*`, `background_job_*`, `subagent_*`, `repo_rules.json`, `context/`, and `game/`).
 4. **User-Steered `/compact [instructions]` (`src/kesoku/cli/commands.py`)**:
    - Compacts all eligible turns down to `protect_tail_turns=1` (falling back to `0` when needed) and passes optional user `focus_instructions` into the Level-0 summarization prompt.
 
@@ -101,8 +101,10 @@ For detailed user and developer guides, see [`docs/en/dev/architecture.md`](en/d
 2. **Sequenced outbox (`outbox.py`, `app_outbox`) & live state mirror (`state_watcher.py`)**: only the adapter allocates
    per-session `seq` for persisted session events (`message.user`, `message.final`, `turn.event`, `media.*`,
    `state.sync`, `session.updated`, `memory.proposal*`); `sync.replay` re-sends them with their original ids, then
-   `sync.done` (or `sync.reset` when the cursor predates retention). `StateWatcher` mirrors `$STAGING_DIR/notes.md`
-   (≤ 64 KiB, paired with `session.notes.get` / `session.notes.put`), `game/rules.json` (prioritized right after `notes.md` so `MAX_STATE_FILES` never starves session house rules), `game/*.json`, and `context/*.md` into
+   `sync.done` (or `sync.reset` when the cursor predates retention). `StateWatcher` mirrors `game/rules.json`
+   (prioritized first so `MAX_STATE_FILES` never starves session rules; managed in-process by `kesoku.agent.rules_store`,
+   the native `manage_rules` tool, and the `rules.update` RPC with 600 UTF-8 B rule cap, 20 active / 10 retired / 60 lines /
+   5500-char 5-stage `context/50-rules.md` budget, and `.gm.lock`), `game/*.json`, and `context/*.md` into
    `session.snapshot` and incremental `state.sync` events. Streaming previews (`stream.delta` / `stream.clear`,
    code-point offsets, per-round buffers) are never sequenced. `stream_min_interval_sec` is registered per chatbot
    (`Gateway.get_stream_min_interval`).

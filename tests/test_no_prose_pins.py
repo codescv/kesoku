@@ -6,7 +6,7 @@ from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
 SELF_PATH = Path(__file__).resolve()
-PROMPT_CONSTANTS = {"SESSION_NOTES_INSTRUCTIONS", "OUTPUT_FORMATTING_INSTRUCTIONS"}
+PROMPT_CONSTANTS = {"SESSION_RULES_INSTRUCTIONS", "OUTPUT_FORMATTING_INSTRUCTIONS"}
 PROMPT_TARGET_RE = re.compile(r"prompt|intro|pref|instruct|skill|game|\.md\b", re.IGNORECASE)
 LINE_COUNT_LOCK_RE = re.compile(r"\bsplitlines\(\)\)\s*==")
 
@@ -43,6 +43,6 @@ def test_prose_pin_scanner_catches_line_lock_and_regex_pin() -> None:
     bad = (
         "def test_bad():\n"
         "    assert len(prompt.splitlines()) == 75\n"
-        "    assert re.search(r'never edit', SESSION_NOTES_INSTRUCTIONS)\n"
+        "    assert re.search(r'never edit', SESSION_RULES_INSTRUCTIONS)\n"
     )
     assert len(_scan_test_source("fake.py", bad)) == 2

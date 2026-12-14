@@ -1,10 +1,10 @@
 """Per-turn context directory injection.
 
-Every turn, the agent injects the session's pinned notes (`$STAGING_DIR/notes.md`) and every Markdown file in
-`$STAGING_DIR/context/` into the latest user message, each wrapped as `<context name="NAME">...</context>`.
-Files in `context/` are maintained by external tools; the agent reads them but does not edit them.
+Every turn, the agent injects every Markdown file in `$STAGING_DIR/context/` into the latest user message,
+each wrapped as `<context name="NAME">...</context>` (including `<context name="rules">` from `50-rules.md`).
+Files in `context/` are maintained by engine/external tools; the agent reads them but does not edit them directly.
 System-generated snapshot blocks (`running_jobs`, `staging_artifacts`; see `kesoku.agent.state_snapshot`) can be
-passed as extra entries and are placed right after `notes`.
+passed as extra entries and are placed before `context/*.md`.
 """
 
 import asyncio
@@ -14,15 +14,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from kesoku.logger import setup_logger
-from kesoku.utils.async_fs import async_exists, async_isdir, async_read_text_file
+from kesoku.utils.async_fs import async_isdir, async_read_text_file
 
 logger = setup_logger(__name__)
 
 CONTEXT_DIR_NAME = "context"
-NOTES_FILE_NAME = "notes.md"
-NOTES_BLOCK_NAME = "notes"
-# Block name used for a tool-written context file that would otherwise collide with the reserved "notes" name.
-RESERVED_NAME_RENAME = "notes-1"
 CONTEXT_FILE_MAX_CHARS = 6000
 DEFAULT_CONTEXT_TOTAL_MAX_CHARS = 20000
 TRUNCATED_MARKER = "[truncated]"
@@ -192,7 +188,7 @@ def parse_context_frontmatter(text: str) -> tuple[dict[str, str], str]:
 def context_block_name(filename: str) -> str:
     """Derive a context block name from a filename (drop a leading numeric prefix and the `.md` suffix).
 
-    Examples: `20-scene.md` -> `scene`, `notes.md` -> `notes`, `99-test.md` -> `test`.
+    Examples: `20-scene.md` -> `scene`, `50-rules.md` -> `rules`, `99-test.md` -> `test`.
     """
     base = filename[:-3] if filename.lower().endswith(".md") else filename
     stripped = _NUMERIC_PREFIX_RE.sub("", base, count=1)
@@ -237,12 +233,6 @@ def collect_context_entries_sync(
     if not staging_dir:
         return entries
 
-    notes_path = os.path.join(staging_dir, NOTES_FILE_NAME)
-    if os.path.exists(notes_path):
-        notes = _read_stripped_sync(notes_path)
-        if notes:
-            entries.append(ContextEntry(NOTES_BLOCK_NAME, truncate_context_content(notes)))
-
     context_dir = os.path.join(staging_dir, CONTEXT_DIR_NAME)
     if not os.path.isdir(context_dir):
         return entries
@@ -267,9 +257,6 @@ def collect_context_entries_sync(
         clock_policy = _parse_clock_policy(fm, filename)
         if content or (include_policy_only and (policy is not None or clock_policy is not None)):
             name = context_block_name(filename)
-            if name == NOTES_BLOCK_NAME:
-                name = RESERVED_NAME_RENAME
-                logger.warning(f"Context file '{filename}' uses the reserved name 'notes'; rendering as '{name}'")
             entries.append(
                 ContextEntry(
                     name,
@@ -297,9 +284,8 @@ async def collect_context_entries(
 ) -> list[ContextEntry]:
     """Collect context entries for a session staging directory.
 
-    The notes file comes first (if non-empty, never frontmatter-stripped), followed by every non-empty
-    `context/*.md` file in filename order (with validated leading YAML frontmatter stripped and
-    `memory_policy` / `clock_policy` extracted). Each entry is capped at `CONTEXT_FILE_MAX_CHARS`.
+    Reads every non-empty `context/*.md` file in filename order (with validated leading YAML frontmatter
+    stripped and `memory_policy` / `clock_policy` extracted). Each entry is capped at `CONTEXT_FILE_MAX_CHARS`.
 
     Args:
         staging_dir: Absolute path of the session staging directory.
@@ -312,12 +298,6 @@ async def collect_context_entries(
     entries: list[ContextEntry] = []
     if not staging_dir:
         return entries
-
-    notes_path = os.path.join(staging_dir, NOTES_FILE_NAME)
-    if await async_exists(notes_path):
-        notes = await _read_stripped(notes_path)
-        if notes:
-            entries.append(ContextEntry(NOTES_BLOCK_NAME, truncate_context_content(notes)))
 
     context_dir = os.path.join(staging_dir, CONTEXT_DIR_NAME)
     if not await async_isdir(context_dir):
@@ -343,10 +323,6 @@ async def collect_context_entries(
         clock_policy = _parse_clock_policy(fm, filename)
         if content or (include_policy_only and (policy is not None or clock_policy is not None)):
             name = context_block_name(filename)
-            if name == NOTES_BLOCK_NAME:
-                # "notes" is reserved for the agent-editable $STAGING_DIR/notes.md block.
-                name = RESERVED_NAME_RENAME
-                logger.warning(f"Context file '{filename}' uses the reserved name 'notes'; rendering as '{name}'")
             entries.append(
                 ContextEntry(
                     name,
@@ -362,7 +338,7 @@ def apply_total_budget(entries: list[ContextEntry], max_total_chars: int) -> lis
     """Drop entries from the end of the list until the total content length fits `max_total_chars`.
 
     Args:
-        entries: Ordered context entries (notes first).
+        entries: Ordered context entries.
         max_total_chars: Maximum total characters across all entry contents.
 
     Returns:
@@ -385,14 +361,14 @@ def render_context_blocks(entries: list[ContextEntry]) -> str:
 
 
 def insert_extra_entries(entries: list[ContextEntry], extra_entries: Sequence[ContextEntry]) -> list[ContextEntry]:
-    """Insert system-generated entries right after the notes block (or first, when there are no notes).
+    """Prepend system-generated entries at index 0 before `context/*.md` blocks.
 
-    Placing them before the `context/*.md` blocks means the total budget (which drops from the end) sacrifices
-    tool-written files before the system snapshots.
+    Placing them before `context/*.md` means the total budget (which drops from the end) sacrifices
+    trailing files before system snapshots.
 
     Args:
-        entries: Collected entries (notes first, then `context/*.md`).
-        extra_entries: Entries to insert, in order; entries with empty content are skipped.
+        entries: Collected `context/*.md` entries.
+        extra_entries: Entries to prepend, in order; entries with empty content are skipped.
 
     Returns:
         A new ordered list of entries.
@@ -400,8 +376,7 @@ def insert_extra_entries(entries: list[ContextEntry], extra_entries: Sequence[Co
     extras = [e for e in extra_entries if e.content]
     if not extras:
         return list(entries)
-    insert_at = 1 if entries and entries[0].name == NOTES_BLOCK_NAME else 0
-    return [*entries[:insert_at], *extras, *entries[insert_at:]]
+    return [*extras, *entries]
 
 
 async def build_context_prefix(
@@ -414,8 +389,8 @@ async def build_context_prefix(
     Args:
         staging_dir: Absolute path of the session staging directory.
         max_total_chars: Maximum total characters across all block contents.
-        extra_entries: System-generated entries (e.g. `running_jobs`, `staging_artifacts`) inserted right after
-            `notes` and before the `context/*.md` blocks.
+        extra_entries: System-generated entries (e.g. `running_jobs`, `staging_artifacts`) prepended
+            before the `context/*.md` blocks.
 
     Returns:
         The rendered `<context>` blocks (empty string if none).

@@ -1,6 +1,6 @@
 """P1-2 regression tests: same-turn frozen `<instructions>` / `<context>` prefix of the wrapped user message.
 
-R1 of a user turn renders preferences.md, notes.md, context/*.md, the state snapshot and mode_prefs; R2..RN reuse
+R1 of a user turn renders preferences.md, context/*.md (incl. 50-rules.md), state snapshot and mode_prefs; R2..RN reuse
 that rendering byte-for-byte (implicit prefix cache) while still re-reading context files for memory policy
 resolution, so a mid-turn `isolated` / `confirm_only` context file is enforced immediately.
 """
@@ -38,7 +38,7 @@ def _msg(role: MessageRole, content: str, ts: float, msg_id: str, mtype: Message
 
 
 async def _executor(tmp_path: Path) -> TurnExecutor:
-    """Real DB/gateway executor bound to role_a (with preferences.md) and a staging dir with notes + context."""
+    """Real DB/gateway executor bound to role_a (with preferences.md) and a staging dir with rules + context."""
     db_path = str(tmp_path / "k.db")
     DatabaseManager(db_path).init_tables()
     roles_dir = tmp_path / "roles"
@@ -55,7 +55,7 @@ async def _executor(tmp_path: Path) -> TurnExecutor:
     await gw.db.set_active_session_for_channel("cli", "ch1", SID)
     staging = _staging(tmp_path)
     (staging / "context").mkdir(parents=True)
-    (staging / "notes.md").write_text("NOTES_V1", encoding="utf-8")
+    (staging / "context" / "50-rules.md").write_text("RULES_V1", encoding="utf-8")
     (staging / "context" / "scene.md").write_text("SCENE_V1", encoding="utf-8")
     return TurnExecutor(SID, gw, MagicMock(), MagicMock(), context=KesokuContext(config=cfg))
 
@@ -100,21 +100,21 @@ async def _inject(ex: TurnExecutor, tmp_path: Path, history: list[Message]) -> s
 
 
 async def test_frozen_context_prefix_byte_identical_across_rounds(tmp_path: Path) -> None:
-    """notes.md / context/*.md / preferences.md edits mid-turn do not change R2/R3; the next turn picks them up."""
+    """context/*.md (incl. 50-rules.md) / preferences.md edits mid-turn do not change R2/R3; next turn picks them up."""
     ex = await _executor(tmp_path)
     turn = _Turn(metadata={"mode_prefs": {"tone": "dark"}})
     staging = _staging(tmp_path)
 
     r1 = await _inject(ex, tmp_path, turn.round(1))
-    for marker in ("PREFS_V1", "NOTES_V1", "SCENE_V1", '"tone":"dark"'):
+    for marker in ("PREFS_V1", "RULES_V1", "SCENE_V1", '"tone":"dark"'):
         assert marker in r1
 
-    (staging / "notes.md").write_text("NOTES_V2", encoding="utf-8")
+    (staging / "context" / "50-rules.md").write_text("RULES_V2", encoding="utf-8")
     (staging / "context" / "scene.md").write_text("SCENE_V2", encoding="utf-8")
     (staging / "context" / "new_block.md").write_text("NEW_BLOCK", encoding="utf-8")
     (tmp_path / "roles" / "role_a" / "preferences.md").write_text("PREFS_V2", encoding="utf-8")
     r2 = await _inject(ex, tmp_path, turn.round(2))
-    (staging / "notes.md").unlink()
+    (staging / "context" / "50-rules.md").unlink()
     r3 = await _inject(ex, tmp_path, turn.round(3))
     assert r1 == r2 == r3
 
@@ -122,7 +122,7 @@ async def test_frozen_context_prefix_byte_identical_across_rounds(tmp_path: Path
     ex._reset_turn_state()
     nxt = await _inject(ex, tmp_path, _Turn(user_id="u_cur_next").round(1))
     assert "PREFS_V2" in nxt and "SCENE_V2" in nxt and "NEW_BLOCK" in nxt
-    assert "NOTES_V" not in nxt and "PREFS_V1" not in nxt
+    assert "RULES_V" not in nxt and "PREFS_V1" not in nxt
 
 
 async def test_frozen_context_prefix_freezes_bootstrap_guidelines(tmp_path: Path) -> None:

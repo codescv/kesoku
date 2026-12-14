@@ -159,11 +159,11 @@ def setup_discord_commands(chatbot: "DiscordChatbot") -> None:
                 description=description,
                 callback=compact_callback,
             )
-        elif cmd_name == "notes":
+        elif cmd_name == "rules":
 
-            async def notes_callback(interaction: discord.Interaction, content: str = "") -> None:
+            async def rules_callback(interaction: discord.Interaction, content: str = "") -> None:
                 logger.info(
-                    f"Received /notes slash command with content='{content}' from user {interaction.user.name} "
+                    f"Received /rules slash command with content='{content}' from user {interaction.user.name} "
                     f"(ID: {interaction.user.id}) in channel {interaction.channel_id}"
                 )
                 await interaction.response.defer()
@@ -178,19 +178,19 @@ def setup_discord_commands(chatbot: "DiscordChatbot") -> None:
 
                 try:
                     await chatbot.commands.execute(
-                        "notes",
+                        "rules",
                         reply_func,
                         channel_id=str(interaction.channel_id),
                         content=content,
                     )
                 except Exception as e:
-                    logger.error(f"Discord command /notes execution failed: {e}")
+                    logger.error(f"Discord command /rules execution failed: {e}")
                     await reply_func(f"⚠️ Failed to execute command: {e}")
 
             cmd = app_commands.Command(
-                name="notes",
+                name="rules",
                 description=description,
-                callback=notes_callback,
+                callback=rules_callback,
             )
         else:
 
@@ -223,7 +223,7 @@ def setup_discord_commands(chatbot: "DiscordChatbot") -> None:
                             "compact",
                             "context",
                             "debug",
-                            "notes",
+                            "rules",
                             "cron",
                         }:
                             await chatbot.commands.execute(c_name, reply_func, channel_id=str(interaction.channel_id))

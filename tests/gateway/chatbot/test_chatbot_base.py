@@ -567,16 +567,16 @@ async def test_attempt_send_attachment_self_healing_failure_notice(tmp_path) -> 
 
 
 @pytest.mark.asyncio
-async def test_chatbot_notes_command(tmp_path) -> None:
-    """Test /notes command for viewing, updating, and clearing pinned session notes."""
+async def test_chatbot_rules_command(tmp_path) -> None:
+    """Test `/rules` command for listing, adding (explicit & shorthand), updating, pinning, retiring, and reviving."""
     mock_gateway = MagicMock(spec=Gateway)
     mock_db = AsyncMock()
     mock_gateway.db = mock_db
-    mock_session = Session(id="session_notes_1", title="Test Session")
+    mock_session = Session(id="session_rules_1", title="Test Session")
     mock_db.get_session_by_channel = AsyncMock(return_value=mock_session)
 
     chatbot = MockChatbot("mock_bot", mock_gateway)
-    staging_dir = str(tmp_path / "session_notes_1")
+    staging_dir = str(tmp_path / "session_rules_1")
     chatbot.get_session_staging_dir = MagicMock(return_value=staging_dir)
 
     replies: list[str] = []
@@ -585,30 +585,39 @@ async def test_chatbot_notes_command(tmp_path) -> None:
         replies.append(msg)
 
     # 1. Initially empty
-    await chatbot.execute_command_from_text("/notes", reply_func, channel_id="ch1")
-    assert "No pinned notes" in replies[-1]
+    await chatbot.execute_command_from_text("/rules", reply_func, channel_id="ch1")
+    assert "No rules" in replies[-1]
 
-    # 2. Set notes
+    # 2. Shorthand `/rules <text>` -> add R1
     await chatbot.execute_command_from_text(
-        "/notes - Always reply in Japanese\n- Keep it short",
+        "/rules Always reply in Japanese",
         reply_func,
         channel_id="ch1",
     )
-    assert "Updated Pinned Session Notes" in replies[-1]
-    assert "- Always reply in Japanese" in replies[-1]
+    assert "Added rule **R1**" in replies[-1]
 
-    # 3. View notes
-    await chatbot.execute_command_from_text("/notes", reply_func, channel_id="ch1")
-    assert "Pinned Session Notes:" in replies[-1]
-    assert "- Always reply in Japanese" in replies[-1]
+    # 3. Explicit `/rules add <text>` -> add R2
+    await chatbot.execute_command_from_text("/rules add Keep it short", reply_func, channel_id="ch1")
+    assert "Added rule **R2**" in replies[-1]
 
-    # 4. Clear notes
-    await chatbot.execute_command_from_text("/notes clear", reply_func, channel_id="ch1")
-    assert "Cleared pinned session notes" in replies[-1]
+    # 4. Update & pin R2
+    await chatbot.execute_command_from_text("/rules update R2 Keep it very short", reply_func, channel_id="ch1")
+    assert "Updated rule **R2**" in replies[-1]
 
-    # 5. Verify cleared
-    await chatbot.execute_command_from_text("/notes", reply_func, channel_id="ch1")
-    assert "No pinned notes" in replies[-1]
+    await chatbot.execute_command_from_text("/rules pin R2 on", reply_func, channel_id="ch1")
+    assert "Pinned rule **R2**" in replies[-1]
+
+    # 5. List shows both rules with pinned R2 first
+    await chatbot.execute_command_from_text("/rules", reply_func, channel_id="ch1")
+    assert "Session Rules:" in replies[-1]
+    assert replies[-1].index("R2") < replies[-1].index("R1")
+
+    # 6. Retire and revive R1
+    await chatbot.execute_command_from_text("/rules retire R1 no longer needed", reply_func, channel_id="ch1")
+    assert "Retired rule **R1**" in replies[-1]
+
+    await chatbot.execute_command_from_text("/rules revive R1", reply_func, channel_id="ch1")
+    assert "Revived rule **R1**" in replies[-1]
 
 
 

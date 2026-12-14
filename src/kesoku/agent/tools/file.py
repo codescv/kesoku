@@ -65,7 +65,7 @@ def _resolve_role_sync(context: ToolContext | None) -> str:
 def expand_path_variables(file_name: str, context: ToolContext | None = None) -> str:
     """Expand `$STAGING_DIR`, `$AWD`, and `$MEMORY_DIR` placeholders (plain or braced) in a tool file path.
 
-    Prompts name files like `$STAGING_DIR/notes.md` or `$MEMORY_DIR/topics/foo.md`; without expansion such a path
+    Prompts name files like `$STAGING_DIR/draft.md` or `$MEMORY_DIR/topics/foo.md`; without expansion such a path
     would silently be created literally under the AWD. `$STAGING_DIR` resolves from the session workspace in
     `context` and is left untouched when no session context is available.
     """

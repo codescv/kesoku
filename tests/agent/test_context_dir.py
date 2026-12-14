@@ -67,9 +67,9 @@ async def test_collect_empty_or_missing(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_collect_sorted_with_notes_first(tmp_path: Path) -> None:
-    """notes.md comes first, then context/*.md sorted by filename; non-md and empty files are skipped."""
-    (tmp_path / "notes.md").write_text("  - rule A  \n")
+async def test_collect_sorted_ignores_staging_notes_md(tmp_path: Path) -> None:
+    """context/*.md files are sorted by filename; staging-root notes.md, non-md, and empty files are skipped."""
+    (tmp_path / "notes.md").write_text("  - legacy ignored note  \n")
     ctx = tmp_path / "context"
     ctx.mkdir()
     (ctx / "30-todo.md").write_text("todo list")
@@ -80,8 +80,10 @@ async def test_collect_sorted_with_notes_first(tmp_path: Path) -> None:
     (ctx / "sub.md").mkdir()
 
     entries = await collect_context_entries(str(tmp_path))
-    assert [e.name for e in entries] == ["notes", "rules", "scene", "todo"]
-    assert entries[0].content == "- rule A"
+    assert [e.name for e in entries] == ["rules", "scene", "todo"]
+    assert entries[0].content == "rule text"
+    sync_entries = context_dir.collect_context_entries_sync(str(tmp_path))
+    assert [e.name for e in sync_entries] == ["rules", "scene", "todo"]
 
 
 @pytest.mark.asyncio
@@ -116,15 +118,17 @@ def test_render_context_blocks() -> None:
 
 @pytest.mark.asyncio
 async def test_build_context_prefix_end_to_end(tmp_path: Path) -> None:
-    """Full pipeline: notes compatibility, sorting and the total budget."""
-    (tmp_path / "notes.md").write_text("note")
+    """Full pipeline: sorting, legacy notes.md ignored, and the total budget."""
+    (tmp_path / "notes.md").write_text("legacy note ignored")
     ctx = tmp_path / "context"
     ctx.mkdir()
+    (ctx / "10-first.md").write_text("head")
     (ctx / "99-test.md").write_text("今天的暗号是🍊")
     (ctx / "50-big.md").write_text("z" * 5000)
 
     prefix = await build_context_prefix(str(tmp_path), 20000)
-    assert prefix.index('<context name="notes">') < prefix.index('<context name="big">')
+    assert '<context name="notes">' not in prefix
+    assert prefix.index('<context name="first">') < prefix.index('<context name="big">')
     assert prefix.index('<context name="big">') < prefix.index('<context name="test">')
     assert "<session_notes>" not in prefix
 
@@ -133,30 +137,12 @@ async def test_build_context_prefix_end_to_end(tmp_path: Path) -> None:
     assert '<context name="test">' not in prefix_small
     assert '<context name="big">' in prefix_small
     prefix_tiny = await build_context_prefix(str(tmp_path), 10)
-    assert prefix_tiny == '<context name="notes">\nnote\n</context>\n'
+    assert prefix_tiny == '<context name="first">\nhead\n</context>\n'
 
 
 @pytest.mark.asyncio
-async def test_context_file_named_notes_is_renamed(tmp_path: Path) -> None:
-    """A tool-written context/notes.md (or NN-notes.md) never renders as a second notes block."""
-    (tmp_path / "notes.md").write_text("pinned")
-    ctx = tmp_path / "context"
-    ctx.mkdir()
-    (ctx / "10-notes.md").write_text("tool data")
-    (ctx / "notes.md").write_text("more tool data")
-    with patch.object(context_dir.logger, "warning") as warn:
-        entries = await collect_context_entries(str(tmp_path))
-    assert [e.name for e in entries] == ["notes", "notes-1", "notes-1"]
-    assert entries[0].content == "pinned"
-    assert warn.call_count == 2
-    prefix = render_context_blocks(entries)
-    assert prefix.count('<context name="notes">') == 1
-
-
-@pytest.mark.asyncio
-async def test_build_context_prefix_extra_entries_after_notes(tmp_path: Path) -> None:
-    """Extra (system snapshot) entries go right after notes and before context/*.md, in the given order."""
-    (tmp_path / "notes.md").write_text("note")
+async def test_build_context_prefix_extra_entries_prepended_before_context_files(tmp_path: Path) -> None:
+    """Extra (system snapshot) entries are prepended at index 0 before context/*.md, in the given order."""
     ctx = tmp_path / "context"
     ctx.mkdir()
     (ctx / "10-tool.md").write_text("tool data")
@@ -164,7 +150,6 @@ async def test_build_context_prefix_extra_entries_after_notes(tmp_path: Path) ->
 
     prefix = await build_context_prefix(str(tmp_path), 20000, extra_entries=extras)
     order = [
-        prefix.index('<context name="notes">'),
         prefix.index('<context name="running_jobs">'),
         prefix.index('<context name="staging_artifacts">'),
         prefix.index('<context name="tool">'),
@@ -173,8 +158,8 @@ async def test_build_context_prefix_extra_entries_after_notes(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_build_context_prefix_extra_entries_without_notes(tmp_path: Path) -> None:
-    """Without notes, extra entries come first; empty extra entries are skipped; works without a context dir."""
+async def test_build_context_prefix_extra_entries_skip_empty(tmp_path: Path) -> None:
+    """Empty extra entries are skipped; works cleanly even without a context dir."""
     ctx = tmp_path / "context"
     ctx.mkdir()
     (ctx / "10-tool.md").write_text("tool data")
@@ -196,25 +181,22 @@ async def test_build_context_prefix_extra_entries_without_notes(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_build_context_prefix_budget_drops_tool_files_before_extras(tmp_path: Path) -> None:
     """The drop-from-the-end budget sacrifices context/*.md files before the system snapshots."""
-    (tmp_path / "notes.md").write_text("n" * 10)
     ctx = tmp_path / "context"
     ctx.mkdir()
     (ctx / "10-tool.md").write_text("t" * 100)
     extras = [ContextEntry("running_jobs", "j" * 50)]
 
     prefix = await build_context_prefix(str(tmp_path), 70, extra_entries=extras)
-    assert '<context name="notes">' in prefix
     assert '<context name="running_jobs">' in prefix
     assert '<context name="tool">' not in prefix
 
 
 def test_insert_extra_entries() -> None:
-    """insert_extra_entries does not mutate its input and places extras after a leading notes entry only."""
-    entries = [ContextEntry("notes", "n"), ContextEntry("a", "a")]
-    out = insert_extra_entries(entries, [ContextEntry("x", "x")])
-    assert [e.name for e in out] == ["notes", "x", "a"]
-    assert [e.name for e in entries] == ["notes", "a"]
-    assert [e.name for e in insert_extra_entries([ContextEntry("a", "a")], [ContextEntry("x", "x")])] == ["x", "a"]
+    """insert_extra_entries does not mutate its input and always prepends non-empty extras at index 0."""
+    entries = [ContextEntry("rules", "r"), ContextEntry("a", "a")]
+    out = insert_extra_entries(entries, [ContextEntry("x", "x"), ContextEntry("empty", "")])
+    assert [e.name for e in out] == ["x", "rules", "a"]
+    assert [e.name for e in entries] == ["rules", "a"]
     assert insert_extra_entries(entries, ()) == entries
 
 

@@ -44,9 +44,7 @@ from kesoku.gateway.gateway import Gateway
 from kesoku.logger import setup_logger
 from kesoku.utils.async_fs import (
     async_exists,
-    async_read_text_file,
     async_realpath,
-    async_write_text_file,
 )
 from kesoku.utils.path import PathResolver
 from kesoku.utils.service import restart_service as utils_restart_service
@@ -533,45 +531,177 @@ class Chatbot(ABC):
             handle_cron,
         )
 
-        async def handle_notes(
+        async def handle_rules(
             reply_func: Callable[[str], Awaitable[None]],
             channel_id: str,
             content: str = "",
         ) -> None:
-            status_msg = await self.manage_session_notes_by_channel(channel_id, content)
+            status_msg = await self.manage_session_rules_by_channel(channel_id, content)
             await reply_func(status_msg)
 
         self.commands.register(
-            "notes",
-            "View, update, or clear pinned session notes (/notes, /notes <text>, /notes clear).",
-            handle_notes,
+            "rules",
+            "View or manage session rules (/rules, /rules add|update|pin|retire|revive ...).",
+            handle_rules,
         )
 
-    async def manage_session_notes_by_channel(self, channel_id: str, content: str = "") -> str:
-        """View, update, or clear pinned session notes (notes.md) for the active session of a channel."""
+    async def manage_session_rules_by_channel(self, channel_id: str, content: str = "") -> str:
+        """View or manage persistent session rules (`game/rules.json`) for the active session of a channel."""
+        from kesoku.agent.rules_store import RuleStoreError, list_rules, mutate_rules
+
         session = await self.gateway.db.get_session_by_channel(self.chatbot_id, channel_id)
         if not session:
             return "⚠️ No active session found for this chat."
 
         staging_dir = self.get_session_staging_dir(session.workspace_name)
-        notes_path = os.path.join(staging_dir, "notes.md")
         cleaned = content.strip()
 
-        if not cleaned:
-            if await async_exists(notes_path):
-                existing = (await async_read_text_file(notes_path)).strip()
-                if existing:
-                    return f"📌 **Pinned Session Notes:**\n\n{existing}"
-            return "ℹ️ No pinned notes for the current session."
+        try:
+            if not cleaned or cleaned.lower() in {"list", "show"}:
+                listed = await asyncio.to_thread(list_rules, staging_dir)
+                active = listed.get("active") or []
+                retired = listed.get("retired") or []
+                if not active and not retired:
+                    return "ℹ️ No rules for the current session."
+                lines: list[str] = []
+                if active:
+                    lines.append("📜 **Session Rules:**")
+                    for r in active:
+                        pin_mark = "📌 " if r.get("pinned") else ""
+                        r_scope = r.get("scope") or "global"
+                        lines.append(f"- {pin_mark}**{r.get('id')}** [{r_scope}]: {r.get('text')}")
+                if retired:
+                    if lines:
+                        lines.append("")
+                    lines.append("🚫 **Retired Rules:**")
+                    for r in retired:
+                        r_scope = r.get("scope") or "global"
+                        r_reason = r.get("retire_reason") or ""
+                        suffix = f" ({r_reason})" if r_reason else ""
+                        lines.append(f"- ~~{r.get('id')}~~ [{r_scope}]: {r.get('text')}{suffix}")
+                return "\n".join(lines)
 
-        if cleaned.lower() == "clear":
-            if await async_exists(notes_path):
-                await async_write_text_file(notes_path, "")
-            return "🧹 Cleared pinned session notes."
+            parts = cleaned.split(None, 1)
+            sub = parts[0].lower()
+            rest = parts[1].strip() if len(parts) > 1 else ""
 
-        os.makedirs(staging_dir, exist_ok=True)
-        await async_write_text_file(notes_path, cleaned)
-        return f"📌 **Updated Pinned Session Notes:**\n\n{cleaned}"
+            if sub == "add":
+                if not rest:
+                    return "⚠️ Usage: `/rules add <text>`"
+                res = await asyncio.to_thread(
+                    mutate_rules,
+                    staging_dir,
+                    action="add",
+                    text=rest,
+                    scope="global",
+                    allow_instance_hash=True,
+                    require_visible_scope=False,
+                )
+                rule = res["rule"]
+                if res["duplicate"]:
+                    return f"ℹ️ Rule already exists as **{rule['id']}**: {rule['text']}"
+                msg = f"✅ Added rule **{rule['id']}**: {rule['text']}"
+                return f"{msg}\n⚠️ {res['warning']}" if res.get("warning") else msg
+
+            if sub == "update":
+                upd_parts = rest.split(None, 1)
+                if len(upd_parts) < 2 or not upd_parts[1].strip():
+                    return "⚠️ Usage: `/rules update <R#> <text>`"
+                res = await asyncio.to_thread(
+                    mutate_rules,
+                    staging_dir,
+                    action="update",
+                    rule_id=upd_parts[0],
+                    text=upd_parts[1].strip(),
+                    allow_instance_hash=True,
+                    require_visible_scope=False,
+                )
+                rule = res["rule"]
+                msg = f"✏️ Updated rule **{rule['id']}** (v{rule['version']}): {rule['text']}"
+                return f"{msg}\n⚠️ {res['warning']}" if res.get("warning") else msg
+
+            if sub == "pin":
+                pin_parts = rest.split()
+                if not pin_parts or len(pin_parts) > 2:
+                    return "⚠️ Usage: `/rules pin <R#> [on|off]`"
+                pinned_val: bool | None = None
+                if len(pin_parts) == 2:
+                    flag = pin_parts[1].lower()
+                    if flag in {"on", "true", "1"}:
+                        pinned_val = True
+                    elif flag in {"off", "false", "0"}:
+                        pinned_val = False
+                    else:
+                        return "⚠️ Usage: `/rules pin <R#> [on|off]`"
+                res = await asyncio.to_thread(
+                    mutate_rules,
+                    staging_dir,
+                    action="pin",
+                    rule_id=pin_parts[0],
+                    pinned=pinned_val,
+                    allow_instance_hash=True,
+                    require_visible_scope=False,
+                )
+                rule = res["rule"]
+                state = "Pinned" if rule.get("pinned") else "Unpinned"
+                return f"📌 {state} rule **{rule['id']}**: {rule['text']}"
+
+            if sub in {"retire", "remove", "delete", "del"}:
+                ret_parts = rest.split(None, 1)
+                if not ret_parts:
+                    return "⚠️ Usage: `/rules retire <R#> [reason]`"
+                ret_reason = ret_parts[1].strip() if len(ret_parts) > 1 and ret_parts[1].strip() else None
+                res = await asyncio.to_thread(
+                    mutate_rules,
+                    staging_dir,
+                    action="retire",
+                    rule_id=ret_parts[0],
+                    reason=ret_reason,
+                    allow_instance_hash=True,
+                    require_visible_scope=False,
+                )
+                rule = res["rule"]
+                reason_str = rule.get("retire_reason") or ""
+                suffix = f" ({reason_str})" if reason_str else ""
+                return f"🚫 Retired rule **{rule['id']}**: {rule['text']}{suffix}"
+
+            if sub == "revive":
+                rev_parts = rest.split(None, 1)
+                if not rev_parts:
+                    return "⚠️ Usage: `/rules revive <R#> [new_text]`"
+                rev_text = rev_parts[1].strip() if len(rev_parts) > 1 and rev_parts[1].strip() else None
+                res = await asyncio.to_thread(
+                    mutate_rules,
+                    staging_dir,
+                    action="revive",
+                    rule_id=rev_parts[0],
+                    text=rev_text,
+                    allow_instance_hash=True,
+                    require_visible_scope=False,
+                )
+                rule = res["rule"]
+                if res["already_active"]:
+                    return f"ℹ️ Rule **{rule['id']}** is already active: {rule['text']}"
+                msg = f"♻️ Revived rule **{rule['id']}** (v{rule['version']}): {rule['text']}"
+                return f"{msg}\n⚠️ {res['warning']}" if res.get("warning") else msg
+
+            # Shorthand: `/rules <text>` -> add
+            res = await asyncio.to_thread(
+                mutate_rules,
+                staging_dir,
+                action="add",
+                text=cleaned,
+                scope="global",
+                allow_instance_hash=True,
+                require_visible_scope=False,
+            )
+            rule = res["rule"]
+            if res["duplicate"]:
+                return f"ℹ️ Rule already exists as **{rule['id']}**: {rule['text']}"
+            msg = f"✅ Added rule **{rule['id']}**: {rule['text']}"
+            return f"{msg}\n⚠️ {res['warning']}" if res.get("warning") else msg
+        except RuleStoreError as err:
+            return f"⚠️ {err.message}"
 
     async def restart_service(self) -> None:
         """Restart the Kesoku service."""
@@ -685,13 +815,13 @@ class Chatbot(ABC):
                     return
                 role_name = " ".join(parts[1:]) if len(parts) > 1 else ""
                 await self.commands.execute("role", reply_func, channel_id=channel_id, role_name=role_name)
-            elif command == "notes":
+            elif command == "rules":
                 if not channel_id:
                     await reply_func("⚠️ Channel ID is required for this command.")
                     return
                 raw_stripped = text.strip()
                 content = raw_stripped[len(raw_command) :].strip()
-                await self.commands.execute("notes", reply_func, channel_id=channel_id, content=content)
+                await self.commands.execute("rules", reply_func, channel_id=channel_id, content=content)
             elif command == "restart":
                 await self.commands.execute(command, reply_func)
             elif command in {"grep", "chat-grep", "chat_grep"}:
@@ -1019,7 +1149,7 @@ class Chatbot(ABC):
                     last_metrics = m.metadata.get("turn_metrics")
                     break
 
-            # Per-turn context blocks (notes.md + context/*.md) the agent injects into the latest user message
+            # Per-turn context blocks (context/*.md) the agent injects into the latest user message
             turn_context = ""
             try:
                 staging_dir = self.get_session_staging_dir(session.workspace_name)
