@@ -478,8 +478,6 @@ class AppChatbot(Chatbot):
             "session.open": r.handle_session_open,
             "session.rename": r.handle_session_rename,
             "session.delete": r.handle_session_delete,
-            "session.notes.get": r.handle_session_notes_get,
-            "session.notes.put": r.handle_session_notes_put,
             "session.search": r.handle_session_search,
             "history.page": r.handle_history_page,
             "message.send": r.handle_message_send,

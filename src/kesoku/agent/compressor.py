@@ -189,7 +189,7 @@ _PENDING_STATE_GROUPS = (("unfinished", "Unfinished"), ("constraints", "Constrai
 SCAFFOLD_HEADER = (
     "[Note: This conversation uses custom turn-based context management. Earlier turns have been compacted "
     "into the hierarchical summaries below. These summaries are HISTORICAL and may be outdated: whenever they "
-    "conflict with <context name=\"notes\"> or with more recent messages, follow <context name=\"notes\"> and "
+    'conflict with <context name="rules"> or with more recent messages, follow <context name="rules"> and '
     "the most recent messages. You can search past messages and memories using standard search tools.]\n"
 )
 

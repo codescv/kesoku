@@ -391,18 +391,18 @@ async def test_search_command_success(mock_chatbot: MagicMock) -> None:
 
 
 @pytest.mark.asyncio
-async def test_notes_command_success(mock_chatbot: MagicMock) -> None:
-    """Test that the /notes Discord slash command automatically passes interaction.channel_id."""
+async def test_rules_command_success(mock_chatbot: MagicMock) -> None:
+    """Test that the /rules Discord slash command automatically passes interaction.channel_id."""
     setup_discord_commands(mock_chatbot)
 
     commands = mock_chatbot.tree.get_commands()
-    notes_cmd = next((cmd for cmd in commands if cmd.name == "notes"), None)
-    assert notes_cmd is not None
+    rules_cmd = next((cmd for cmd in commands if cmd.name == "rules"), None)
+    assert rules_cmd is not None
 
     # Verify command has optional 'content' parameter
-    assert len(notes_cmd.parameters) == 1
-    assert notes_cmd.parameters[0].name == "content"
-    assert notes_cmd.parameters[0].required is False
+    assert len(rules_cmd.parameters) == 1
+    assert rules_cmd.parameters[0].name == "content"
+    assert rules_cmd.parameters[0].required is False
 
     interaction = AsyncMock(spec=discord.Interaction)
     interaction.user = MagicMock(spec=discord.User)
@@ -416,10 +416,10 @@ async def test_notes_command_success(mock_chatbot: MagicMock) -> None:
 
     mock_chatbot.commands.execute = AsyncMock()
 
-    await notes_cmd.callback(interaction, content="Always speak Japanese")
+    await rules_cmd.callback(interaction, content="Always speak Japanese")
 
     mock_chatbot.commands.execute.assert_called_once_with(
-        "notes",
+        "rules",
         ANY,
         channel_id="987654321",
         content="Always speak Japanese",

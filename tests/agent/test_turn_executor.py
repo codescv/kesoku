@@ -1974,9 +1974,12 @@ async def test_turn_executor_daily_facts_injection(temp_db: str, tmp_path: Any) 
 
 
 @pytest.mark.asyncio
-async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_path: Any) -> None:
-    """update_file edits notes.md incrementally; TurnExecutor injects notes and context/*.md blocks every turn."""
-    from kesoku.agent.tools.file import update_file
+async def test_turn_executor_session_rules_injection_and_tool(temp_db: str, tmp_path: Any) -> None:
+    """`manage_rules` persists `rules.json` + `50-rules.md`; TurnExecutor injects `<context name="rules">`."""
+    import json
+
+    from kesoku.agent.tools.registry import ToolContext
+    from kesoku.agent.tools.rules import manage_rules
     from kesoku.agent.turn_executor import TurnExecutor
     from kesoku.constants import MessageRole
     from kesoku.db import DatabaseManager
@@ -1990,7 +1993,7 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
-    staging_dir = sessions_dir / "sess_notes"
+    staging_dir = sessions_dir / "sess_rules"
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     cfg = KesokuConfig(
@@ -2004,19 +2007,21 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
 
     gw = Gateway(context=KesokuContext(config=cfg))
     await gw.db.set_channel_role("cli", "ch1", "asuka")
-    await gw.create_session("sess_notes", title="Notes Session")
-    await gw.db.set_active_session_for_channel("cli", "ch1", "sess_notes")
+    await gw.create_session("sess_rules", title="Rules Session")
+    await gw.db.set_active_session_for_channel("cli", "ch1", "sess_rules")
 
-    # 1. Create notes.md with update_file (old_content=None only for first creation)
-    notes_path = str(staging_dir / "notes.md")
-    with patch("kesoku.utils.path.get_config", return_value=cfg):
-        res_str = update_file(
-            notes_path,
-            None,
-            "- 本session只用纯日语交流\n- 当前场景：镰仓海边散步",
-        )
-    assert res_str.startswith("Success"), res_str
-    assert (staging_dir / "notes.md").exists()
+    tool_ctx = ToolContext(session_id="sess_rules", session_workspace="sess_rules", user_turn=1)
+
+    # 1. Add rules with native manage_rules tool
+    with (
+        patch("kesoku.utils.path.get_config", return_value=cfg),
+        patch("kesoku.agent.tools.rules.get_config", return_value=cfg),
+    ):
+        r1 = json.loads(await manage_rules(action="add", text="本session只用纯日语交流", context=tool_ctx))
+        r2 = json.loads(await manage_rules(action="add", text="当前场景：镰仓海边散步", context=tool_ctx))
+    assert r1["ok"] is True and r2["ok"] is True
+    assert (staging_dir / "game" / "rules.json").exists()
+    assert (staging_dir / "context" / "50-rules.md").exists()
 
     class CaptureLLM(BaseLLM):
         async def generate(
@@ -2036,7 +2041,7 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
     turn_logger = MagicMock(spec=TurnLogger)
 
     context = KesokuContext(config=cfg, llm=llm)
-    executor = TurnExecutor("sess_notes", gw, tool_runner, turn_logger, context=context)
+    executor = TurnExecutor("sess_rules", gw, tool_runner, turn_logger, context=context)
 
     def create_mock_worker() -> MagicMock:
         w = MagicMock()
@@ -2049,10 +2054,10 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
         w.queue_empty.return_value = True
         return w
 
-    # 2. Turn 1: Verify notes are injected as a notes context block
+    # 2. Turn 1: Verify rules are injected as a `<context name="rules">` block
     t1 = 1786400000.0
     msg_1 = Message(
-        session_id="sess_notes",
+        session_id="sess_rules",
         chatbot_id="cli",
         channel_id="ch1",
         sender="u1",
@@ -2071,16 +2076,24 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
         )
 
     last_user_1 = [m.content for m in llm.captured_history if m.role == MessageRole.USER][-1]
-    assert '<context name="notes">\n- 本session只用纯日语交流\n- 当前场景：镰仓海边散步\n</context>' in last_user_1
+    assert '<context name="rules">\n' in last_user_1
+    assert "本session只用纯日语交流" in last_user_1
+    assert "当前场景：镰仓海边散步" in last_user_1
+    assert '<context name="notes">' not in last_user_1
     assert "<session_notes>" not in last_user_1
 
-    # 3. Turn 2 (same day): edit ONLY the changed line; the unchanged rule must survive
-    with patch("kesoku.utils.path.get_config", return_value=cfg):
-        res_edit = update_file(notes_path, "- 当前场景：镰仓海边散步", "- 当前场景：江之电车厢内")
-    assert res_edit.startswith("Success"), res_edit
+    # 3. Turn 2: update R2 in place; unchanged R1 survives
+    with (
+        patch("kesoku.utils.path.get_config", return_value=cfg),
+        patch("kesoku.agent.tools.rules.get_config", return_value=cfg),
+    ):
+        upd = json.loads(
+            await manage_rules(action="update", rule_id="R2", text="当前场景：江之电车厢内", context=tool_ctx)
+        )
+    assert upd["ok"] is True
 
     msg_2 = Message(
-        session_id="sess_notes",
+        session_id="sess_rules",
         chatbot_id="cli",
         channel_id="ch1",
         sender="u1",
@@ -2099,15 +2112,16 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
         )
 
     last_user_2 = [m.content for m in llm.captured_history if m.role == MessageRole.USER][-1]
-    assert '<context name="notes">\n- 本session只用纯日语交流\n- 当前场景：江之电车厢内\n</context>' in last_user_2
+    assert "本session只用纯日语交流" in last_user_2
+    assert "当前场景：江之电车厢内" in last_user_2
+    assert "镰仓海边散步" not in last_user_2
 
-    # 4. Turn 3: tool-maintained context/*.md files are injected after instructions and notes, sorted by filename.
+    # 4. Turn 3: context/*.md files are injected after instructions, sorted by filename (20-scene < 50-rules < 99-test).
     context_dir = staging_dir / "context"
-    context_dir.mkdir()
     (context_dir / "99-test.md").write_text("今天的暗号是🍊")
     (context_dir / "20-scene.md").write_text("location: beach")
     msg_3 = Message(
-        session_id="sess_notes",
+        session_id="sess_rules",
         chatbot_id="cli",
         channel_id="ch1",
         sender="u1",
@@ -2126,18 +2140,18 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
     last_user_3 = [m.content for m in llm.captured_history if m.role == MessageRole.USER][-1]
     positions = [
         last_user_3.index("<instructions>"),
-        last_user_3.index('<context name="notes">'),
         last_user_3.index('<context name="scene">\nlocation: beach\n</context>'),
+        last_user_3.index('<context name="rules">'),
         last_user_3.index('<context name="test">\n今天的暗号是🍊\n</context>'),
         last_user_3.index("<current_message"),
     ]
     assert positions == sorted(positions)
 
     # 5. Turn 4: agent.context_dir_max_chars is honoured (files at the end of the sorted list are dropped)
-    notes_len = len("- 本session只用纯日语交流\n- 当前场景：江之电车厢内")
-    cfg.agent.context_dir_max_chars = notes_len + len("location: beach")
+    rules_len = len((context_dir / "50-rules.md").read_text(encoding="utf-8").strip())
+    cfg.agent.context_dir_max_chars = len("location: beach") + rules_len
     msg_4 = Message(
-        session_id="sess_notes",
+        session_id="sess_rules",
         chatbot_id="cli",
         channel_id="ch1",
         sender="u1",
@@ -2154,8 +2168,8 @@ async def test_turn_executor_session_notes_injection_and_tool(temp_db: str, tmp_
             session_staging_dir=str(staging_dir),
         )
     last_user_4 = [m.content for m in llm.captured_history if m.role == MessageRole.USER][-1]
-    assert '<context name="notes">' in last_user_4
     assert '<context name="scene">' in last_user_4
+    assert '<context name="rules">' in last_user_4
     assert '<context name="test">' not in last_user_4
 
 

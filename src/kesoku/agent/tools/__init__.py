@@ -15,6 +15,7 @@ from kesoku.agent.tools.registry import (
     ToolRegistry,
     default_registry,
 )
+from kesoku.agent.tools.rules import manage_rules
 from kesoku.agent.tools.search import (
     WebSearchTool,
     web_search,
@@ -46,5 +47,6 @@ __all__ = [
     "skill_manager",
     "update_file",
     "read_file",
+    "manage_rules",
     "delegate_subagent",
 ]

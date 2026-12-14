@@ -69,6 +69,7 @@ TOOL_EMOJI_MAP: dict[str, str] = {
     "list_skills": "🧩",
     "skill_manager": "🧩",
     "manage_job": "⚙️",
+    "manage_rules": "📜",
     "delegate_subagent": "🤖",
 }
 DEFAULT_TOOL_EMOJI = "🛠️"
@@ -214,6 +215,13 @@ def format_tool_arguments(tool_name: str, tool_args: dict[str, Any] | None, max_
         action = filtered.get("action") or ""
         job_id = filtered.get("job_id") or ""
         arg_str = f"{action} {job_id}".strip()
+
+    elif tool_name == "manage_rules":
+        action = str(filtered.get("action") or "").strip()
+        rule_id = str(filtered.get("rule_id") or "").strip()
+        text = str(filtered.get("text") or "").strip()
+        head = f"{action} {rule_id}".strip()
+        arg_str = f"{head}: {text}" if (head and text) else (head or text)
 
     elif tool_name == "delegate_subagent":
         task = filtered.get("task") or ""

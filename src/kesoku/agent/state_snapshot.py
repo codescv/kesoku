@@ -44,8 +44,8 @@ STAGING_EXCLUDED_PREFIXES: tuple[str, ...] = (
     "turn_",
     "subagent_",
 )
-# Exact names excluded from the staging listing (pinned notes, repo rules state, and tool-maintained context dir).
-STAGING_EXCLUDED_NAMES: frozenset[str] = frozenset({"notes.md", "context", "repo_rules.json"})
+# Exact names excluded from the staging listing (engine-managed context/game dirs and repo rules state).
+STAGING_EXCLUDED_NAMES: frozenset[str] = frozenset({"context", "game", "repo_rules.json"})
 # Suffixes of deferred-media sidecar and temporary partial files omitted from staging listings.
 STAGING_EXCLUDED_SUFFIXES: tuple[str, ...] = (
     ".pending.json",
@@ -232,7 +232,7 @@ def render_staging_artifacts(staging_dir: str, *, max_entries: int = 30) -> str 
 
     Lists top-level files (size + mtime to the minute) and first-level directories (`dir/ (N files)`), sorted by
     name, excluding kesoku's internal files (`llm-turn-*`, `cmd_output_*`, `hist_*`, `background_*`, `error_*`,
-    `turn_*`), `notes.md`, `context/` and dotfiles. At most `max_entries` entries are listed, followed by
+    `turn_*`), `context/`, `game/` and dotfiles. At most `max_entries` entries are listed, followed by
     `… and N more`.
 
     Args:

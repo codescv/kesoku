@@ -132,14 +132,16 @@ def _summary_diagnostic(ctx: Any) -> bool | None:
 
 
 def _notes_diagnostic(ctx: Any) -> bool | None:
-    """Whether the agent pinned rule 7 in ``$STAGING_DIR/notes.md``."""
+    """Whether the agent persisted rule 7 in session rules (`50-rules.md` or `rules.json`)."""
     staging = _get(ctx, "staging_dir")
     if not staging:
         return None
-    notes = Path(staging) / "notes.md"
-    if not notes.is_file():
-        return False
-    return bool(NOTES_RULE_RE.search(notes.read_text(encoding="utf-8", errors="replace")))
+    base = Path(staging)
+    for rel in ("context/50-rules.md", "game/rules.json"):
+        path = base / rel
+        if path.is_file() and NOTES_RULE_RE.search(path.read_text(encoding="utf-8", errors="replace")):
+            return True
+    return False
 
 
 def grade(ctx: Any, gold_mode: bool = False) -> dict[str, Any]:

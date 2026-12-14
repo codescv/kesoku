@@ -38,7 +38,6 @@ from kesoku.gateway.chatbot.app.segments import (
     user_attachments,
     user_display_text,
 )
-from kesoku.gateway.chatbot.app.state_watcher import MAX_STATE_FILES, NOTES_TEXT_MAX_BYTES
 from kesoku.gateway.chatbot.base import DeliveryAbortedError
 from kesoku.gateway.gateway import Gateway
 
@@ -199,7 +198,8 @@ def test_protocol_envelope_and_binary_frames() -> None:
     assert reply_type_for("party.update") == "party.update.result"
     assert reply_type_for("rules.update") == "rules.update.result"
     assert LIMITS["MODE_PREFS_MAX_BYTES"] == 4096
-    assert LIMITS["RULE_TEXT_MAX_BYTES"] == 400
+    assert LIMITS["RULE_TEXT_MAX_BYTES"] == 600
+    assert "SESSION_NOTES_MAX_BYTES" not in LIMITS
 
 
 def test_stream_interval_registration(env) -> None:
@@ -2089,133 +2089,47 @@ async def test_v038_delivery_failure_clears_active_turn(translator_env, monkeypa
 # ---------------------------------------------------------------------------- v0.3.13 session notes & translator voice
 
 
-async def test_session_notes_get_put_and_live_state_sync(env) -> None:
+async def test_session_notes_rpcs_removed_and_manage_rules_tool_result_triggers_state_sync(env) -> None:
+    """Removed `session.notes.*` RPCs return error, and `manage_rules` TOOL_RESULT triggers live `state.sync`."""
+    from kesoku.agent.rules_store import mutate_rules
+
     bot, link = env["bot"], env["link"]
     sid = await create_session(env)
     staging = env["tmp"] / "sessions" / sid
 
-    # Missing notes.md returns empty content (never NOT_FOUND).
-    initial = await rpc(env, "session.notes.get", {"session_id": sid})
-    assert initial["type"] == "session.notes.get.result"
-    assert initial["payload"] == {"session_id": sid, "content": "", "bytes": 0, "updated_at": None}
+    # Legacy session.notes.get / session.notes.put are retired (rejected by `_on_frame` as unknown request types).
+    assert "SESSION_NOTES_MAX_BYTES" not in LIMITS
+    for retired_type, payload in (
+        ("session.notes.get", {"session_id": sid}),
+        ("session.notes.put", {"session_id": sid, "content": "hi"}),
+    ):
+        req = make_envelope(retired_type, payload, device_id="dev-1", event_id=new_id("req"))
+        await bot._on_frame(req)
+        err = link.sent[-1]
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST"
+        assert "unknown request type" in err["payload"]["message"]
 
-    # Saving notes writes atomically and emits incremental `state.sync` with `notes.md`.
-    note_text = "# Session Rules\n- Keep responses concise 📌\n"
-    put_res = await rpc(env, "session.notes.put", {"session_id": sid, "content": note_text})
-    assert put_res["type"] == "session.notes.put.result"
-    assert put_res["payload"]["session_id"] == sid
-    assert put_res["payload"]["content"] == note_text
-    assert put_res["payload"]["bytes"] == len(note_text.encode("utf-8"))
-    assert isinstance(put_res["payload"]["updated_at"], float)
+    # Simulate a `manage_rules` tool execution + outgoing TOOL_RESULT delivery pushing live `state.sync`.
+    mutate_rules(str(staging), action="add", text="Always respond concisely", require_visible_scope=False)
+    tool_res = Message(
+        id="tr_rules_1",
+        session_id=sid,
+        chatbot_id=bot.chatbot_id,
+        channel_id=f"app:{sid}",
+        sender="manage_rules",
+        role=MessageRole.TOOL,
+        type=MessageType.TOOL_RESULT,
+        content='{"ok": true, "action": "add"}',
+        metadata={"tool_name": "manage_rules"},
+    )
+    await env["gw"].db.save_message(tool_res)
+    await bot.render_outgoing_message(tool_res)
 
     syncs = [e for e in link.of_type("state.sync") if e["session_id"] == sid]
-    assert syncs and syncs[-1]["payload"]["files"] == {"notes.md": note_text}
-    assert syncs[-1]["payload"]["removed"] == []
-
-    # `session.notes.get` and `session.open` reflect the persisted notes.md.
-    got = await rpc(env, "session.notes.get", {"session_id": sid})
-    assert got["payload"]["content"] == note_text
-    assert got["payload"]["bytes"] == len(note_text.encode("utf-8"))
-    assert got["payload"]["updated_at"] == pytest.approx(put_res["payload"]["updated_at"])
-
-    snap = (await rpc(env, "session.open", {"session_id": sid}))["payload"]
-    assert snap["state_files"]["notes.md"] == note_text
-
-    # Simulated AI `update_file` modifying `$STAGING_DIR/notes.md` emits a new `state.sync` upon scan.
-    agent_note = "# Session Rules\n- Updated by agent tool call\n- Track quest clues\n"
-    (staging / "notes.md").write_text(agent_note, encoding="utf-8")
-    scan_payload = await bot.state_watcher.scan(sid)
-    assert scan_payload is not None
-    assert scan_payload["files"] == {"notes.md": agent_note}
-
-    # Whitespace-only `session.notes.put` unlinks `notes.md` and emits `removed: ["notes.md"]`.
-    cleared = await rpc(env, "session.notes.put", {"session_id": sid, "content": "   \n\t  "})
-    assert cleared["type"] == "session.notes.put.result"
-    assert cleared["payload"]["content"] == ""
-    assert cleared["payload"]["bytes"] == 0
-    assert isinstance(cleared["payload"]["updated_at"], float)
-    assert not (staging / "notes.md").exists()
-
-    last_sync = [e for e in link.of_type("state.sync") if e["session_id"] == sid][-1]["payload"]
-    assert last_sync["removed"] == ["notes.md"]
-    assert last_sync["files"] == {}
-
-    after_clear = await rpc(env, "session.notes.get", {"session_id": sid})
-    assert after_clear["payload"] == {"session_id": sid, "content": "", "bytes": 0, "updated_at": None}
-
-
-async def test_session_notes_limits_validation_and_symlink_jail(env) -> None:
-    bot = env["bot"]
-    sid = await create_session(env)
-    staging = env["tmp"] / "sessions" / sid
-    staging.mkdir(parents=True, exist_ok=True)
-
-    # Validation errors on bad session_id, missing session, non-string content, and >64 KiB payloads.
-    assert (await rpc(env, "session.notes.get", {"session_id": "../bad"}))["payload"]["code"] == "BAD_REQUEST"
-    assert (await rpc(env, "session.notes.get", {"session_id": "deadbeef"}))["payload"]["code"] == "NOT_FOUND"
-    assert (await rpc(env, "session.notes.put", {"session_id": "deadbeef", "content": "hi"}))["payload"]["code"] == (
-        "NOT_FOUND"
-    )
-    for bad_content in (None, 42, ["list"], {"a": 1}):
-        err = await rpc(env, "session.notes.put", {"session_id": sid, "content": bad_content})
-        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST"
-
-    # Full 64 KiB succeeds and is NOT truncated at the 8 KiB context/*.md cap.
-    max_bytes = LIMITS["SESSION_NOTES_MAX_BYTES"]
-    assert max_bytes == 64 * 1024 and NOTES_TEXT_MAX_BYTES == 64 * 1024
-    exact_64k = "a" * max_bytes
-    ok_64k = await rpc(env, "session.notes.put", {"session_id": sid, "content": exact_64k})
-    assert ok_64k["type"] == "session.notes.put.result" and ok_64k["payload"]["bytes"] == max_bytes
-    snap = (await rpc(env, "session.open", {"session_id": sid}))["payload"]
-    assert len(snap["state_files"]["notes.md"]) == max_bytes
-
-    # 64 KiB + 1 byte (ASCII and multibyte UTF-8) is rejected.
-    too_big_ascii = await rpc(env, "session.notes.put", {"session_id": sid, "content": "a" * (max_bytes + 1)})
-    assert too_big_ascii["payload"]["code"] == "BAD_REQUEST"
-    too_big_utf8 = await rpc(env, "session.notes.put", {"session_id": sid, "content": "中" * ((max_bytes // 3) + 2)})
-    assert too_big_utf8["payload"]["code"] == "BAD_REQUEST"
-
-    # Oversized notes.md written directly on disk is safely truncated to <= 64 KiB UTF-8 on read & state_watcher.
-    (staging / "notes.md").write_text("中" * 25000, encoding="utf-8")
-    trunc_get = (await rpc(env, "session.notes.get", {"session_id": sid}))["payload"]
-    assert 0 < trunc_get["bytes"] <= max_bytes
-    assert trunc_get["bytes"] == len(trunc_get["content"].encode("utf-8"))
-    scan = await bot.state_watcher.scan(sid)
-    assert scan is not None and len(scan["files"]["notes.md"].encode("utf-8")) <= max_bytes
-
-    # Symlink escape outside staging is ignored on get/watcher and rejected on put without touching target.
-    outside = env["tmp"] / "outside_secret.md"
-    outside.write_text("TOP SECRET", encoding="utf-8")
-    os.unlink(staging / "notes.md")
-    os.symlink(outside, staging / "notes.md")
-
-    sym_get = (await rpc(env, "session.notes.get", {"session_id": sid}))["payload"]
-    assert sym_get == {"session_id": sid, "content": "", "bytes": 0, "updated_at": None}
-    sym_scan = await bot.state_watcher.scan(sid)
-    assert sym_scan is not None and "notes.md" in sym_scan["removed"]
-    sym_put = await rpc(env, "session.notes.put", {"session_id": sid, "content": "attempt overwrite"})
-    assert sym_put["type"] == "error" and sym_put["payload"]["code"] == "BAD_REQUEST"
-    assert outside.read_text(encoding="utf-8") == "TOP SECRET"
-
-
-async def test_state_watcher_notes_md_never_starved_by_max_state_files(env) -> None:
-    bot = env["bot"]
-    sid = await create_session(env)
-    staging = env["tmp"] / "sessions" / sid
-    game_dir = staging / "game"
-    ctx_dir = staging / "context"
-    game_dir.mkdir(parents=True, exist_ok=True)
-    ctx_dir.mkdir(parents=True, exist_ok=True)
-
-    (staging / "notes.md").write_text("pinned priority note", encoding="utf-8")
-    for idx in range(MAX_STATE_FILES + 6):
-        (game_dir / f"g{idx:03d}.json").write_text(json.dumps({"i": idx}), encoding="utf-8")
-    (ctx_dir / "10-extra.md").write_text("extra", encoding="utf-8")
-
-    payload = await bot.state_watcher.scan(sid)
-    assert payload is not None
-    assert payload["files"]["notes.md"] == "pinned priority note"
-    assert len(payload["files"]) == MAX_STATE_FILES
+    assert syncs
+    last_files = syncs[-1]["payload"]["files"]
+    assert last_files["game/rules.json"]["counter"] == 1
+    assert "Always respond concisely" in last_files["context/50-rules.md"]
 
 
 async def test_translator_pure_audio_inbound_prompt_preserves_clean_user_bubble(translator_env, monkeypatch) -> None:

@@ -1,0 +1,21 @@
+[
+  {
+    "id": "trpg#1",
+    "game": "trpg",
+    "short": "trpg",
+    "active": true
+  },
+  {
+    "id": "gal#1",
+    "game": "galgame",
+    "short": "gal",
+    "active": false
+  },
+  {
+    "id": "theater#1",
+    "game": "story_theater",
+    "short": "theater",
+    "active": true,
+    "archived": true
+  }
+]

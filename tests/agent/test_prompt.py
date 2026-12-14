@@ -10,7 +10,7 @@ import kesoku.config
 from kesoku.agent.prompt import (
     FILE_TOOL_INSTRUCTIONS,
     OUTPUT_FORMATTING_INSTRUCTIONS,
-    SESSION_NOTES_INSTRUCTIONS,
+    SESSION_RULES_INSTRUCTIONS,
     build_skills_section,
     build_sys_prompt,
 )
@@ -105,12 +105,13 @@ def test_build_sys_prompt_with_session(tmp_path) -> None:
 
         prompt = build_sys_prompt(session=sess)
 
-        # Check that Session Staging Directory and Pinned Session Notes instructions are included
+        # Check that Session Staging Directory and Session Rules instructions are included
         assert "# Session Staging Directory" in prompt
         assert "STAGING_DIR=" in prompt
         assert sess.workspace_name in prompt
-        assert "# Pinned Session Notes" in prompt
-        assert "update_file" in prompt
+        assert "# Session Rules and Context Blocks" in prompt
+        assert "manage_rules" in prompt
+        assert "$STAGING_DIR/notes.md" not in prompt
         assert "update_session_notes" not in prompt
     finally:
         kesoku.config._global_config = original_config
@@ -203,25 +204,38 @@ def test_prompt_channel_lookup_failure_still_uses_role_name(role_awd: KesokuConf
 
 
 # ---------------------------------------------------------------------------
-# Session notes are maintained with update_file (incremental edits), not a full-overwrite tool
+# Session rules are maintained with native manage_rules tool
 # ---------------------------------------------------------------------------
 
 
 def test_prompt_mentions_protocol_tokens() -> None:
     """System prompt instructions carry core protocol identifiers without freezing English prose."""
-    text = SESSION_NOTES_INSTRUCTIONS
-    for token in ("update_file", '<context name="notes">', "$STAGING_DIR/context/", "notes.md"):
+    text = SESSION_RULES_INSTRUCTIONS
+    for token in (
+        "manage_rules",
+        '<context name="rules">',
+        '<context name="running_jobs">',
+        '<context name="staging_artifacts">',
+        '<context name="repo_rules">',
+        "$STAGING_DIR/context/",
+        "$STAGING_DIR/game/",
+        "source of truth",
+    ):
         assert token in text
+    assert "$STAGING_DIR/notes.md" not in text
+    assert '<context name="notes">' not in text
     assert "update_session_notes" not in text
     assert "<session_notes>" not in text
     assert "```ui" in OUTPUT_FORMATTING_INSTRUCTIONS
     assert "[question:" not in OUTPUT_FORMATTING_INSTRUCTIONS
 
 
-def test_build_sys_prompt_includes_notes_instructions() -> None:
-    """A session system prompt carries the update_file-based notes instructions."""
-    prompt = build_sys_prompt(session=Session(id="notes01", title="t"))
-    assert SESSION_NOTES_INSTRUCTIONS.strip() in prompt
+def test_build_sys_prompt_includes_rules_instructions() -> None:
+    """A session system prompt carries the manage_rules instructions and omits $STAGING_DIR/notes.md."""
+    prompt = build_sys_prompt(session=Session(id="rules01", title="t"))
+    assert SESSION_RULES_INSTRUCTIONS.strip() in prompt
+    assert "$STAGING_DIR/notes.md" not in prompt
+    assert "$AWD/notes.md" in prompt
     assert "update_session_notes" not in prompt
 
 

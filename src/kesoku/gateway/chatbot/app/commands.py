@@ -11,7 +11,6 @@ import asyncio
 import base64
 import binascii
 import contextlib
-import difflib
 import fcntl
 import hashlib
 import json
@@ -27,7 +26,6 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from kesoku.agent.llm import GeminiLLM
@@ -42,6 +40,15 @@ from kesoku.agent.memory_writer import (
     normalize_rel_memory_path,
     validate_pinned_write,
     with_memory_lock,
+)
+from kesoku.agent.rules_store import (
+    RULE_ID_RE,
+    RULE_REASON_MAX_CHARS,
+    RULE_SCOPE_RPC_RE,
+    RULE_TEXT_MAX_BYTES,
+    RULES_ACTIONS,
+    RuleStoreError,
+    mutate_rules,
 )
 from kesoku.agent.turn_executor import validate_llm_override
 from kesoku.constants import MessageRole
@@ -146,15 +153,6 @@ PARTY_EVENT_MAX_ITEMS = 4
 PARTY_EVENT_NOTE_MAX_CHARS = 200
 _PARTY_DMG_MOD_RE = re.compile(r"([+-])\s*(\d+)\s*$")
 _PARTY_DICE_RE = re.compile(r"\d*\s*[dD]\s*\d+")
-RULES_JSON_MAX_BYTES = 512 * 1024
-RULES_GM_TIMEOUT_SECONDS = 15.0
-RULES_ACTIONS = ("add", "update", "retire", "revive", "pin")
-RULE_ID_RE = re.compile(r"^R?\d+$", re.IGNORECASE)
-RULE_SCOPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-RULE_TEXT_MAX_BYTES = LIMITS["RULE_TEXT_MAX_BYTES"]
-RULE_REASON_MAX_CHARS = LIMITS["RULE_REASON_MAX_CHARS"]
-RULES_CONTEXT_MAX_LINES = 40
-_RULE_PREFIX_STRIP_RE = re.compile(r"^(?:定个规矩|加条规则|新规则|规则|规矩|从现在起|今后|以后)[：:\s，,]*")
 TRANSLATOR_PREFS_KEYS = ("native_lang", "foreign_langs", "src_lang", "dst_lang", "formality")
 WORKSPACE_LIST_MAX = 500
 WORKSPACE_TEXT_MAX_BYTES = 256 * 1024
@@ -631,78 +629,6 @@ class RequestHandlers:
         self.app.forget_session(session_id)
         await self.app.broadcast("session.deleted", {"session_id": session_id})
         return {"ok": True, "session_id": session_id, "deleted": True}
-
-    def _session_notes_target(self, session: Any) -> tuple[str, str]:
-        """Resolve and jail `(staging_dir, notes_path)` for `session` inside `sessions_dir`."""
-        staging = os.path.join(self.app.sessions_dir, session.workspace_name)
-        if not realpath_within(self.app.sessions_dir, staging):
-            raise ProtocolError("BAD_REQUEST", "invalid session staging path")
-        return staging, os.path.join(staging, "notes.md")
-
-    async def handle_session_notes_get(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`session.notes.get{session_id}` -> `{session_id, content, bytes, updated_at}`."""
-        session_id = require_session_id(payload)
-        session = await self._get_session(session_id)
-        staging, notes_path = self._session_notes_target(session)
-        max_bytes = LIMITS["SESSION_NOTES_MAX_BYTES"]
-
-        def _read() -> dict[str, Any]:
-            if os.path.isfile(notes_path) and realpath_within(staging, notes_path):
-                try:
-                    with open(notes_path, "rb") as f:
-                        raw = f.read(max_bytes)
-                    st = os.stat(notes_path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    text = raw.decode("utf-8", errors="ignore")
-                    return {
-                        "session_id": session_id,
-                        "content": text,
-                        "bytes": len(text.encode("utf-8")),
-                        "updated_at": float(st.st_mtime),
-                    }
-            return {"session_id": session_id, "content": "", "bytes": 0, "updated_at": None}
-
-        return await asyncio.to_thread(_read)
-
-    async def handle_session_notes_put(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`session.notes.put{session_id, content}` -> atomic write / unlink + `state.sync` scan."""
-        session_id = require_session_id(payload)
-        content = payload.get("content")
-        if not isinstance(content, str):
-            raise ProtocolError("BAD_REQUEST", "content must be a string")
-        if len(content.encode("utf-8")) > LIMITS["SESSION_NOTES_MAX_BYTES"]:
-            raise ProtocolError("BAD_REQUEST", "notes too large")
-        session = await self._get_session(session_id)
-        staging, notes_path = self._session_notes_target(session)
-
-        if not content.strip():
-            def _clear() -> None:
-                if os.path.isdir(notes_path) and not os.path.islink(notes_path):
-                    raise ProtocolError("BAD_REQUEST", "notes path is a directory")
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(notes_path)
-
-            await asyncio.to_thread(_clear)
-            await self.app.state_watcher.scan(session_id)
-            return {"session_id": session_id, "content": "", "bytes": 0, "updated_at": time.time()}
-
-        def _write() -> tuple[int, float]:
-            os.makedirs(staging, exist_ok=True)
-            if not realpath_within(self.app.sessions_dir, staging):
-                raise ProtocolError("BAD_REQUEST", "invalid session staging path")
-            if os.path.islink(notes_path) or not realpath_within(staging, notes_path):
-                raise ProtocolError("BAD_REQUEST", "invalid notes path")
-            if os.path.isdir(notes_path):
-                raise ProtocolError("BAD_REQUEST", "notes path is a directory")
-            atomic_write_text(notes_path, content)
-            st = os.stat(notes_path)
-            return int(st.st_size), float(st.st_mtime)
-
-        size, mtime = await asyncio.to_thread(_write)
-        await self.app.state_watcher.scan(session_id)
-        return {"session_id": session_id, "content": content, "bytes": size, "updated_at": mtime}
 
     async def handle_session_search(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`session.search{q, role?, all_channels?, limit}` over FTS5 messages + digests."""
@@ -1842,11 +1768,11 @@ class RequestHandlers:
         scope: str | None = "global" if action == "add" else None
         if "scope" in payload and payload["scope"] is not None:
             raw_scope = payload["scope"]
-            if not isinstance(raw_scope, str) or not RULE_SCOPE_RE.fullmatch(raw_scope):
+            if not isinstance(raw_scope, str) or not RULE_SCOPE_RPC_RE.fullmatch(raw_scope):
                 raise ProtocolError("BAD_REQUEST", "invalid 'scope'")
             scope = raw_scope
 
-        reason = ""
+        reason: str | None = None
         if "reason" in payload and payload["reason"] is not None:
             if action != "retire":
                 raise ProtocolError("BAD_REQUEST", "'reason' is only valid when action is 'retire'")
@@ -1878,103 +1804,34 @@ class RequestHandlers:
             raise ProtocolError("BAD_REQUEST", "sessions from other channels are read-only here")
 
         staging = os.path.join(self.app.sessions_dir, session.workspace_name)
-        game_dir = os.path.join(staging, "game")
-        rules_path = os.path.join(game_dir, "rules.json")
-        lock_path = os.path.join(game_dir, ".gm.lock")
-        ctx_dir = os.path.join(staging, "context")
-        rules_md_path = os.path.join(ctx_dir, "50-rules.md")
-        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
 
-        def _precheck() -> tuple[bool, str | None, dict[str, Any] | None]:
+        def _apply() -> dict[str, Any]:
             if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
-                raise ProtocolError("BAD_REQUEST", "invalid session staging path")
-            for p, expect_dir, msg in (
-                (game_dir, True, "invalid game directory"),
-                (rules_path, False, "invalid rules path"),
-                (lock_path, False, "invalid lock path"),
-                (ctx_dir, True, "invalid context directory"),
-                (rules_md_path, False, "invalid rules context path"),
-            ):
-                if os.path.islink(p) or not realpath_within(staging, p):
-                    raise ProtocolError("BAD_REQUEST", msg)
-                if os.path.exists(p) and (not os.path.isdir(p) if expect_dir else not os.path.isfile(p)):
-                    raise ProtocolError("BAD_REQUEST", msg)
-
-            data = _read_validated_rules_json(staging, rules_path, create_if_missing=(action == "add"))
-            before_rule: dict[str, Any] | None = None
-            if rule_id is not None:
-                before_rule = _find_rule_in_list(data["rules"], rule_id)
-                if before_rule is None:
-                    raise ProtocolError("NOT_FOUND", f"rule '{rule_id}' not found")
-                before_rule = dict(before_rule)
-
-            has_gm_script = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
-            awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
-            return has_gm_script, awd_dir, before_rule
-
-        has_gm, awd_cwd, before_rule = await asyncio.to_thread(_precheck)
-        if has_gm:
-            receipt = await _run_rules_gm_command(
-                self.app.awd,
-                awd_cwd,
-                gm_py,
+                raise RuleStoreError("BAD_REQUEST", "invalid session staging path")
+            return mutate_rules(
                 staging,
-                rules_path,
-                action,
+                action=action,
                 rule_id=rule_id,
                 text=clean_text,
                 scope=scope,
                 reason=reason,
                 pinned=pinned,
                 force_revive=force_revive,
+                allow_instance_hash=False,
+                require_visible_scope=False,
             )
-            updated_data = await asyncio.to_thread(
-                _read_validated_rules_json, staging, rules_path, create_if_missing=True
-            )
-            target_rule = receipt.get("rule") if isinstance(receipt.get("rule"), dict) else None
-            if target_rule is None and rule_id is not None:
-                target_rule = _find_rule_in_list(updated_data["rules"], rule_id)
-            if target_rule is None:
-                raise ProtocolError("INTERNAL", "rules update returned no rule")
-            is_duplicate = bool(receipt.get("duplicate"))
-            is_revived = bool(receipt.get("revived"))
-            is_already_active = bool(receipt.get("already_active"))
-            pin_changed = (
-                bool(receipt.get("changed"))
-                if action == "pin" and "changed" in receipt
-                else (
-                    bool((before_rule or {}).get("pinned", False)) != bool(target_rule.get("pinned", False))
-                    if action == "pin"
-                    else False
-                )
-            )
-            sim = receipt.get("similar_tombstone")
-            similar_tombstone = (
-                {"id": str(sim["id"]), "text": str(sim["text"])}
-                if isinstance(sim, dict) and sim.get("id") and sim.get("text")
-                else None
-            )
-        else:
-            updated_data, target_rule, meta = await asyncio.to_thread(
-                _apply_rules_update_fallback,
-                staging,
-                rules_path,
-                lock_path,
-                ctx_dir,
-                rules_md_path,
-                action,
-                rule_id=rule_id,
-                text=clean_text,
-                scope=scope,
-                reason=reason,
-                pinned=pinned,
-                force_revive=force_revive,
-            )
-            is_duplicate = bool(meta.get("duplicate"))
-            is_revived = bool(meta.get("revived"))
-            is_already_active = bool(meta.get("already_active"))
-            pin_changed = bool(meta.get("pin_changed"))
-            similar_tombstone = meta.get("similar_tombstone")
+
+        try:
+            mut = await asyncio.to_thread(_apply)
+        except RuleStoreError as e:
+            raise ProtocolError(e.code, e.message, details=e.details) from e
+
+        target_rule = mut["rule"]
+        is_duplicate = bool(mut["duplicate"])
+        is_revived = bool(mut["revived"])
+        is_already_active = bool(mut["already_active"])
+        pin_changed = bool(mut["pin_changed"])
+        similar_tombstone = mut["similar_tombstone"]
 
         await self.app.state_watcher.scan(session_id)
 
@@ -1987,8 +1844,8 @@ class RequestHandlers:
                 {"kind": "rules.update", "summary": summary, "ts": time.time()},
             )
 
-        all_rules = [dict(r) for r in updated_data["rules"] if isinstance(r, dict)]
-        counter = max(0, _party_int(updated_data.get("counter", len(all_rules))))
+        all_rules = [dict(r) for r in mut["rules"] if isinstance(r, dict)]
+        counter = max(0, _party_int(mut.get("counter", len(all_rules))))
         result: dict[str, Any] = {
             "ok": True,
             "session_id": session_id,
@@ -3590,480 +3447,6 @@ def _apply_party_update_fallback(
 
         atomic_write_text(party_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
         return data, sale
-
-
-def _normalize_rule_text(text: str) -> str:
-    """Normalize rule text for tombstone and duplicate matching (matches `gm/rules.py`)."""
-    cleaned = _RULE_PREFIX_STRIP_RE.sub("", str(text).strip())
-    return "".join(
-        ch for ch in cleaned.lower() if not ch.isspace() and ch not in "，,。.!！?？:：;；「」『』\"'()（）[]"
-    )
-
-
-def _find_tombstone_rule(rules: list[dict[str, Any]], text: str) -> dict[str, Any] | None:
-    """Return the first retired rule whose normalized text matches `text`."""
-    nc = _normalize_rule_text(text)
-    if not nc:
-        return None
-    for r in rules:
-        if (
-            isinstance(r, dict)
-            and r.get("status") == "retired"
-            and _normalize_rule_text(str(r.get("text") or "")) == nc
-        ):
-            return r
-    return None
-
-
-def _find_similar_tombstone_rule(rules: list[dict[str, Any]], text: str) -> dict[str, str] | None:
-    """Return `{id, text}` of a similar (non-equal) retired rule for non-blocking warnings."""
-    nc = _normalize_rule_text(text)
-    if not nc:
-        return None
-    for r in rules:
-        if not isinstance(r, dict) or r.get("status") != "retired":
-            continue
-        nr = _normalize_rule_text(str(r.get("text") or ""))
-        if not nr or nc == nr:
-            continue
-        if (len(nc) >= 4 and (nc in nr or nr in nc)) or difflib.SequenceMatcher(None, nc, nr).ratio() >= 0.75:
-            return {"id": str(r.get("id") or ""), "text": str(r.get("text") or "")}
-    return None
-
-
-def _find_rule_in_list(rules: Sequence[Any], norm_id: str) -> dict[str, Any] | None:
-    """Locate a rule dict in `rules` by normalized ID (`R<digits>`)."""
-    target = norm_id.strip().upper()
-    for r in rules:
-        if isinstance(r, dict) and str(r.get("id") or "").upper() == target:
-            return r
-    return None
-
-
-def _read_validated_rules_json(
-    staging: str,
-    rules_path: str,
-    *,
-    create_if_missing: bool = False,
-) -> dict[str, Any]:
-    """Load and validate `<staging>/game/rules.json`, rejecting symlinks, oversize files, or bad schemas."""
-    if os.path.islink(rules_path) or not realpath_within(staging, rules_path):
-        raise ProtocolError("BAD_REQUEST", "invalid rules path")
-    if not os.path.isfile(rules_path):
-        if create_if_missing and not os.path.exists(rules_path):
-            return {"counter": 0, "rules": []}
-        raise ProtocolError("NOT_FOUND", "rules.json not found")
-    try:
-        if os.path.getsize(rules_path) > RULES_JSON_MAX_BYTES:
-            raise ProtocolError("BAD_REQUEST", "rules.json too large")
-        with open(rules_path, encoding="utf-8") as f:
-            data = json.load(f)
-    except ProtocolError:
-        raise
-    except (OSError, ValueError) as e:
-        raise ProtocolError("BAD_REQUEST", "invalid rules.json") from e
-    if not isinstance(data, dict) or not isinstance(data.get("rules"), list):
-        raise ProtocolError("BAD_REQUEST", "invalid rules.json structure")
-    data.setdefault("counter", len(data["rules"]))
-    return data
-
-
-def _lookup_rule_text_sync(staging: str, rules_path: str, rule_id: str) -> str:
-    """Best-effort lookup of a rule's text by ID for tombstone error details."""
-    try:
-        data = _read_validated_rules_json(staging, rules_path, create_if_missing=True)
-    except ProtocolError:
-        return ""
-    found = _find_rule_in_list(data["rules"], rule_id)
-    return str(found.get("text") or "") if found else ""
-
-
-def _visible_rule_scopes(staging: str) -> set[str]:
-    """Return `{'global'}` plus active instance keys from `game/games.json` (game-agnostic)."""
-    scopes = {"global"}
-    path = os.path.join(staging, "game", "games.json")
-    if os.path.islink(path) or not os.path.isfile(path) or not realpath_within(staging, path):
-        return scopes
-    try:
-        if os.path.getsize(path) > RULES_JSON_MAX_BYTES:
-            return scopes
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return scopes
-    insts = raw.get("instances") if isinstance(raw, dict) else raw
-    if not isinstance(insts, list):
-        return scopes
-    for inst in insts:
-        if not isinstance(inst, dict) or inst.get("active", True) is False or inst.get("archived"):
-            continue
-        for field in ("game", "short", "id"):
-            val = str(inst.get(field) or "").strip()
-            if val:
-                scopes.add(val)
-    return scopes
-
-
-def _read_scene_turn(staging: str) -> int:
-    """Read the current positive turn from `game/scene.json` (defaults to 1)."""
-    path = os.path.join(staging, "game", "scene.json")
-    if os.path.islink(path) or not os.path.isfile(path) or not realpath_within(staging, path):
-        return 1
-    try:
-        if os.path.getsize(path) > RULES_JSON_MAX_BYTES:
-            return 1
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
-    except (OSError, ValueError):
-        return 1
-    if isinstance(raw, dict):
-        turn = _party_int(raw.get("turn"))
-        if turn > 0:
-            return turn
-    return 1
-
-
-def _escape_rule_cell(value: Any) -> str:
-    """Escape a rule cell for `50-rules.md` matching `gm.render._escape_cell` (`|` -> `｜`, CR/LF -> space)."""
-    if value is None:
-        return "-"
-    text = re.sub(r"[\r\n]+", " ", str(value)).strip()
-    if not text:
-        return "-"
-    return text.replace("|", "｜")
-
-
-def _render_rules_markdown(staging: str, data: dict[str, Any]) -> str:
-    """Render `context/50-rules.md` with pinned rules sorted first and capped to 40 lines."""
-    visible = _visible_rule_scopes(staging)
-    all_rules = [r for r in (data.get("rules") or []) if isinstance(r, dict)]
-    scoped = [r for r in all_rules if (str(r.get("scope") or "global").strip() or "global") in visible]
-    active = sorted(
-        (r for r in scoped if r.get("status") == "active"),
-        key=lambda r: 0 if r.get("pinned") else 1,
-    )
-    retired = [r for r in scoped if r.get("status") == "retired"]
-
-    lines: list[str] = [
-        "---",
-        "memory_policy: real_facts_only",
-        "---",
-        "# 动态规则与墓碑 (Session Rules & Tombstones)",
-    ]
-    if active:
-        lines.append("| ID | 版本 | 作用域 (Scope) | 生效规则内容 (Active Rule) |")
-        lines.append("|---|---|---|---|")
-        for r in active[:12]:
-            rid = str(r.get("id") or "")
-            id_cell = f"📌 {rid}" if r.get("pinned") else rid
-            r_scope = str(r.get("scope") or "global").strip() or "global"
-            ver = r.get("version", 1)
-            text_cell = _escape_rule_cell(r.get("text"))
-            lines.append(f"| {_escape_rule_cell(id_cell)} | v{ver} | {_escape_rule_cell(r_scope)} | {text_cell} |")
-    else:
-        lines.append("- **当前生效规则 (Active Rules)**: （无）")
-
-    lines.append("## 🚫 已废弃规则（严禁复活或模仿）")
-    if retired:
-        lines.append("| 墓碑ID | 作用域 | 已废弃规则（禁止执行/禁止重新添加） | 废弃原因 |")
-        lines.append("|---|---|---|---|")
-        for r in retired[-10:]:
-            r_scope = str(r.get("scope") or "global").strip() or "global"
-            reason = str(r.get("retire_reason") or "用户废除")
-            rid_cell = _escape_rule_cell(r.get("id"))
-            scope_cell = _escape_rule_cell(r_scope)
-            text_cell = _escape_rule_cell(r.get("text"))
-            reason_cell = _escape_rule_cell(reason)
-            lines.append(f"| {rid_cell} | {scope_cell} | {text_cell} | {reason_cell} |")
-    else:
-        lines.append("- （无已废弃规则）")
-
-    if len(lines) > RULES_CONTEXT_MAX_LINES:
-        lines = [*lines[: RULES_CONTEXT_MAX_LINES - 1], "<!-- truncated to 40 lines -->"]
-    return "\n".join(lines) + "\n"
-
-
-async def _run_rules_gm_command(
-    awd: str,
-    awd_cwd: str | None,
-    gm_py: str,
-    staging: str,
-    rules_path: str,
-    action: str,
-    *,
-    rule_id: str | None,
-    text: str | None,
-    scope: str | None,
-    reason: str,
-    pinned: bool | None,
-    force_revive: bool,
-) -> dict[str, Any]:
-    """Delegate `rules.update` to `<awd>/skills/gm/gm.py rules ...` without shell interpolation."""
-    argv: list[str] = [
-        sys.executable,
-        gm_py,
-        "--staging-dir",
-        staging,
-        "--games-dir",
-        os.path.join(awd, "games"),
-        "rules",
-    ]
-    if action == "add":
-        argv.extend(["add", f"--scope={scope or 'global'}"])
-        if force_revive:
-            argv.append("--force-revive")
-        argv.extend(["--", str(text or "")])
-    elif action == "update":
-        argv.append("update")
-        if scope is not None:
-            argv.append(f"--scope={scope}")
-        if force_revive:
-            argv.append("--force-revive")
-        argv.extend(["--", str(rule_id or ""), str(text or "")])
-    elif action == "retire":
-        argv.append("retire")
-        if reason:
-            argv.append(f"--reason={reason}")
-        argv.extend(["--", str(rule_id or "")])
-    elif action == "revive":
-        argv.append("revive")
-        if scope is not None:
-            argv.append(f"--scope={scope}")
-        if text is not None:
-            argv.extend(["--", str(rule_id or ""), text])
-        else:
-            argv.extend(["--", str(rule_id or "")])
-    else:  # pin
-        argv.append("pin")
-        if pinned is True:
-            argv.append("--on")
-        elif pinned is False:
-            argv.append("--off")
-        argv.extend(["--", str(rule_id or "")])
-
-    env = os.environ.copy()
-    env["STAGING_DIR"] = staging
-    env["GM_DIRECTOR"] = "0"
-    env.pop("USER_TURN", None)
-
-    rc, parsed, err_msg = await _exec_gm_subprocess(
-        argv,
-        awd_cwd=awd_cwd,
-        env=env,
-        timeout_secs=RULES_GM_TIMEOUT_SECONDS,
-        label="rules update",
-    )
-    if rc != 0:
-        if parsed and parsed.get("tombstone_id"):
-            tomb_id = str(parsed["tombstone_id"])
-            tomb_text = str(parsed.get("tombstone_text") or "") or await asyncio.to_thread(
-                _lookup_rule_text_sync, staging, rules_path, tomb_id
-            )
-            raise ProtocolError(
-                "RULE_TOMBSTONE_CONFLICT",
-                err_msg,
-                details={"tombstone_id": tomb_id, "tombstone_text": tomb_text},
-            )
-        if parsed and "available_ids" in parsed:
-            raise ProtocolError("NOT_FOUND", err_msg)
-        raise ProtocolError("BAD_REQUEST", err_msg)
-    return parsed if parsed is not None else {}
-
-
-def _apply_rules_update_fallback(
-    staging: str,
-    rules_path: str,
-    lock_path: str,
-    ctx_dir: str,
-    rules_md_path: str,
-    action: str,
-    *,
-    rule_id: str | None,
-    text: str | None,
-    scope: str | None,
-    reason: str,
-    pinned: bool | None,
-    force_revive: bool,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Standalone `.gm.lock`-serialized fallback mutator when `skills/gm/gm.py` is absent."""
-    os.makedirs(os.path.dirname(rules_path), exist_ok=True)
-    if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
-        raise ProtocolError("BAD_REQUEST", "invalid lock path")
-
-    with _with_gm_lock(lock_path):
-        data = _read_validated_rules_json(staging, rules_path, create_if_missing=(action == "add"))
-        rules: list[dict[str, Any]] = [r for r in data["rules"] if isinstance(r, dict)]
-        data["rules"] = rules
-        meta: dict[str, Any] = {
-            "duplicate": False,
-            "revived": False,
-            "already_active": False,
-            "pin_changed": False,
-            "similar_tombstone": None,
-        }
-        now_iso = datetime.now(UTC).isoformat()
-
-        def _persist() -> None:
-            atomic_write_text(rules_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-            os.makedirs(ctx_dir, exist_ok=True)
-            if os.path.islink(ctx_dir) or not realpath_within(staging, ctx_dir):
-                raise ProtocolError("BAD_REQUEST", "invalid context directory")
-            if os.path.islink(rules_md_path) or not realpath_within(staging, rules_md_path):
-                raise ProtocolError("BAD_REQUEST", "invalid rules context path")
-            atomic_write_text(rules_md_path, _render_rules_markdown(staging, data))
-
-        def _reject_dup(candidate_text: str, *, exclude: dict[str, Any] | None = None) -> dict[str, Any] | None:
-            nc = _normalize_rule_text(candidate_text)
-            if not nc:
-                return None
-            for existing in rules:
-                if existing is exclude or existing.get("status") != "active":
-                    continue
-                if _normalize_rule_text(str(existing.get("text") or "")) == nc:
-                    return existing
-            return None
-
-        if action == "add":
-            clean_text = str(text or "")
-            dup = _reject_dup(clean_text)
-            tomb = _find_tombstone_rule(rules, clean_text)
-            if tomb is not None:
-                if not force_revive:
-                    raise ProtocolError(
-                        "RULE_TOMBSTONE_CONFLICT",
-                        f"rule conflicts with retired tombstone {tomb['id']}",
-                        details={
-                            "tombstone_id": str(tomb.get("id") or ""),
-                            "tombstone_text": str(tomb.get("text") or ""),
-                        },
-                    )
-                if dup is not None:
-                    meta["duplicate"] = True
-                    return data, dup, meta
-                tomb["status"] = "active"
-                tomb["version"] = _party_int(tomb.get("version") or 1) + 1
-                tomb["text"] = clean_text
-                tomb["scope"] = scope or "global"
-                tomb["revived_at"] = now_iso
-                tomb.pop("retire_reason", None)
-                tomb.pop("retired_at", None)
-                meta["revived"] = True
-                _persist()
-                return data, tomb, meta
-
-            if dup is not None:
-                meta["duplicate"] = True
-                return data, dup, meta
-
-            meta["similar_tombstone"] = _find_similar_tombstone_rule(rules, clean_text)
-            data["counter"] = _party_int(data.get("counter", len(rules))) + 1
-            rec: dict[str, Any] = {
-                "id": f"R{data['counter']}",
-                "version": 1,
-                "scope": scope or "global",
-                "status": "active",
-                "text": clean_text,
-                "turn": _read_scene_turn(staging),
-                "created_at": now_iso,
-            }
-            rules.append(rec)
-            _persist()
-            return data, rec, meta
-
-        target = _find_rule_in_list(rules, str(rule_id or ""))
-        if target is None:
-            raise ProtocolError("NOT_FOUND", f"rule '{rule_id}' not found")
-
-        if action == "update":
-            clean_text = str(text or "")
-            was_retired = target.get("status") == "retired"
-            if was_retired and not force_revive:
-                raise ProtocolError(
-                    "RULE_TOMBSTONE_CONFLICT",
-                    f"rule {target['id']} is retired",
-                    details={
-                        "tombstone_id": str(target.get("id") or ""),
-                        "tombstone_text": str(target.get("text") or ""),
-                    },
-                )
-            tomb = _find_tombstone_rule(rules, clean_text)
-            if tomb is not None and tomb.get("id") != target.get("id") and not force_revive:
-                raise ProtocolError(
-                    "RULE_TOMBSTONE_CONFLICT",
-                    f"rule conflicts with retired tombstone {tomb['id']}",
-                    details={"tombstone_id": str(tomb.get("id") or ""), "tombstone_text": str(tomb.get("text") or "")},
-                )
-            dup = _reject_dup(clean_text, exclude=target)
-            if dup is not None:
-                raise ProtocolError("BAD_REQUEST", f"rule duplicates active rule {dup['id']}")
-            others = [r for r in rules if r is not target]
-            meta["similar_tombstone"] = _find_similar_tombstone_rule(others, clean_text)
-            target["text"] = clean_text
-            target["status"] = "active"
-            if scope is not None:
-                target["scope"] = scope
-            target["version"] = _party_int(target.get("version") or 1) + 1
-            target["updated_at"] = now_iso
-            if was_retired:
-                target["revived_at"] = now_iso
-                target.pop("retire_reason", None)
-                target.pop("retired_at", None)
-                meta["revived"] = True
-            _persist()
-            return data, target, meta
-
-        if action == "retire":
-            target["status"] = "retired"
-            target["retire_reason"] = reason or "用户指令废除"
-            target["retired_at"] = now_iso
-            target.pop("pinned", None)
-            _persist()
-            return data, target, meta
-
-        if action == "revive":
-            if target.get("status") == "active":
-                meta["already_active"] = True
-                return data, target, meta
-            candidate_text = text if text is not None else str(target.get("text") or "")
-            dup = _reject_dup(candidate_text, exclude=target)
-            if dup is not None:
-                raise ProtocolError("BAD_REQUEST", f"rule duplicates active rule {dup['id']}")
-            tomb = _find_tombstone_rule(rules, candidate_text)
-            if tomb is not None and tomb.get("id") != target.get("id"):
-                raise ProtocolError(
-                    "RULE_TOMBSTONE_CONFLICT",
-                    f"rule conflicts with retired tombstone {tomb['id']}",
-                    details={"tombstone_id": str(tomb.get("id") or ""), "tombstone_text": str(tomb.get("text") or "")},
-                )
-            if text is not None:
-                others = [r for r in rules if r is not target]
-                meta["similar_tombstone"] = _find_similar_tombstone_rule(others, text)
-                target["text"] = text
-                target["updated_at"] = now_iso
-            if scope is not None:
-                target["scope"] = scope
-            target["status"] = "active"
-            target["version"] = _party_int(target.get("version") or 1) + 1
-            target["revived_at"] = now_iso
-            target.pop("retire_reason", None)
-            target.pop("retired_at", None)
-            meta["revived"] = True
-            _persist()
-            return data, target, meta
-
-        # pin
-        if target.get("status") == "retired":
-            raise ProtocolError("BAD_REQUEST", f"retired rule {target['id']} cannot be pinned")
-        prev = bool(target.get("pinned", False))
-        new_pinned = (not prev) if pinned is None else bool(pinned)
-        changed = new_pinned != prev
-        meta["pin_changed"] = changed
-        if changed:
-            target["pinned"] = new_pinned
-            _persist()
-        else:
-            target.setdefault("pinned", new_pinned)
-        return data, target, meta
 
 
 def _format_rules_event_summary(action: str, rule: dict[str, Any], *, revived: bool = False) -> str:

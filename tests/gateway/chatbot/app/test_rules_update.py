@@ -7,6 +7,8 @@ import fcntl
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -46,7 +48,7 @@ def test_error_codes_and_make_error_details() -> None:
 
 
 async def test_state_watcher_rules_json_never_starved_by_max_state_files(env) -> None:  # noqa: F811
-    """`game/rules.json` is prioritized right after `notes.md` so `MAX_STATE_FILES` never drops it."""
+    """`game/rules.json` is prioritized first so `MAX_STATE_FILES` never drops it (and legacy `notes.md` is ignored)."""
     bot = env["bot"]
     sid = await create_session(env)
     staging = env["tmp"] / "sessions" / sid
@@ -55,7 +57,7 @@ async def test_state_watcher_rules_json_never_starved_by_max_state_files(env) ->
     game_dir.mkdir(parents=True, exist_ok=True)
     ctx_dir.mkdir(parents=True, exist_ok=True)
 
-    (staging / "notes.md").write_text("pinned note", encoding="utf-8")
+    (staging / "notes.md").write_text("legacy ignored note", encoding="utf-8")
     rules_payload = {
         "counter": 1,
         "rules": [{"id": "R1", "version": 1, "scope": "global", "status": "active", "text": "x"}],
@@ -68,13 +70,13 @@ async def test_state_watcher_rules_json_never_starved_by_max_state_files(env) ->
 
     payload = await bot.state_watcher.scan(sid)
     assert payload is not None
-    assert payload["files"]["notes.md"] == "pinned note"
+    assert "notes.md" not in payload["files"]
     assert payload["files"]["game/rules.json"] == rules_payload
     assert len(payload["files"]) == MAX_STATE_FILES
 
 
 async def test_rules_update_validation_bytes_and_permissions(env) -> None:  # noqa: F811
-    """Validate payload fields, 400 UTF-8 byte boundary (`VALIDATION_ERROR`), and non-app session guard."""
+    """Validate payload fields, 600 UTF-8 byte boundary (`VALIDATION_ERROR`), and non-app session guard."""
     sid = await create_session(env)
     gw = env["gw"]
 
@@ -111,19 +113,19 @@ async def test_rules_update_validation_bytes_and_permissions(env) -> None:  # no
         err = await rpc(env, "rules.update", bad)
         assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad
 
-    # > 400 UTF-8 bytes (both ASCII and multibyte CJK) -> VALIDATION_ERROR.
-    too_big_ascii = "a" * 401
-    too_big_cjk = "规" * 134  # 134 * 3 = 402 bytes
+    # > 600 UTF-8 bytes (both ASCII and multibyte CJK) -> VALIDATION_ERROR.
+    too_big_ascii = "a" * 601
+    too_big_cjk = "规" * 201  # 201 * 3 = 603 bytes
     for oversize in (too_big_ascii, too_big_cjk):
         err_val = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": oversize})
         assert err_val["type"] == "error" and err_val["payload"]["code"] == "VALIDATION_ERROR"
 
-    # Exactly 400 UTF-8 bytes succeeds (`133 * 3 + 1 = 400`).
-    exact_400 = "规" * 133 + "!"
-    assert len(exact_400.encode("utf-8")) == 400
-    ok_400 = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": exact_400})
-    assert ok_400["type"] == "rules.update.result"
-    assert ok_400["payload"]["rule"]["text"] == exact_400
+    # Exactly 600 UTF-8 bytes succeeds (`200 * 3 = 600`).
+    exact_600 = "规" * 200
+    assert len(exact_600.encode("utf-8")) == 600
+    ok_600 = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": exact_600})
+    assert ok_600["type"] == "rules.update.result"
+    assert ok_600["payload"]["rule"]["text"] == exact_600
 
     # Non-existent rule ID -> NOT_FOUND.
     err_nf = await rpc(env, "rules.update", {"session_id": sid, "action": "pin", "rule_id": "R99"})
@@ -342,90 +344,62 @@ async def test_rules_update_fallback_polish_edge_cases(env) -> None:  # noqa: F8
     assert sum(1 for r in after if r["status"] == "active" and r["text"] == "clean active") == 1
 
 
-async def test_rules_update_gm_delegation_argv_tombstone_and_symlink_jail(env) -> None:  # noqa: F811
-    """When `skills/gm/gm.py` exists inside AWD, `rules.update` delegates with argv + `--` and relays errors."""
+async def test_rules_update_direct_rules_store_symlink_jail_and_busy_timeout(
+    env,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`rules.update` delegates directly to `rules_store` (never runs `gm.py`), enforces symlink jail, and maps BUSY."""
+    import kesoku.agent.rules_store as rules_store_mod
+
     tmp = env["tmp"]
     sid = await create_session(env)
     staging = tmp / "sessions" / sid
     (staging / "game").mkdir(parents=True, exist_ok=True)
+
+    # Even if a broken `skills/gm/gm.py` exists inside AWD, `rules.update` never executes it.
     gm_dir = tmp / "skills" / "gm"
     gm_dir.mkdir(parents=True, exist_ok=True)
-    record_file = tmp / "gm_rules_calls.jsonl"
+    (gm_dir / "gm.py").write_text("raise RuntimeError('gm.py must not be invoked by rules.update')\n", encoding="utf-8")
 
-    # Symlinked gm.py escaping awd must NOT execute (falls back cleanly).
-    outside_gm = tmp / "outside_gm_rules.py"
-    outside_gm.write_text("raise RuntimeError('must not execute outside symlink')\n", encoding="utf-8")
-    gm_py = gm_dir / "gm.py"
-    os.symlink(outside_gm, gm_py)
-    fb_res = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "fallback rule"})
-    assert fb_res["type"] == "rules.update.result" and fb_res["payload"]["rule"]["id"] == "R1"
-
-    gm_py.unlink()
-    gm_py.write_text(
-        f"""
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-with Path({json.dumps(str(record_file))}).open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({{
-        "argv": args,
-        "staging_env": os.environ.get("STAGING_DIR"),
-        "gm_director": os.environ.get("GM_DIRECTOR"),
-        "has_user_turn": "USER_TURN" in os.environ,
-    }}) + "\\n")
-
-staging = Path(args[args.index("--staging-dir") + 1])
-rules_file = staging / "game" / "rules.json"
-data = json.loads(rules_file.read_text(encoding="utf-8"))
-sep = args.index("--")
-sub = args[args.index("rules") + 1]
-pos = args[sep + 1:]
-
-if sub == "add" and pos[0] == "tombstone hit":
-    print(json.dumps({{
-        "ok": False,
-        "error": "conflict with tombstone",
-        "tombstone_id": "R9",
-        "tombstone_text": "retired rule nine",
-    }}))
-    sys.exit(1)
-
-if sub == "add":
-    data["counter"] += 1
-    rec = {{"id": f"R{{data['counter']}}", "version": 1, "scope": "global", "status": "active", "text": pos[0]}}
-    data["rules"].append(rec)
-    rules_file.write_text(json.dumps(data), encoding="utf-8")
-    print(json.dumps({{"ok": True, "rule": rec}}))
-""",
-        encoding="utf-8",
-    )
-
-    os.environ["USER_TURN"] = "77"
-    try:
-        res = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "-leading dash rule"})
-    finally:
-        os.environ.pop("USER_TURN", None)
+    res = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "-leading dash rule"})
     assert res["type"] == "rules.update.result"
+    assert res["payload"]["rule"]["id"] == "R1"
     assert res["payload"]["rule"]["text"] == "-leading dash rule"
 
-    calls = [json.loads(ln) for ln in record_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    assert len(calls) == 1
-    assert calls[0]["staging_env"] == str(staging)
-    assert calls[0]["gm_director"] == "0"
-    assert calls[0]["has_user_turn"] is False
-    argv = calls[0]["argv"]
-    assert "--" in argv and argv[argv.index("--") + 1 :] == ["-leading dash rule"]
-
-    tomb_err = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "tombstone hit"})
+    # Retire & hit tombstone conflict directly via rules_store.
+    await rpc(env, "rules.update", {"session_id": sid, "action": "retire", "rule_id": "R1", "reason": "done"})
+    tomb_err = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "-leading dash rule"})
     assert tomb_err["type"] == "error"
     assert tomb_err["payload"]["code"] == "RULE_TOMBSTONE_CONFLICT"
-    assert tomb_err["payload"]["details"] == {"tombstone_id": "R9", "tombstone_text": "retired rule nine"}
+    assert tomb_err["payload"]["details"] == {"tombstone_id": "R1", "tombstone_text": "-leading dash rule"}
+
+    # Bounded lock timeout maps RuleStoreError("BUSY") -> ProtocolError("BUSY").
+    lock_path = staging / "game" / ".gm.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        monkeypatch.setattr(rules_store_mod, "RULES_LOCK_TIMEOUT_SECONDS", 0.08)
+        busy_err = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "busy check"})
+        assert busy_err["type"] == "error"
+        assert busy_err["payload"]["code"] == "BUSY"
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    # Symlinked context/50-rules.md escaping staging is refused without modifying outside target.
+    outside_md = tmp / "outside_50_rules.md"
+    outside_md.write_text("DO NOT TOUCH", encoding="utf-8")
+    md_path = staging / "context" / "50-rules.md"
+    md_path.unlink()
+    os.symlink(outside_md, md_path)
+    sym_err = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "escape attempt"})
+    assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "BAD_REQUEST"
+    assert outside_md.read_text(encoding="utf-8") == "DO NOT TOUCH"
 
 
-async def test_rules_update_real_band_gm_integration(env) -> None:  # noqa: F811
-    """End-to-end integration when real `skills/gm/gm.py` from band is present in AWD."""
-    band_gm_dir = Path("/tmp/wt-band-rules/skills/gm")
+async def test_rules_update_real_band_gm_interop(env) -> None:  # noqa: F811
+    """Cross-tool interop: `rules.update` (engine `rules_store`) + `band` `gm game stop` scope cleanup."""
+    band_gm_dir = Path("/tmp/wt-unify-rules-band/skills/gm")
     if not (band_gm_dir / "gm.py").is_file():
         pytest.skip("band worktree gm.py not present")
 
@@ -438,29 +412,48 @@ async def test_rules_update_real_band_gm_integration(env) -> None:  # noqa: F811
     )
     sid = await create_session(env)
     staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    # Seed an active `trpg#1` game instance in games.json.
+    (staging / "game" / "games.json").write_text(
+        json.dumps([{"id": "trpg#1", "game": "trpg", "short": "trpg", "active": True}]),
+        encoding="utf-8",
+    )
 
-    a1 = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "-dash integrated rule"})
-    assert a1["type"] == "rules.update.result", a1
-    assert a1["payload"]["rule"]["id"] == "R1"
-    assert a1["payload"]["rule"]["text"] == "-dash integrated rule"
+    a_global = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "Keep prose crisp"})
+    assert a_global["type"] == "rules.update.result", a_global
+    a_scoped = await rpc(
+        env, "rules.update", {"session_id": sid, "action": "add", "text": "Roll d20 openly", "scope": "trpg"}
+    )
+    assert a_scoped["type"] == "rules.update.result", a_scoped
 
     p1 = await rpc(env, "rules.update", {"session_id": sid, "action": "pin", "rule_id": "R1", "pinned": True})
     assert p1["payload"]["rule"]["pinned"] is True
-    assert "| 📌 R1 |" in (staging / "context" / "50-rules.md").read_text(encoding="utf-8")
+    md_before = (staging / "context" / "50-rules.md").read_text(encoding="utf-8")
+    assert "| 📌 R1 |" in md_before and "Roll d20 openly" in md_before
+    assert not md_before.startswith("---")
 
-    r1 = await rpc(env, "rules.update", {"session_id": sid, "action": "retire", "rule_id": "R1", "reason": "done"})
-    assert r1["payload"]["rule"]["status"] == "retired"
-
-    conflict = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "-dash integrated rule"})
-    assert conflict["type"] == "error" and conflict["payload"]["code"] == "RULE_TOMBSTONE_CONFLICT"
-    assert conflict["payload"]["details"]["tombstone_id"] == "R1"
-    assert conflict["payload"]["details"]["tombstone_text"] == "-dash integrated rule"
-
-    rev = await rpc(
-        env,
-        "rules.update",
-        {"session_id": sid, "action": "revive", "rule_id": "R1", "text": "clean revived rule", "scope": "global"},
+    # Invoke band's `gm.py game stop trpg#1` and verify `drop_scopes` drops `trpg` rule R2 while preserving global R1.
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(tmp / "skills" / "gm" / "gm.py"),
+            "--staging-dir",
+            str(staging),
+            "--games-dir",
+            str(tmp / "games"),
+            "game",
+            "stop",
+            "trpg#1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    assert rev["payload"]["revived"] is True
-    assert rev["payload"]["rule"]["text"] == "clean revived rule"
-    assert rev["payload"]["rule"]["version"] == 2
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    after_data = json.loads((staging / "game" / "rules.json").read_text(encoding="utf-8"))
+    remaining_ids = [r["id"] for r in after_data["rules"]]
+    assert remaining_ids == ["R1"]
+    md_after = (staging / "context" / "50-rules.md").read_text(encoding="utf-8")
+    assert "| 📌 R1 |" in md_after
+    assert "Roll d20 openly" not in md_after
+    assert not md_after.startswith("---")

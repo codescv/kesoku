@@ -96,6 +96,7 @@ _WECHAT_TOOL_LABELS: dict[str, str] = {
     "list_skills": "🧩 正在查找技能…",
     "skill_manager": "🧩 正在管理技能…",
     "manage_job": "⚙️ 正在处理后台任务…",
+    "manage_rules": "📜 正在整理规则…",
     "delegate_subagent": "🤖 正在协作处理…",
 }
 _DEFAULT_WECHAT_TOOL_LABEL = "🛠️ 正在调用工具…"
