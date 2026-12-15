@@ -836,3 +836,155 @@ async def test_watch_deferred_attachment_retries_transient_errors_and_fails_fast
     bot._set_deferred_entry_state.assert_awaited_with(msg, 0, "failed", reason="附件上传失败")
     bot._safe_fail_deferred.assert_awaited_once()
 
+
+@pytest.mark.asyncio
+async def test_self_healing_notification_inherits_whitelisted_parent_metadata() -> None:
+    """K2: `_inject_self_healing_notification` copies whitelisted parent metadata and degrades cleanly."""
+    stored: dict[str, Message] = {}
+    mock_gw = MagicMock(spec=Gateway)
+    mock_gw.db = AsyncMock()
+    mock_gw.db.get_session = AsyncMock(return_value=Session(id="s1", title="T", role="helper"))
+    mock_gw.db.get_message = AsyncMock(side_effect=lambda mid: stored.get(mid))
+    posted: list[Message] = []
+
+    async def _capture_post(m: Message) -> None:
+        stored[m.id] = m
+        posted.append(m)
+
+    mock_gw.post = AsyncMock(side_effect=_capture_post)
+    bot = MockChatbot(gateway=mock_gw, chatbot_id="app")
+    bot._get_staging_files_list = AsyncMock(return_value=["existing.png"])  # type: ignore[method-assign]
+
+    # 1. Parent carries all 4 whitelisted keys + non-whitelisted keys -> only whitelisted keys are copied.
+    parent_full = Message(
+        id="user_1",
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="User",
+        role=MessageRole.USER,
+        content="hi",
+        metadata={
+            "llm_override": {"thinking_level": "medium", "model": "gemini-test"},
+            "mode_prefs": {"show_thoughts": True},
+            "reply_channel": True,
+            "ignore_context_globs": ["10-game-*.md"],
+            "device_id": "dev-9",
+            "attachments": [{"path": "a.png"}],
+            "display_text": "hi",
+            "mode_hint": "fast",
+            "client_message_id": "cm-1",
+        },
+    )
+    stored[parent_full.id] = parent_full
+    reply_1 = Message(
+        id="asst_1",
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="Agent",
+        role=MessageRole.ASSISTANT,
+        content="[file: missing.png]",
+        parent_id=parent_full.id,
+    )
+    with patch("kesoku.gateway.chatbot.base.get_config", return_value=KesokuConfig()):
+        await bot._inject_self_healing_notification(
+            {"type": "file", "path": "missing.png"},
+            "missing.png",
+            "/tmp/missing.png",
+            reply_1,
+            FileNotFoundError("not found"),
+        )
+    heal_1 = posted[-1]
+    assert heal_1.metadata == {
+        "is_self_healing_retry": True,
+        "failed_path": "missing.png",
+        "llm_override": {"thinking_level": "medium", "model": "gemini-test"},
+        "mode_prefs": {"show_thoughts": True},
+        "reply_channel": True,
+        "ignore_context_globs": ["10-game-*.md"],
+    }
+    # Deep copy: mutating parent does not mutate healing metadata.
+    parent_full.metadata["llm_override"]["thinking_level"] = "low"
+    assert heal_1.metadata["llm_override"]["thinking_level"] == "medium"
+
+    # 2. Chained self-healing (reply_2 has parent_id = heal_1.id) continues inheriting all 4 keys.
+    reply_2 = Message(
+        id="asst_2",
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="Agent",
+        role=MessageRole.ASSISTANT,
+        content="[file: missing2.png]",
+        parent_id=heal_1.id,
+    )
+    with patch("kesoku.gateway.chatbot.base.get_config", return_value=KesokuConfig()):
+        await bot._inject_self_healing_notification(
+            {"type": "file", "path": "missing2.png"},
+            "missing2.png",
+            "/tmp/missing2.png",
+            reply_2,
+            FileNotFoundError("not found"),
+        )
+    heal_2 = posted[-1]
+    assert heal_2.metadata["llm_override"] == {"thinking_level": "medium", "model": "gemini-test"}
+    assert heal_2.metadata["mode_prefs"] == {"show_thoughts": True}
+    assert heal_2.metadata["reply_channel"] is True
+    assert heal_2.metadata["ignore_context_globs"] == ["10-game-*.md"]
+    assert heal_2.metadata["failed_path"] == "missing2.png"
+
+    # 3. Parent without whitelisted keys -> healing metadata has only the base 2 keys.
+    parent_plain = Message(
+        id="user_plain",
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="User",
+        role=MessageRole.USER,
+        content="plain",
+        metadata={"device_id": "dev-2", "mode_hint": "normal"},
+    )
+    stored[parent_plain.id] = parent_plain
+    reply_plain = Message(
+        id="asst_plain",
+        session_id="s1",
+        chatbot_id="app",
+        channel_id="c1",
+        sender="Agent",
+        role=MessageRole.ASSISTANT,
+        content="[file: nope.png]",
+        parent_id=parent_plain.id,
+    )
+    with patch("kesoku.gateway.chatbot.base.get_config", return_value=KesokuConfig()):
+        await bot._inject_self_healing_notification(
+            {"type": "file", "path": "nope.png"},
+            "nope.png",
+            "/tmp/nope.png",
+            reply_plain,
+            FileNotFoundError("not found"),
+        )
+    assert posted[-1].metadata == {"is_self_healing_retry": True, "failed_path": "nope.png"}
+
+    # 4. Missing parent_id or nonexistent parent -> gracefully degrades to the base 2 keys.
+    for bad_parent_id in (None, "nonexistent_parent_id"):
+        reply_orphan = Message(
+            session_id="s1",
+            chatbot_id="app",
+            channel_id="c1",
+            sender="Agent",
+            role=MessageRole.ASSISTANT,
+            content="[file: orphan.png]",
+            parent_id=bad_parent_id,
+        )
+        with patch("kesoku.gateway.chatbot.base.get_config", return_value=KesokuConfig()):
+            await bot._inject_self_healing_notification(
+                {"type": "file", "path": "orphan.png"},
+                "orphan.png",
+                "/tmp/orphan.png",
+                reply_orphan,
+                FileNotFoundError("not found"),
+            )
+        assert posted[-1].metadata == {"is_self_healing_retry": True, "failed_path": "orphan.png"}
+
+

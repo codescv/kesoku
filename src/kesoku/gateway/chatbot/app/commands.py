@@ -2370,6 +2370,7 @@ class RequestHandlers:
             raise ProtocolError("INTERNAL", "explanation unavailable")
         parsed = _parse_lexical_tokens(token, raw, sentence=text)
         if not parsed:
+            logger.warning("lexical.explain unparseable lexical analysis response: raw=%r", raw[:160])
             raise ProtocolError("INTERNAL", "unparseable lexical analysis response")
         return parsed
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -34,7 +35,7 @@ from kesoku.gateway.chatbot.app.lexical import (
     sanitize_lex_text,
     strip_ruby,
 )
-from kesoku.gateway.chatbot.app.protocol import make_envelope, new_id
+from kesoku.gateway.chatbot.app.protocol import ProtocolError, make_envelope, new_id
 from kesoku.gateway.gateway import Gateway
 
 
@@ -1024,4 +1025,29 @@ async def test_lexical_queued_inflight_entry_busy_quiet_for_prefetch_only(
     assert inter_exc.value.code == "BUSY" and inter_exc.value.quiet is False
     assert inter_res["type"] == "error" and inter_res["payload"]["code"] == "BUSY"
     assert any(r.levelno == logging.WARNING and "BUSY" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_lexical_unparseable_response_logs_single_line_raw_preview(
+    lex_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """K3: unparseable lexical LLM responses log a single-line WARNING preview truncated to 160 chars."""
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.commands"), "propagate", True)
+    raw_bad = "not-json line1\nline2 " + ("X" * 200) + "TAIL_MARKER"
+    llm = _StubLexLLM(lambda _p: asyncio.sleep(0, result=raw_bad))
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="kesoku.gateway.chatbot.app.commands"):
+        with pytest.raises(ProtocolError) as exc_info:
+            await lex_env["bot"].requests._generate_sentence_tokens("今日は晴れです", "今日", llm=llm)
+
+    assert exc_info.value.code == "INTERNAL"
+    assert exc_info.value.message == "unparseable lexical analysis response"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert "\n" not in msg and "\r" not in msg
+    assert repr(raw_bad[:160]) in msg
+    assert "TAIL_MARKER" not in msg
+
 

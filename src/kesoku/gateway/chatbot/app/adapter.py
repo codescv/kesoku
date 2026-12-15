@@ -586,7 +586,9 @@ class AppChatbot(Chatbot):
         try:
             result = await handler(ctx, payload)
         except ProtocolError as e:
-            if e.quiet:
+            if e.code == "NOT_FOUND" and event_type == "workspace.read":
+                logger.debug("App request '%s' rejected (%s): %s", event_type, e.code, e.message)
+            elif e.quiet:
                 logger.info("App request '%s' rejected (%s): %s", event_type, e.code, e.message)
             else:
                 logger.warning("App request '%s' rejected (%s): %s", event_type, e.code, e.message)

@@ -4,6 +4,7 @@ import io
 import logging
 import os
 from importlib import metadata as importlib_metadata
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from rich.logging import RichHandler
 
 from kesoku import logger as logger_mod
 from kesoku.cli import entrypoint as entrypoint_mod
+from kesoku.utils import version as version_mod
 from kesoku.utils.version import get_kesoku_version
 
 
@@ -140,13 +142,14 @@ def test_configure_logging_quiets_noisy_third_party_loggers(clean_env) -> None:
             logging.getLogger(name).setLevel(lvl)
 
 
-def test_get_kesoku_version_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_kesoku_version_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     version = get_kesoku_version()
     assert isinstance(version, str) and version != ""
 
     def _raise_not_found(_pkg: str) -> str:
         raise importlib_metadata.PackageNotFoundError("kesoku")
 
+    monkeypatch.setattr(version_mod, "_SOURCE_PYPROJECT", tmp_path / "missing.toml")
     monkeypatch.setattr(importlib_metadata, "version", _raise_not_found)
     assert get_kesoku_version() == "0.0.0"
 

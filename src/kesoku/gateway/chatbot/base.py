@@ -69,6 +69,14 @@ PATH_RESOLUTION_CONFIDENCE_THRESHOLD = 0.9
 DEFERRED_DELIVERY_RETRY_DELAYS: tuple[float, ...] = (2.0, 5.0, 10.0)
 """Bounded backoff delays (seconds) for retrying transient deferred attachment upload failures."""
 
+_SELF_HEALING_INHERITED_METADATA_KEYS: tuple[str, ...] = (
+    "llm_override",
+    "mode_prefs",
+    "reply_channel",
+    "ignore_context_globs",
+)
+"""Session-level metadata keys copied from the parent turn into self-healing retry messages."""
+
 
 def _is_transient_deferred_delivery_error(exc: Exception) -> bool:
     """Return True when a deferred attachment delivery failure is a transient link/timeout error."""
@@ -2554,6 +2562,24 @@ class Chatbot(ABC):
                 f"Available files in your staging directory:\n{files_str}"
             )
 
+        healing_metadata: dict[str, Any] = {
+            "is_self_healing_retry": True,
+            "failed_path": raw_path,
+        }
+        parent_id = getattr(message, "parent_id", None)
+        get_message = getattr(getattr(self.gateway, "db", None), "get_message", None)
+        if parent_id and callable(get_message):
+            try:
+                parent_msg = await get_message(parent_id)
+            except Exception as parent_err:
+                logger.debug(f"Could not inspect parent message {parent_id} during self-healing: {parent_err}")
+                parent_msg = None
+            parent_meta = getattr(parent_msg, "metadata", None)
+            if isinstance(parent_meta, dict):
+                for key in _SELF_HEALING_INHERITED_METADATA_KEYS:
+                    if key in parent_meta:
+                        healing_metadata[key] = copy.deepcopy(parent_meta[key])
+
         healing_msg = Message(
             session_id=message.session_id,
             chatbot_id=self.chatbot_id,
@@ -2564,10 +2590,7 @@ class Chatbot(ABC):
             content=content,
             timestamp=time.time(),
             status=MessageStatus.PENDING_AGENT,
-            metadata={
-                "is_self_healing_retry": True,
-                "failed_path": raw_path,
-            },
+            metadata=healing_metadata,
         )
         await self.gateway.post(healing_msg)
         logger.info(
