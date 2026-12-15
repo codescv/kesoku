@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -13,11 +14,15 @@ import pytest
 
 from kesoku.agent.compressor import HistoryCompressor
 from kesoku.agent.llm import BaseLLM, GeminiLLM, LLMResponse, MockLLM, ToolCallRequest
-from kesoku.agent.tools import ActiveJobsRegistry
+from kesoku.agent.tool_runner import ToolRunner
+from kesoku.agent.tools import ActiveJobsRegistry, ToolRegistry
 from kesoku.agent.tools.registry import ToolContext
+from kesoku.agent.tools.shell import run_shell_command
 from kesoku.agent.turn_executor import (
+    _TOOL_ARGS_LOG_PREVIEW_CHARS,
     EMPTY_RESPONSE_RETRIES,
     TurnExecutor,
+    _preview_tool_args,
     _StreamPreviewPublisher,
     extract_question_options,
     is_clicked_option,
@@ -4214,3 +4219,115 @@ async def test_deferred_compaction_triggers_at_hard_watermark_with_timeout(temp_
     assert transitions[:2] == [None, "failed"]
     row = await gw.db.get_message(msg.id)
     assert row is not None and row.status == MessageStatus.PROCESSED
+
+
+@pytest.mark.asyncio
+async def test_turn_executor_truncates_tool_args_log_while_shell_logs_full_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """K3: TurnExecutor logs a <=200-char single-line args preview; shell.py logs the full command once."""
+    db_path = str(tmp_path / "k3_tool_log.db")
+    DatabaseManager(db_path).init_tables()
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir(parents=True)
+    sessions_dir = ws_dir / "sessions"
+    sessions_dir.mkdir(parents=True)
+    cfg = KesokuConfig(
+        workspace=WorkspaceConfig(
+            db_path=db_path,
+            working_dir=str(ws_dir),
+            sessions_dir=str(sessions_dir),
+        )
+    )
+    gw = Gateway(context=KesokuContext(config=cfg))
+    await gw.create_session("sess_k3", title="K3 Tool Log")
+
+    long_tail = "END_MARKER_42"
+    long_cmd = "echo " + ("A" * 240) + "\n# second line " + long_tail
+
+    class _OneShellCallLLM(BaseLLM):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def generate(
+            self,
+            prompt: str | None = None,
+            system_prompt: str | None = None,
+            history: list[Message] | None = None,
+            tools: list[Any] | None = None,
+            **kwargs: Any,
+        ) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallRequest(
+                            name="run_shell_command",
+                            arguments={"command": long_cmd},
+                            tool_call_id="tc_k3_1",
+                        )
+                    ],
+                )
+            return LLMResponse(content="Done.")
+
+    registry = ToolRegistry()
+    registry.register(run_shell_command)
+    tool_ctx = ToolContext(
+        session_id="sess_k3",
+        session_workspace="sess_k3",
+        working_dir=str(ws_dir),
+        active_jobs=ActiveJobsRegistry(),
+    )
+    tool_runner = ToolRunner(registry, tool_ctx)
+    ctx = KesokuContext(config=cfg, llm=_OneShellCallLLM())
+    executor = TurnExecutor("sess_k3", gw, tool_runner, context=ctx)
+
+    user_msg = Message(
+        session_id="sess_k3",
+        chatbot_id="cli",
+        channel_id="ch1",
+        sender="u1",
+        role=MessageRole.USER,
+        content="run long cmd",
+        status=MessageStatus.PENDING_AGENT,
+    )
+    await gw.post(user_msg)
+
+    worker = MagicMock()
+    type(worker).running = PropertyMock(side_effect=[True, True, False])
+
+    async def _no_pivot(m: Message) -> Message:
+        return m
+
+    worker.drain_queue_and_pivot.side_effect = _no_pivot
+    worker.queue_empty.return_value = True
+
+    monkeypatch.setattr(logging.getLogger("kesoku.agent.turn_executor"), "propagate", True)
+    monkeypatch.setattr(logging.getLogger("kesoku.agent.tools.shell"), "propagate", True)
+    monkeypatch.setattr("kesoku.utils.path.get_config", lambda: cfg)
+    monkeypatch.setattr("kesoku.agent.tools.shell.get_config", lambda: cfg)
+
+    caplog.clear()
+    with patch("kesoku.context.get_config", return_value=cfg):
+        with caplog.at_level(logging.INFO):
+            await executor.process_turn(
+                current_msg=user_msg,
+                worker=worker,
+                session_staging_dir=str(sessions_dir / "sess_k3"),
+            )
+
+    preview = _preview_tool_args({"command": long_cmd})
+    assert len(preview) <= _TOOL_ARGS_LOG_PREVIEW_CHARS
+    assert "\n" not in preview and "\r" not in preview and preview.endswith("…")
+
+    exec_logs = [r.getMessage() for r in caplog.records if "Executing requested tool call:" in r.getMessage()]
+    assert len(exec_logs) == 1
+    assert "\n" not in exec_logs[0]
+    assert long_tail not in exec_logs[0]
+    assert preview in exec_logs[0]
+
+    shell_logs = [r.getMessage() for r in caplog.records if "Executing shell command in" in r.getMessage()]
+    assert len(shell_logs) == 1
+    assert long_cmd in shell_logs[0]
+

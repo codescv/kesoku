@@ -1101,7 +1101,7 @@ wheels = [
 
 [[package]]
 name = "kesoku"
-version = "0.3.41"
+version = "0.3.42"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic", extra = ["vertex"] },

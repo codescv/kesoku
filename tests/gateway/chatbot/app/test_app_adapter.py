@@ -4537,13 +4537,14 @@ async def test_media_hydrate_pending_sidecar_and_workspace_read_not_found_are_qu
     assert res_pending["payload"].get("details") == {"pending": True}
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
-    # `workspace.read` on a missing file also stays quiet (no WARNING)
+    # `workspace.read` on a missing file logs at DEBUG only (neither INFO nor WARNING)
     caplog.clear()
-    with caplog.at_level(logging.WARNING):
+    with caplog.at_level(logging.DEBUG, logger="kesoku.gateway.chatbot.app.adapter"):
         res_ws = await rpc(env, "workspace.read", {"rel_path": "notes.md"})
     assert res_ws["type"] == "error"
     assert res_ws["payload"]["code"] == "NOT_FOUND"
-    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not [r for r in caplog.records if r.levelno >= logging.INFO]
+    assert any(r.levelno == logging.DEBUG and "workspace.read" in r.getMessage() for r in caplog.records)
 
 
 async def test_media_hydrate_retry_budget_and_single_flight(env, monkeypatch: pytest.MonkeyPatch) -> None:

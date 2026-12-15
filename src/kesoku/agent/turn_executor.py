@@ -92,6 +92,15 @@ from kesoku.utils.tasks import spawn_background, track_task
 
 logger = setup_logger(__name__)
 MAX_CHATBOT_ERROR_MESSAGE_LENGTH = 500
+_TOOL_ARGS_LOG_PREVIEW_CHARS = 200
+
+
+def _preview_tool_args(arguments: Any, max_chars: int = _TOOL_ARGS_LOG_PREVIEW_CHARS) -> str:
+    """Format tool arguments as a single-line log preview truncated to ``max_chars`` characters."""
+    raw = repr(arguments).replace("\r", " ").replace("\n", " ")
+    if len(raw) <= max_chars:
+        return raw
+    return raw[: max_chars - 1] + "…"
 _REFERENTIAL_QUERY_RE = re.compile(r"刚才|之前|上次|那个|另一个|继续|下一")
 # Number of silent re-generations attempted when the model returns no content at all
 # (e.g. Vertex safety filtering yields finish_reason=SAFETY or MALFORMED_RESPONSE with zero parts) before
@@ -2932,7 +2941,7 @@ class TurnExecutor:
 
         tool_call_msgs = []
         for call in res.tool_calls:
-            logger.info(f"Executing requested tool call: '{call.name}' with args {call.arguments}")
+            logger.info(f"Executing requested tool call: '{call.name}' with args {_preview_tool_args(call.arguments)}")
             call_args_json = json.dumps(call.arguments, indent=2, ensure_ascii=False)
             tool_call_msg = Message(
                 session_id=self.session_id,
