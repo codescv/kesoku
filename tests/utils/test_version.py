@@ -1,11 +1,22 @@
 """Unit tests for ``kesoku.utils.version.get_kesoku_version``."""
 
+import tomllib
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 
 import pytest
 
 from kesoku.utils import version as version_mod
+
+
+def test_get_kesoku_version_reads_real_repo_pyproject(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Unpatched `_SOURCE_PYPROJECT` resolves to the repo's real `pyproject.toml` and beats stale dist metadata."""
+    repo_pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    assert version_mod._SOURCE_PYPROJECT == repo_pyproject
+    assert repo_pyproject.is_file()
+    expected = tomllib.loads(repo_pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    monkeypatch.setattr(importlib_metadata, "version", lambda _pkg: "0.0.1-stale")
+    assert version_mod.get_kesoku_version() == expected
 
 
 def test_get_kesoku_version_prefers_source_tree_pyproject(
