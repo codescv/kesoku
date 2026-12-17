@@ -1049,5 +1049,66 @@ async def test_lexical_unparseable_response_logs_single_line_raw_preview(
     assert "\n" not in msg and "\r" not in msg
     assert repr(raw_bad[:160]) in msg
     assert "TAIL_MARKER" not in msg
+    assert f"len={len(raw_bad)}" in msg
+
+
+@pytest.mark.asyncio
+async def test_lexical_json_repair_and_bounded_retry_on_truncated_json(
+    lex_env, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """K2: trailing commas/control chars parse cleanly; truncated JSON retries once without caching partials."""
+    # 1. Trailing comma + raw newline inside string + trailing prose after `]` parses cleanly on first try.
+    messy_json = (
+        '[\n  {\n    "surface": "もう",\n    "reading": "もう",\n    "pos": "副词",\n'
+        '    "gloss_zh": "真是的",\n    "colloquial": "表示抱怨\n或无奈",\n  },\n]\nExtra trailing note [ignored]'
+    )
+    parsed = _parse_lexical_tokens("もう", messy_json, sentence="もう！")
+    assert len(parsed) == 1 and parsed[0]["surface"] == "もう" and parsed[0]["gloss_zh"] == "真是的"
+
+    # 2. Truncated JSON prefix never parses into partial tokens; `_generate_sentence_tokens` retries once and succeeds.
+    truncated = '[\n  {\n    "surface": "もう",\n    "reading": "もう",\n    "colloquial": "日常对话中表示抱怨'
+    assert _parse_lexical_tokens("もう", truncated, sentence="もう！") == []
+
+    valid = json.dumps(
+        [{"surface": "もう", "reading": "もう", "pos": "副词", "gloss_zh": "真是的"}],
+        ensure_ascii=False,
+    )
+    calls = 0
+
+    class _RetryingStubLLM:
+        model_name = "stub-flash-lite"
+
+        async def generate(self, prompt: str | None = None, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return type("Res", (), {"content": truncated, "finish_reason": "MAX_TOKENS"})()
+            return type("Res", (), {"content": valid, "finish_reason": "STOP"})()
+
+    tokens = await lex_env["bot"].requests._generate_sentence_tokens("もう！", "もう", llm=_RetryingStubLLM())
+    assert calls == 2
+    assert len(tokens) == 1 and tokens[0]["gloss_zh"] == "真是的"
+
+    # 3. Persistent truncated JSON fails after 1 retry (2 total calls) and logs len + finish_reason in 1 WARNING.
+    monkeypatch.setattr(logging.getLogger("kesoku.gateway.chatbot.app.commands"), "propagate", True)
+    fail_calls = 0
+
+    class _AlwaysTruncatedLLM:
+        model_name = "stub-flash-lite"
+
+        async def generate(self, prompt: str | None = None, **kwargs: Any) -> Any:
+            nonlocal fail_calls
+            fail_calls += 1
+            return type("Res", (), {"content": truncated, "finish_reason": "MAX_TOKENS"})()
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="kesoku.gateway.chatbot.app.commands"):
+        with pytest.raises(ProtocolError) as exc_info:
+            await lex_env["bot"].requests._generate_sentence_tokens("もう！", "もう", llm=_AlwaysTruncatedLLM())
+    assert fail_calls == 2
+    assert exc_info.value.code == "INTERNAL"
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert f"len={len(truncated)}" in warnings[0] and "finish_reason=MAX_TOKENS" in warnings[0]
 
 

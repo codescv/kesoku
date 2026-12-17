@@ -617,8 +617,8 @@ async def test_existing_tag_reference_deduplicates(media_env: dict[str, Any]) ->
     assert await d.finalize(text) == "[file: dup.png]"
     # A name that merely shares a prefix is not a reference.
     d2 = _dispatcher(media_env, [_rule(media_env)])
-    text2 = "old dup.png.bak and dup.pngx\n" + _block(kind="image", prompt="x", output="dup.png")
-    assert await d2.finalize(text2) == "old dup.png.bak and dup.pngx\n[file: dup.png]"
+    text2 = "old dup2.png.bak and dup2.pngx\n" + _block(kind="image", prompt="x", output="dup2.png")
+    assert await d2.finalize(text2) == "old dup2.png.bak and dup2.pngx\n[file: dup2.png]"
 
 
 async def test_inline_bilingual_quote_three_lines_preserved(media_env: dict[str, Any]) -> None:
@@ -871,6 +871,41 @@ async def test_bracket_media_block_stray_tag_preview_and_unclosed_prose_safety(t
         [rule], role=None, awd=str(tmp_path), staging_dir=str(tmp_path), supports_deferred_media=False
     )
     out4 = await disp4.finalize(unclosed_prose)
-    assert "[media]" not in out4
+    assert out4.count("[media]") == 0
     assert "第一段。" in out4 and "第二段正文必须完整保留。" in out4 and "第三段也不能丢。" in out4
+
+
+async def test_cross_turn_existing_output_is_disambiguated_to_preserve_history(media_env: dict[str, Any]) -> None:
+    """K1: Reusing an explicit `output` name from an earlier turn never overwrites historical media on disk."""
+    staging = Path(media_env["staging"])
+    prior = staging / "shot1.png"
+    prior.write_bytes(b"historical-turn-bytes")
+
+    # Turn 10 reuses `output: shot1.png` -> streaming + finalize share one disambiguated name; prior file stays intact.
+    d = _dispatcher(media_env, [_rule(media_env)], user_turn=10)
+    block = _block(kind="image", prompt="new scene", output="shot1.png", delay="0.2")
+    assert d.on_stream_text("Intro\n" + block) == 1
+    out = await d.finalize("Intro\n" + block)
+    assert out.startswith("Intro\n[file: shot1_") and out.endswith(".png]")
+    new_name = out.split("[file: ", 1)[1].rstrip("]")
+    assert new_name != "shot1.png"
+    assert prior.read_bytes() == b"historical-turn-bytes"
+    assert (staging / new_name).read_bytes() == b"media-bytes"
+    assert len(_records(media_env)) == 1
+
+    # Active `.pending.json` from another job also triggers disambiguation.
+    (staging / "shot2.png.pending.json").write_text('{"job_id": "other"}', encoding="utf-8")
+    d2 = _dispatcher(media_env, [_rule(media_env)], user_turn=11)
+    out2 = await d2.finalize(_block(kind="image", prompt="another scene", output="shot2.png"))
+    assert out2.startswith("[file: shot2_") and out2.endswith(".png]")
+    assert out2 != "[file: shot2.png]"
+    assert (staging / "shot2.png.pending.json").exists()
+
+    # Explicit `attach: false` keeps exact requested path (caller referenced it explicitly).
+    d3 = _dispatcher(media_env, [_rule(media_env)], user_turn=12)
+    out3 = await d3.finalize(
+        "Ref shot1.png\n" + _block(kind="image", prompt="overwrite", output="shot1.png", attach="false")
+    )
+    assert out3 == "Ref shot1.png"
+    assert prior.read_bytes() == b"media-bytes"
 

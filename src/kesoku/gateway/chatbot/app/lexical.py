@@ -50,6 +50,7 @@ _EMPTY_PLACEHOLDER_RE = re.compile(r"^(?:-|—|–|なし|無し|无|無|null|no
 _LOW_THINK_MODEL_RE = re.compile(r"(?:hydrogen|neon|carbon|argon|3\.8-flash)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:yaml|yml|json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _JSON_SLICE_RE = re.compile(r"(\[[\s\S]*\]|\{[\s\S]*\})")
+_TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
 _YAML_DASH_RE = re.compile(r"^\s*-\s*(.*)$")
 _YAML_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
@@ -437,30 +438,44 @@ def _is_lex_container(val: Any) -> bool:
     return False
 
 
+def _try_json_decode(text: str) -> Any:
+    """Decode one complete JSON container leniently (allows raw control chars, trailing commas, and trailing text)."""
+    if not text:
+        return None
+    decoder = json.JSONDecoder(strict=False)
+    for candidate in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
+        try:
+            val, _ = decoder.raw_decode(candidate)
+            if _is_lex_container(val):
+                return val
+        except ValueError:
+            continue
+    return None
+
+
 def _try_structured_parse(body: str) -> Any:
     if not body:
         return None
     if body.startswith("[") or body.startswith("{"):
-        try:
-            j = json.loads(body)
-            if _is_lex_container(j):
-                return j
-        except ValueError:
-            pass
+        decoded = _try_json_decode(body)
+        if decoded is not None:
+            return decoded
     try:
         y = yaml.safe_load(body)
         if _is_lex_container(y):
             return y
     except yaml.YAMLError:
         pass
+    first_json = min((i for ch in ("[", "{") if (i := body.find(ch)) >= 0), default=-1)
+    if first_json >= 0:
+        decoded = _try_json_decode(body[first_json:])
+        if decoded is not None:
+            return decoded
     m = _JSON_SLICE_RE.search(body)
     if m:
-        try:
-            j = json.loads(m.group(1))
-            if _is_lex_container(j):
-                return j
-        except ValueError:
-            pass
+        decoded = _try_json_decode(m.group(1))
+        if decoded is not None:
+            return decoded
     lenient = _parse_lenient_yaml_list(body)
     return lenient if lenient else None
 

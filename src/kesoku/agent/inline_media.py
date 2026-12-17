@@ -670,6 +670,8 @@ class InlineMediaDispatcher:
         self._all_kinds = {r.kind for r in (all_rules or rules)}
         self._tasks: dict[tuple[int, str], asyncio.Task[MediaOutcome]] = {}
         self._task_targets: dict[str, tuple[int, str]] = {}
+        self._round_targets_by_body: dict[str, tuple[str, str]] = {}
+        self._claimed_targets: set[str] = set()
 
     @property
     def active(self) -> bool:
@@ -683,8 +685,39 @@ class InlineMediaDispatcher:
 
     # -- preparation --------------------------------------------------------------------------------------------
 
+    @staticmethod
+    def _target_occupied(target: str) -> bool:
+        """Return True when `target` or its `.pending.json` sidecar already exists on disk."""
+        return os.path.exists(target) or os.path.exists(f"{target}.pending.json")
+
+    def _disambiguate_existing_target(
+        self, output_name: str, rule: InlineMediaRule, seed: str
+    ) -> tuple[str, str]:
+        """Avoid clobbering a prior turn's file or active pending job in `staging_dir`.
+
+        A bare `.error.json` sidecar from an earlier failed attempt does not block reuse. When the
+        target file (or `.pending.json`) already exists on disk, append a deterministic `seed`-derived
+        suffix (`_<hex8>`) and increment if needed while respecting `MAX_OUTPUT_NAME_CHARS`.
+        """
+        target = os.path.join(self.staging_dir, output_name)
+        if not self._target_occupied(target):
+            return output_name, target
+        stem, ext = os.path.splitext(output_name)
+        digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
+        for attempt in range(100):
+            suffix = f"_{digest}" if attempt == 0 else f"_{digest}_{attempt + 1}"
+            max_stem = max(1, MAX_OUTPUT_NAME_CHARS - len(ext) - len(suffix))
+            cand_name = f"{stem[:max_stem]}{suffix}{ext}"
+            cand_target = os.path.join(self.staging_dir, cand_name)
+            if not self._target_occupied(cand_target) and cand_target not in self._claimed_targets:
+                return cand_name, cand_target
+        rand_suffix = f"_{uuid.uuid4().hex[:8]}"
+        max_stem = max(1, MAX_OUTPUT_NAME_CHARS - len(ext) - len(rand_suffix))
+        cand_name = f"{stem[:max_stem]}{rand_suffix}{ext}"
+        return cand_name, os.path.join(self.staging_dir, cand_name)
+
     def _prepare(self, block: MediaBlock) -> _Job:
-        """Resolve a block's rule, output path and argv (pure; no I/O)."""
+        """Resolve a block's rule, collision-safe output path and argv."""
         spec = parse_media_body(block.body)
         if spec is None:
             return _Job(block=block, rule=None, attach=True, error="media block is not a key/value mapping")
@@ -698,12 +731,22 @@ class InlineMediaDispatcher:
             return _Job(block=block, rule=None, attach=attach, error=f"media kind {kind!r} is {where}")
 
         seed = f"{self.user_turn if self.user_turn is not None else ''}\n{block.body}"
-        output_name = sanitize_output_name(spec.get("output"), rule, seed)
-        target = os.path.join(self.staging_dir, output_name)
-        staging_real = os.path.realpath(self.staging_dir)
-        if os.path.dirname(os.path.realpath(target)) != staging_real:
-            output_name = sanitize_output_name(None, rule, seed)
+        cached_target = self._round_targets_by_body.get(block.body)
+        if cached_target is not None:
+            output_name, target = cached_target
+        else:
+            output_name = sanitize_output_name(spec.get("output"), rule, seed)
             target = os.path.join(self.staging_dir, output_name)
+            staging_real = os.path.realpath(self.staging_dir)
+            if os.path.dirname(os.path.realpath(target)) != staging_real:
+                output_name = sanitize_output_name(None, rule, seed)
+                target = os.path.join(self.staging_dir, output_name)
+            # Protect existing files / live pending jobs from earlier turns against accidental output reuse
+            # (e.g. `shot1.png`), while keeping same-round reuse/dedup and explicit `attach: false` intact.
+            if attach and target not in self._claimed_targets and self._target_occupied(target):
+                output_name, target = self._disambiguate_existing_target(output_name, rule, seed)
+            self._round_targets_by_body[block.body] = (output_name, target)
+            self._claimed_targets.add(target)
         job = _Job(block=block, rule=rule, attach=attach, output_name=output_name, target=target)
 
         fields = {k: v for k, v in spec.items() if k not in RESERVED_SPEC_KEYS}
@@ -961,6 +1004,8 @@ class InlineMediaDispatcher:
         tasks = list(self._tasks.values())
         self._tasks = {}
         self._task_targets = {}
+        self._round_targets_by_body = {}
+        self._claimed_targets = set()
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -1050,6 +1095,8 @@ class InlineMediaDispatcher:
             task.cancel()
         self._tasks = {}
         self._task_targets = {}
+        self._round_targets_by_body = {}
+        self._claimed_targets = set()
         results = await asyncio.gather(*waits.values(), *unused.values(), return_exceptions=True)
         outcomes: dict[int, MediaOutcome] = {}
         for idx, res in zip(waits.keys(), results[: len(waits)]):
