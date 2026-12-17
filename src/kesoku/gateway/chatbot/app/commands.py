@@ -2360,19 +2360,38 @@ class RequestHandlers:
         prompt = build_lexical_prompt(text)
         if llm is None:
             llm, _ = self._get_lexical_llm()
-        try:
-            res = await self._call_lexical_llm(llm, prompt)
-        except Exception as e:
-            logger.warning(f"lexical.explain generation failed: {e}")
-            raise ProtocolError("INTERNAL", "explanation unavailable") from e
-        raw = (getattr(res, "content", None) or "").strip()
-        if not raw:
-            raise ProtocolError("INTERNAL", "explanation unavailable")
-        parsed = _parse_lexical_tokens(token, raw, sentence=text)
-        if not parsed:
-            logger.warning("lexical.explain unparseable lexical analysis response: raw=%r", raw[:160])
-            raise ProtocolError("INTERNAL", "unparseable lexical analysis response")
-        return parsed
+        raw = ""
+        finish_reason: Any = None
+        for attempt in range(2):
+            try:
+                res = await self._call_lexical_llm(llm, prompt)
+            except Exception as e:
+                logger.warning(f"lexical.explain generation failed: {e}")
+                raise ProtocolError("INTERNAL", "explanation unavailable") from e
+            raw = (getattr(res, "content", None) or "").strip()
+            finish_reason = getattr(res, "finish_reason", None)
+            if not raw:
+                raise ProtocolError("INTERNAL", "explanation unavailable")
+            parsed = _parse_lexical_tokens(token, raw, sentence=text)
+            if parsed:
+                return parsed
+            # Retry once only when the model started a JSON response that broke/truncated or hit MAX_TOKENS.
+            looks_like_json = raw.startswith(("[", "{")) or str(finish_reason or "").upper() == "MAX_TOKENS"
+            if attempt == 0 and looks_like_json:
+                logger.info(
+                    "lexical.explain malformed JSON response (len=%d, finish_reason=%s); retrying once.",
+                    len(raw),
+                    finish_reason,
+                )
+                continue
+            break
+        logger.warning(
+            "lexical.explain unparseable lexical analysis response (len=%d, finish_reason=%s): raw=%r",
+            len(raw),
+            finish_reason,
+            raw[:160],
+        )
+        raise ProtocolError("INTERNAL", "unparseable lexical analysis response")
 
     def _store_sentence_tokens(self, cache_key: tuple[str, str], tokens: list[dict[str, Any]]) -> None:
         clean = [
