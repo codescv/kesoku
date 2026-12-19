@@ -31,7 +31,8 @@ MAX_HISTORICAL_TOOL_ARG_CHARS = 300
 # implicit prefix cache keeps hitting.
 SHELL_COMMAND_TOOLS = frozenset({"run_shell_command"})
 SHELL_COMMAND_ARG = "command"
-# Quoted (or `--flag=`) values longer than this are replaced by `"<omitted, N chars>"`.
+# Quoted (or `--flag=`) values longer than this keep a real prefix + `…[truncated, N chars]` within this budget,
+# avoiding copyable synthetic placeholders like `"<omitted, N chars>"` that weaker models can imitate in new calls.
 MAX_HISTORICAL_SHELL_QUOTED_CHARS = 120
 # After value elision, commands longer than this are middle-truncated (head + tail + original length).
 MAX_HISTORICAL_SHELL_ARG_CHARS = 360
@@ -129,12 +130,26 @@ def _shell_flag_name(flag: str | None) -> str:
     return (flag or "").rstrip("= \t")
 
 
+def _safe_quoted_prefix(inner: str, budget: int, backslash_escaped: bool) -> str:
+    """Take up to `budget` chars from `inner` without ending on an odd trailing backslash."""
+    if budget <= 0:
+        return ""
+    head = inner[:budget]
+    if backslash_escaped and head.endswith("\\"):
+        trailing = len(head) - len(head.rstrip("\\"))
+        if trailing % 2 == 1:
+            head = head[:-1]
+    return head
+
+
 def compress_shell_command(command: str) -> str:
     """Deterministically compress a historical shell command string.
 
-    1. Quoted values (and unquoted `--flag=value` values) longer than `MAX_HISTORICAL_SHELL_QUOTED_CHARS` become
-       `"<omitted, N chars>"` (N = length of the value). Command names, subcommands, flags, short values, filenames
-       and the values of `SHELL_PRESERVED_VALUE_FLAGS` (and `-c` scripts) are kept verbatim.
+    1. Quoted values (and unquoted `--flag=value` values) longer than `MAX_HISTORICAL_SHELL_QUOTED_CHARS` keep a
+       real prefix followed by `…[truncated, N chars]` (total length <= `MAX_HISTORICAL_SHELL_QUOTED_CHARS`, so the
+       compression is idempotent and never produces a bare placeholder like `"<omitted, N chars>"` that models may
+       echo verbatim into new tool calls). Command names, subcommands, flags, short values, filenames and the values
+       of `SHELL_PRESERVED_VALUE_FLAGS` (and `-c` scripts) are kept verbatim.
     2. If the result is still longer than `MAX_HISTORICAL_SHELL_ARG_CHARS`, it is middle-truncated (head + tail),
        recording the original length.
 
@@ -155,18 +170,24 @@ def compress_shell_command(command: str) -> str:
         quoted = m.group("quoted")
         open_q = "$'" if quoted.startswith("$'") else quoted[0]
         close_q = quoted[-1]
-        inner_len = len(quoted) - len(open_q) - len(close_q)
+        inner = quoted[len(open_q) : -len(close_q)]
+        inner_len = len(inner)
         name = _shell_flag_name(flag)
         if inner_len <= MAX_HISTORICAL_SHELL_QUOTED_CHARS or name in SHELL_PRESERVED_VALUE_FLAGS or name == "-c":
             return m.group(0)
-        return f"{flag}{open_q}<omitted, {inner_len} chars>{close_q}"
+        suffix = f"…[truncated, {inner_len} chars]"
+        head_budget = max(0, MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suffix))
+        head = _safe_quoted_prefix(inner, head_budget, backslash_escaped=(open_q in ('"', "$'")))
+        return f"{flag}{open_q}{head}{suffix}{close_q}"
 
     def _elide_inline(m: re.Match[str]) -> str:
         flag = m.group("flag")
         value = m.group("value")
         if len(value) <= MAX_HISTORICAL_SHELL_QUOTED_CHARS or flag in SHELL_PRESERVED_VALUE_FLAGS:
             return m.group(0)
-        return f"{flag}=<omitted, {len(value)} chars>"
+        suffix = f"…[truncated,{len(value)}c]"
+        head_budget = max(0, MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suffix))
+        return f"{flag}={value[:head_budget]}{suffix}"
 
     compressed = _SHELL_QUOTED_ARG_RE.sub(_elide_quoted, command)
     compressed = _SHELL_INLINE_FLAG_RE.sub(_elide_inline, compressed)
@@ -449,8 +470,11 @@ def prepare_history_for_llm(
     num_turns = len(turns)
     for idx, turn in enumerate(turns):
         is_latest = idx == num_turns - 1
-        # Turns strictly older than the last completed turn (idx == num_turns - 2) get their options elided.
+        # Turns strictly older than the last completed turn (idx == num_turns - 2) get their options elided
+        # and their long shell arguments compressed, so the immediately preceding completed turn always stays
+        # intact as an authentic example for the active turn.
         strip_questions_here = strip_old_questions and idx < num_turns - 2
+        compress_shell_here = idx < num_turns - 2
 
         if is_latest:
             # Keep all thoughts and details in the latest/active turn
@@ -482,11 +506,13 @@ def prepare_history_for_llm(
                         m.metadata.pop("thought_signature", None)
                     args = m.metadata.get("tool_arguments") if m.metadata else None
                     if isinstance(args, dict):
-                        truncated_args = truncate_tool_call_arguments(m.metadata.get("tool_name"), args)
-                        if truncated_args is not args:
-                            m = m.model_copy()
-                            m.metadata = dict(m.metadata)
-                            m.metadata["tool_arguments"] = truncated_args
+                        tool_name = m.metadata.get("tool_name")
+                        if compress_shell_here or tool_name not in SHELL_COMMAND_TOOLS:
+                            truncated_args = truncate_tool_call_arguments(tool_name, args)
+                            if truncated_args is not args:
+                                m = m.model_copy()
+                                m.metadata = dict(m.metadata)
+                                m.metadata["tool_arguments"] = truncated_args
 
                 # Truncate tool results in completed turns if they exceed max_historical_tool_chars (default 500)
                 if m.role == MessageRole.TOOL and m.type == MessageType.TOOL_RESULT:

@@ -951,47 +951,68 @@ def _shell_turn(i: int, command: str) -> list[Message]:
 
 
 def test_compress_shell_command_elides_long_quoted_prompt_and_keeps_structure() -> None:
-    """A real ~3.5k-char gm + generate_image command keeps commands, flags, cast/style/output and filenames."""
-    from kesoku.agent.history import MAX_HISTORICAL_SHELL_ARG_CHARS, compress_shell_command
+    """A real ~3.5k-char gm + generate_image command keeps a real prefix, flags, cast/style/output and filenames."""
+    from kesoku.agent.history import (
+        MAX_HISTORICAL_SHELL_ARG_CHARS,
+        MAX_HISTORICAL_SHELL_QUOTED_CHARS,
+        compress_shell_command,
+    )
 
     assert len(_GM_IMG_COMMAND) > 3000
     out = compress_shell_command(_GM_IMG_COMMAND)
     inner_len = len(_IMG_PROMPT)
+    suffix = f"…[truncated, {inner_len} chars]"
+    expected_head = _IMG_PROMPT[: MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suffix)]
     assert out == (
         'cd /home/u/band && gm state set --scene "ch3-cathedral" && '
         "uv run skills/ai-image/scripts/generate_image.py "
-        f'--prompt "<omitted, {inner_len} chars>" --cast aria,bren --style anime_v2 '
+        f'--prompt "{expected_head}{suffix}" --cast aria,bren --style anime_v2 '
         "--output sessions/abc/img/scene_07.png --aspect 16:9"
     )
     assert len(out) <= MAX_HISTORICAL_SHELL_ARG_CHARS
-    # Escaped quotes inside the prompt never terminate the quoted value early.
-    assert "Aria" not in out and "cathedral at dusk" not in out
+    # Never emits copyable bare `<omitted, N chars>` placeholders; real prefix survives and stays idempotent.
+    assert "<omitted" not in out
+    assert "A cinematic wide shot of a ruined cathedral at dusk" in out
+    assert compress_shell_command(out) == out
 
 
 def test_compress_shell_command_quote_styles_inline_and_preserved_flags() -> None:
-    """Single/double quotes, `--flag=value` and `--flag="..."` are elided; short values and preserved flags stay."""
-    from kesoku.agent.history import compress_shell_command
+    """Single/double quotes, `--flag=value` and `--flag="..."` keep a real prefix; short & preserved flags stay."""
+    from kesoku.agent.history import MAX_HISTORICAL_SHELL_QUOTED_CHARS, compress_shell_command
+
+    def _q(val: str) -> str:
+        suf = f"…[truncated, {len(val)} chars]"
+        return val[: MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suf)] + suf
+
+    def _inl(val: str) -> str:
+        suf = f"…[truncated,{len(val)}c]"
+        return val[: MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suf)] + suf
 
     action = "x" * 300
     appearance = "y" * 200
     cmd = f"gm narrate --action '{action}' --appearance \"{appearance}\" --mood \"calm\""
-    assert compress_shell_command(cmd) == (
-        "gm narrate --action '<omitted, 300 chars>' --appearance \"<omitted, 200 chars>\" --mood \"calm\""
+    out = compress_shell_command(cmd)
+    assert out == (
+        f"gm narrate --action '{_q(action)}' --appearance \"{_q(appearance)}\" --mood \"calm\""
     )
-    assert compress_shell_command(f'gen.py --prompt="{"p" * 150}" -o a.png') == (
-        'gen.py --prompt="<omitted, 150 chars>" -o a.png'
+    assert compress_shell_command(out) == out
+
+    p150 = "p" * 150
+    assert compress_shell_command(f'gen.py --prompt="{p150}" -o a.png') == (
+        f'gen.py --prompt="{_q(p150)}" -o a.png'
     )
-    assert compress_shell_command(f"gen.py --prompt={'z' * 200} --output out.png") == (
-        "gen.py --prompt=<omitted, 200 chars> --output out.png"
+    z200 = "z" * 200
+    assert compress_shell_command(f"gen.py --prompt={z200} --output out.png") == (
+        f"gen.py --prompt={_inl(z200)} --output out.png"
     )
-    # Quoted values of exactly the threshold are kept; positional long quoted strings are elided too.
+    # Quoted values of exactly the threshold are kept; positional long quoted strings keep a real prefix.
     at_limit = "q" * 120
     assert compress_shell_command(f'echo "{at_limit}"') == f'echo "{at_limit}"'
-    assert compress_shell_command(f'echo "{at_limit}q"') == 'echo "<omitted, 121 chars>"'
+    assert compress_shell_command(f'echo "{at_limit}q"') == f'echo "{_q(at_limit + "q")}"'
     # Preserved flags keep their long values verbatim (still subject to the overall cap).
     cast = "c" * 150
-    assert compress_shell_command(f"gen.py --cast '{cast}' --prompt '{'p' * 150}'") == (
-        f"gen.py --cast '{cast}' --prompt '<omitted, 150 chars>'"
+    assert compress_shell_command(f"gen.py --cast '{cast}' --prompt '{p150}'") == (
+        f"gen.py --cast '{cast}' --prompt '{_q(p150)}'"
     )
 
 
@@ -1030,30 +1051,41 @@ def test_compress_shell_command_short_and_byte_stable() -> None:
         assert truncate_tool_call_arguments("run_shell_command", weird) is weird
 
 
-def test_prepare_history_compresses_completed_shell_commands_only() -> None:
-    """Completed turns get compressed shell commands; the active turn keeps the full command; output is stable."""
+def test_prepare_history_compresses_older_shell_commands_and_keeps_last_completed() -> None:
+    """Turns older than the last completed turn compress shell args; last completed and active turns stay verbatim."""
     from kesoku.agent.history import prepare_history_for_llm
 
-    history = _shell_turn(1, _GM_IMG_COMMAND) + _shell_turn(2, _GM_IMG_COMMAND)
+    history = _shell_turn(1, _GM_IMG_COMMAND) + _shell_turn(2, _GM_IMG_COMMAND) + _shell_turn(3, _GM_IMG_COMMAND)
     prepared = prepare_history_for_llm(history, strip_old_questions=False)
     calls = [m for m in prepared if m.type == MessageType.TOOL_CALL]
-    assert "<omitted," in calls[0].metadata["tool_arguments"]["command"]
+    old_cmd = calls[0].metadata["tool_arguments"]["command"]
+    assert "…[truncated," in old_cmd
+    assert "<omitted" not in old_cmd
+    assert "A cinematic wide shot" in old_cmd
+    # Most recent completed turn (idx == num_turns - 2) and active turn (idx == num_turns - 1) stay intact.
     assert calls[1].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
+    assert calls[2].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
     # Stored messages are never mutated.
     assert history[1].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
     again = prepare_history_for_llm(history, strip_old_questions=False)
     assert [m.model_dump_json() for m in again] == [m.model_dump_json() for m in prepared]
+    # Prefix stability: already-compressed turns remain byte-identical as newer turns arrive.
+    extended = prepare_history_for_llm(history + _shell_turn(4, "ls"), strip_old_questions=False)
+    ext_calls = [m for m in extended if m.type == MessageType.TOOL_CALL]
+    assert ext_calls[0].metadata["tool_arguments"]["command"] == old_cmd
+    assert ext_calls[1].metadata["tool_arguments"]["command"] == old_cmd
+    assert ext_calls[2].metadata["tool_arguments"]["command"] == _GM_IMG_COMMAND
 
 
 def test_estimate_prepared_turn_tokens_matches_compressed_shell_command() -> None:
-    """The watermark estimator applies the same shell compression as prepare_history_for_llm."""
+    """The watermark estimator applies the same shell compression as prepare_history_for_llm on older turns."""
     import json
 
     from kesoku.agent.compressor import HistoryCompressor, estimate_tokens_calibrated
     from kesoku.agent.history import prepare_history_for_llm
 
     turn = _shell_turn(1, _GM_IMG_COMMAND)
-    prepared = prepare_history_for_llm(turn + _shell_turn(2, "ls"), strip_old_questions=False)
+    prepared = prepare_history_for_llm(turn + _shell_turn(2, "ls") + _shell_turn(3, "ls"), strip_old_questions=False)
     prepared_call = next(m for m in prepared if m.type == MessageType.TOOL_CALL)
     expected = estimate_tokens_calibrated("turn 1") + estimate_tokens_calibrated(
         json.dumps(prepared_call.metadata["tool_arguments"], ensure_ascii=False)
@@ -1065,46 +1097,71 @@ def test_estimate_prepared_turn_tokens_matches_compressed_shell_command() -> Non
 
 
 def test_compress_shell_command_ansi_c_quoting_does_not_swallow_flags() -> None:
-    """`$'...'` values with `\\'` escapes are elided as one value; later flags/filenames survive."""
-    from kesoku.agent.history import compress_shell_command
+    """`$'...'` values with `\\'` escapes keep a real prefix; later flags/filenames survive."""
+    from kesoku.agent.history import MAX_HISTORICAL_SHELL_QUOTED_CHARS, compress_shell_command
 
     cast = "a," * 65
-    cmd = "gen.py --prompt $'It\\'s " + "x" * 200 + "' --cast " + cast + " --output 'keep.png'"
-    assert compress_shell_command(cmd) == (
-        "gen.py --prompt $'<omitted, 206 chars>' --cast " + cast + " --output 'keep.png'"
-    )
+    inner = "It\\'s " + "x" * 200
+    cmd = "gen.py --prompt $'" + inner + "' --cast " + cast + " --output 'keep.png'"
+    suf = f"…[truncated, {len(inner)} chars]"
+    head = inner[: MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suf)]
+    expected = f"gen.py --prompt $'{head}{suf}' --cast {cast} --output 'keep.png'"
+    out = compress_shell_command(cmd)
+    assert out == expected
+    assert compress_shell_command(out) == out
     short = "echo $'a\\'b' " + "y" * 130
     assert "$'a\\'b'" in compress_shell_command(short)
 
 
 def test_compress_shell_command_adversarial_edge_cases() -> None:
     """Escaped trailing backslashes, nested quotes, newlines, CJK, heredocs, chained prompts, unclosed/empty values."""
-    from kesoku.agent.history import MAX_HISTORICAL_SHELL_ARG_CHARS, compress_shell_command
-
-    # Escaped backslash right before closing quote does not swallow the next flag.
-    bs_cmd = f'gen.py --prompt "{"a" * 130}\\\\" --output "keep.png"'
-    assert compress_shell_command(bs_cmd) == 'gen.py --prompt "<omitted, 132 chars>" --output "keep.png"'
-
-    # Nested single quotes inside double quotes and vice versa.
-    nested_d = f'gen.py --prompt "{"It\'s \'ok\' " * 15}" --style anime'
-    assert compress_shell_command(nested_d) == 'gen.py --prompt "<omitted, 150 chars>" --style anime'
-    nested_s = f"gen.py --prompt '{'She said \"hi\" ' * 15}' --cast a,b"
-    assert compress_shell_command(nested_s) == "gen.py --prompt '<omitted, 210 chars>' --cast a,b"
-
-    # Multiline prompt (re.DOTALL) and Unicode/CJK prompt + filename.
-    ml_cmd = f'gen.py --prompt "line1\n{"body " * 30}\nline3" --output x.png'
-    assert compress_shell_command(ml_cmd) == 'gen.py --prompt "<omitted, 162 chars>" --output x.png'
-    cjk_prompt = "古旧的教堂废墟中，夕阳穿透彩绘玻璃洒落在骑士的铠甲上，" * 8
-    cjk_cmd = f'gen.py --prompt "{cjk_prompt}" --output 场景_01.png'
-    assert compress_shell_command(cjk_cmd) == (
-        f'gen.py --prompt "<omitted, {len(cjk_prompt)} chars>" --output 场景_01.png'
+    from kesoku.agent.history import (
+        MAX_HISTORICAL_SHELL_ARG_CHARS,
+        MAX_HISTORICAL_SHELL_QUOTED_CHARS,
+        compress_shell_command,
     )
 
+    def _q(val: str) -> str:
+        suf = f"…[truncated, {len(val)} chars]"
+        return val[: MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suf)] + suf
+
+    # Escaped backslash right before closing quote does not swallow the next flag.
+    bs_inner = "a" * 130 + "\\\\"
+    bs_cmd = f'gen.py --prompt "{bs_inner}" --output "keep.png"'
+    assert compress_shell_command(bs_cmd) == f'gen.py --prompt "{_q(bs_inner)}" --output "keep.png"'
+
+    # Cut landing right on a single backslash inside double quotes strips the dangling backslash.
+    suf_150 = "…[truncated, 150 chars]"
+    cut = MAX_HISTORICAL_SHELL_QUOTED_CHARS - len(suf_150)
+    odd_bs_inner = "a" * (cut - 1) + '\\"' + "b" * (150 - cut - 1)
+    assert len(odd_bs_inner) == 150
+    odd_bs_out = compress_shell_command(f'gen.py --prompt "{odd_bs_inner}" --output "keep.png"')
+    assert odd_bs_out == f'gen.py --prompt "{"a" * (cut - 1)}{suf_150}" --output "keep.png"'
+    assert compress_shell_command(odd_bs_out) == odd_bs_out
+
+    # Nested single quotes inside double quotes and vice versa.
+    nd_inner = "It's 'ok' " * 15
+    nested_d = f'gen.py --prompt "{nd_inner}" --style anime'
+    assert compress_shell_command(nested_d) == f'gen.py --prompt "{_q(nd_inner)}" --style anime'
+    ns_inner = 'She said "hi" ' * 15
+    nested_s = f"gen.py --prompt '{ns_inner}' --cast a,b"
+    assert compress_shell_command(nested_s) == f"gen.py --prompt '{_q(ns_inner)}' --cast a,b"
+
+    # Multiline prompt (re.DOTALL) and Unicode/CJK prompt + filename.
+    ml_inner = f"line1\n{'body ' * 30}\nline3"
+    ml_cmd = f'gen.py --prompt "{ml_inner}" --output x.png'
+    assert compress_shell_command(ml_cmd) == f'gen.py --prompt "{_q(ml_inner)}" --output x.png'
+    cjk_prompt = "古旧的教堂废墟中，夕阳穿透彩绘玻璃洒落在骑士的铠甲上，" * 8
+    cjk_cmd = f'gen.py --prompt "{cjk_prompt}" --output 场景_01.png'
+    assert compress_shell_command(cjk_cmd) == f'gen.py --prompt "{_q(cjk_prompt)}" --output 场景_01.png'
+
     # Chained && with multiple long prompts and empty flag values.
-    chained = f'gen.py --prompt "" --note "{"p1 " * 50}" -o 1.png && gen.py --prompt "{"p2 " * 50}" -o 2.png'
+    p1 = "p1 " * 50
+    p2 = "p2 " * 50
+    chained = f'gen.py --prompt "" --note "{p1}" -o 1.png && gen.py --prompt "{p2}" -o 2.png'
     assert compress_shell_command(chained) == (
-        'gen.py --prompt "" --note "<omitted, 150 chars>" -o 1.png && '
-        'gen.py --prompt "<omitted, 150 chars>" -o 2.png'
+        f'gen.py --prompt "" --note "{_q(p1)}" -o 1.png && '
+        f'gen.py --prompt "{_q(p2)}" -o 2.png'
     )
 
     # Heredoc and unclosed quotes stay bounded, deterministic, and idempotent.
