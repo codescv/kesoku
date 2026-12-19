@@ -1129,8 +1129,12 @@ class GeminiLLM(BaseLLM):
         cached_content: str | None = None,
     ) -> dict[str, Any]:
         contents: list[types.Content] = []
+        last_is_tool: bool | None = None
         for turn in turns:
-            role = "model" if turn.role == "assistant" else turn.role
+            # Gemini / Vertex AI only accepts "user" and "model" as Content.role
+            # (function_response parts belong under role="user", matching google-genai chats).
+            role = "model" if turn.role == "assistant" else "user"
+            is_tool = turn.role == "tool" or any(isinstance(block, ToolResultBlock) for block in turn.blocks)
 
             # Gemini 3.1 models only attach the thought_signature to the first parallel function call,
             # but strict validation requires all function calls in the turn block to carry a thought_signature.
@@ -1170,10 +1174,14 @@ class GeminiLLM(BaseLLM):
                     parts.append(part)
 
             if parts:
-                if contents and contents[-1].role == role:
+                # Keep function_response turns in a separate Content(role="user") from adjacent
+                # plain user turns: Vertex AI Gemini 4 rejects mixed [function_response, text]
+                # Content turns with 400 INVALID_ARGUMENT.
+                if contents and contents[-1].role == role and last_is_tool == is_tool:
                     contents[-1].parts.extend(parts)
                 else:
                     contents.append(types.Content(role=role, parts=parts))
+                    last_is_tool = is_tool
 
         config = types.GenerateContentConfig()
         if cached_content:

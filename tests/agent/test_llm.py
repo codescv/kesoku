@@ -3303,3 +3303,54 @@ async def test_gemini_stream_first_chunk_timeout_and_include_thoughts_guard(
     assert calls_4 == 2
 
 
+def test_gemini_build_native_input_maps_tool_role_to_user_and_keeps_user_turns_separate() -> None:
+    """Verify GeminiLLM maps tool turns to role='user' without merging function_response with plain user text."""
+    from kesoku.agent.llm import LLMTurn, TextBlock, ToolCallBlock, ToolResultBlock
+
+    turns = [
+        LLMTurn(role=MessageRole.USER, blocks=[TextBlock(text="Check weather")]),
+        LLMTurn(
+            role=MessageRole.ASSISTANT,
+            blocks=[
+                ToolCallBlock(
+                    name="get_weather",
+                    arguments={"city": "Tokyo"},
+                    tool_call_id="c1",
+                    thought_signature="deadbeef",
+                )
+            ],
+        ),
+        LLMTurn(
+            role=MessageRole.TOOL,
+            blocks=[ToolResultBlock(name="get_weather", tool_call_id="c1", result="Sunny")],
+        ),
+        LLMTurn(
+            role=MessageRole.TOOL,
+            blocks=[ToolResultBlock(name="get_time", tool_call_id="c2", result="08:00")],
+        ),
+        LLMTurn(role=MessageRole.USER, blocks=[TextBlock(text="And Osaka?")]),
+        LLMTurn(role=MessageRole.USER, blocks=[TextBlock(text="Please be brief.")]),
+        LLMTurn(role=MessageRole.ASSISTANT, blocks=[TextBlock(text="Sunny.")]),
+        LLMTurn(role=MessageRole.SYSTEM, blocks=[TextBlock(text="System note")]),
+    ]
+
+    with patch("google.genai.Client", return_value=MagicMock()):
+        llm = GeminiLLM(GeminiConfig(model_name="gemini-4-hydrogen", auth_mode="api_key", api_key="test-key"))
+        native = llm._build_native_input(turns=turns, system_prompt="sys", tools=None)
+
+    contents = native["contents"]
+    assert all(c.role in ("user", "model") for c in contents)
+    # 1: user ("Check weather")
+    # 2: model (function_call)
+    # 3: user (both consecutive tool results merged)
+    # 4: user (both consecutive plain user messages merged, kept separate from function_response)
+    # 5: model ("Sunny.")
+    # 6: user (defensive fallback for stray SYSTEM turn)
+    assert [c.role for c in contents] == ["user", "model", "user", "user", "model", "user"]
+    assert len(contents[2].parts) == 2
+    assert all(p.function_response is not None for p in contents[2].parts)
+    assert len(contents[3].parts) == 2
+    assert all(p.text is not None and p.function_response is None for p in contents[3].parts)
+
+
+
