@@ -418,6 +418,8 @@ class RequestHandlers:
         # Per-canonical-path ref-counted locks serializing workspace writes/deletes.
         self._workspace_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self._mode_defaults_lock = asyncio.Lock()
+        self._llm_defaults_lock = asyncio.Lock()
+        self._llm_defaults_cache: dict[str, Any] | None = None
         self._workspace_id: str | None = None
 
     # ------------------------------------------------------------------ helpers
@@ -520,8 +522,8 @@ class RequestHandlers:
         name = (summary or {}).get("display_name")
         return role_id, name if isinstance(name, str) and name.strip() else None
 
-    def default_llm_config(self) -> dict[str, Any]:
-        """Return the engine's active default LLM config in wire `LlmOverride` shape."""
+    def _config_default_llm_config(self) -> dict[str, Any]:
+        """Return the engine's factory `config.toml` default LLM config in wire `LlmOverride` shape."""
         cfg = self.app.kconfig
         provider = (cfg.agent.llm or "gemini").strip().lower()
         if provider == "claude":
@@ -543,8 +545,21 @@ class RequestHandlers:
             out["thinking_level"] = thinking_level
         return out
 
-    def mode_default_llms(self) -> dict[str, dict[str, Any]]:
-        """Return per-mode configured LLM overrides sanitized for client `LlmOverrideSchema`."""
+    def _config_lexical_model(self) -> str:
+        """Return the engine's factory `config.toml` fast lexical/translation model id."""
+        cfg = self.app.kconfig
+        gemini_cfg = getattr(cfg, "gemini", None)
+        if gemini_cfg is not None:
+            model_name = (
+                (getattr(gemini_cfg, "lexical_model_name", None) or "").strip()
+                or (getattr(gemini_cfg, "search_model_name", None) or "").strip()
+            )
+            if model_name:
+                return model_name[:80]
+        return DEFAULT_LEXICAL_MODEL
+
+    def _config_mode_default_llms(self) -> dict[str, dict[str, Any]]:
+        """Return per-mode factory `config.toml` LLM overrides sanitized for client `LlmOverrideSchema`."""
         out: dict[str, dict[str, Any]] = {}
         for mode in self.app.app_config.modes:
             if mode.llm_override is None:
@@ -559,8 +574,125 @@ class RequestHandlers:
                 out[mode.id] = entry
         return out
 
+    def _load_llm_defaults_sync(self) -> dict[str, Any]:
+        """Return cached App-channel LLM defaults from SQLite `app_meta['llm_defaults']`."""
+        if self._llm_defaults_cache is None:
+            getter = getattr(self.db, "get_app_llm_defaults", None)
+            if getter is None:
+                self._llm_defaults_cache = {}
+            else:
+                try:
+                    loaded = getter()
+                except Exception as e:  # noqa: BLE001 - never poison cache on transient SQLite errors
+                    logger.warning(f"Failed to load app_meta['llm_defaults']: {e}")
+                    return {}
+                self._llm_defaults_cache = loaded if isinstance(loaded, dict) else {}
+        return self._llm_defaults_cache
+
+    async def ensure_llm_defaults_loaded(self) -> dict[str, Any]:
+        """Populate `_llm_defaults_cache` off the event loop when cold (never caches transient DB errors)."""
+        if self._llm_defaults_cache is not None:
+            return self._llm_defaults_cache
+        getter = getattr(self.db, "get_app_llm_defaults", None)
+        if getter is None:
+            self._llm_defaults_cache = {}
+            return self._llm_defaults_cache
+        loaded = await asyncio.to_thread(getter)
+        self._llm_defaults_cache = loaded if isinstance(loaded, dict) else {}
+        return self._llm_defaults_cache
+
+    def _validate_app_llm_override(self, raw: Any) -> dict[str, Any]:
+        """Validate and canonicalize an App-channel `LlmOverride` against `allowed_models` and thinking levels."""
+        override = validate_llm_override(raw, self.app.app_config.allowed_models)
+        if override is None:
+            raise ProtocolError("BAD_REQUEST", "llm_override is invalid or not in allowed_models")
+        model_name = override.get("model_name")
+        if not isinstance(model_name, str) or not model_name.strip():
+            raise ProtocolError("BAD_REQUEST", "llm_override.model_name is required")
+        model_name = model_name.strip()[:80]
+        meta_overrides = getattr(self.app.app_config, "model_metadata", None) or {}
+        desc = describe_allowed_model(model_name, meta_overrides.get(model_name))
+        if override.get("llm") is not None and override["llm"] != desc["llm"]:
+            raise ProtocolError("BAD_REQUEST", f"llm provider mismatch for model '{model_name}'")
+        tl = override.get("thinking_level")
+        if tl is not None:
+            supported = desc.get("thinking_levels") or list(_CLIENT_THINKING_ORDER)
+            if tl not in _CLIENT_THINKING_LEVELS or tl not in supported:
+                raise ProtocolError(
+                    "BAD_REQUEST",
+                    f"thinking_level '{tl}' is not supported by model '{model_name}'",
+                )
+        out: dict[str, Any] = {
+            "llm": desc["llm"],
+            "model_name": model_name,
+            "stream": bool(override.get("stream", True)),
+        }
+        if isinstance(tl, str):
+            out["thinking_level"] = tl
+        return out
+
+    def _sanitize_stored_llm_override(self, raw: Any) -> dict[str, Any] | None:
+        """Return canonical override if still valid & allowed, else None (drops stale DB rows gracefully)."""
+        if not isinstance(raw, dict):
+            return None
+        try:
+            return self._validate_app_llm_override(raw)
+        except ProtocolError:
+            return None
+
+    def stored_default_llm_override(self) -> dict[str, Any] | None:
+        """Return the App-channel persisted global default LLM override, or None when using `config.toml`."""
+        return self._sanitize_stored_llm_override(self._load_llm_defaults_sync().get("default_llm"))
+
+    def default_llm_config(self) -> dict[str, Any]:
+        """Return the active App-channel default LLM config in wire `LlmOverride` shape."""
+        stored = self.stored_default_llm_override()
+        return stored if stored is not None else self._config_default_llm_config()
+
+    def lexical_model_name(self) -> str:
+        """Return the active fast lexical/translation model id (DB override or `config.toml`)."""
+        raw = self._load_llm_defaults_sync().get("lexical_model")
+        if isinstance(raw, str) and raw.strip():
+            candidate = raw.strip()[:80]
+            allowed = set(self.app.app_config.allowed_models or [])
+            config_lex = self._config_lexical_model()
+            if candidate in allowed or candidate == config_lex:
+                meta_overrides = getattr(self.app.app_config, "model_metadata", None) or {}
+                if describe_allowed_model(candidate, meta_overrides.get(candidate))["llm"] == "gemini":
+                    return candidate
+        return self._config_lexical_model()
+
+    def mode_default_llms(self) -> dict[str, dict[str, Any]]:
+        """Return effective per-mode LLM overrides (factory `config.toml` merged with App DB overrides)."""
+        out = self._config_mode_default_llms()
+        raw_modes = self._load_llm_defaults_sync().get("mode_default_llms")
+        if isinstance(raw_modes, dict):
+            valid_mode_ids = set(self.app.app_config.mode_ids)
+            for mode_id, val in raw_modes.items():
+                if not isinstance(mode_id, str) or mode_id not in valid_mode_ids:
+                    continue
+                if val is None:
+                    out.pop(mode_id, None)
+                else:
+                    clean = self._sanitize_stored_llm_override(val)
+                    if clean is not None:
+                        out[mode_id] = clean
+        return out
+
+    def llm_defaults_snapshot(self) -> dict[str, Any]:
+        """Return effective + factory LLM defaults payload shared by snapshot, `mode.defaults.get`, and updates."""
+        return {
+            "default_llm": self.default_llm_config(),
+            "lexical_model": self.lexical_model_name(),
+            "mode_default_llms": self.mode_default_llms(),
+            "config_default_llm": self._config_default_llm_config(),
+            "config_lexical_model": self._config_lexical_model(),
+            "config_mode_default_llms": self._config_mode_default_llms(),
+        }
+
     async def build_snapshot(self, session_id: str) -> dict[str, Any]:
         """Return the `session.snapshot` payload for `session_id`."""
+        await self.ensure_llm_defaults_loaded()
         summary = await self.summary_for(session_id)
         msgs = await asyncio.to_thread(self.db.get_messages_page, session_id, None, 50, True)
         role_id, role_name = await self._session_persona(session_id)
@@ -598,8 +730,7 @@ class RequestHandlers:
             "head_seq": summary["head_seq"],
             "origin_channel": summary["origin_channel"],
             "llm_override": llm_override,
-            "default_llm": self.default_llm_config(),
-            "mode_default_llms": self.mode_default_llms(),
+            **self.llm_defaults_snapshot(),
             "mode_prefs": mode_prefs or {},
             "pending_proposals": pending_proposals,
             "prefs": {
@@ -1006,6 +1137,7 @@ class RequestHandlers:
             mode_id = mode_id.strip()
             if not mode_id or "\x00" in mode_id or not MODE_ID_RE.fullmatch(mode_id):
                 raise ProtocolError("BAD_REQUEST", "invalid mode_id")
+        await self.ensure_llm_defaults_loaded()
         all_defaults = await asyncio.to_thread(self.db.get_app_mode_defaults)
         defaults = (
             ({mode_id: all_defaults[mode_id]} if mode_id in all_defaults else {})
@@ -1014,10 +1146,87 @@ class RequestHandlers:
         )
         return {
             "defaults": defaults,
-            "default_llm": self.default_llm_config(),
-            "mode_default_llms": self.mode_default_llms(),
+            **self.llm_defaults_snapshot(),
             "engine_config": self.engine_config(),
         }
+
+    async def handle_llm_defaults_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
+        """`llm.defaults.set{reset?, default_llm?, lexical_model?, mode_default_llms?}`: update App-channel defaults."""
+        reset = payload.get("reset", False)
+        if not isinstance(reset, bool):
+            raise ProtocolError("BAD_REQUEST", "'reset' must be a boolean")
+        async with self._llm_defaults_lock:
+            if reset:
+                updated: dict[str, Any] = {}
+            else:
+                cur = await self.ensure_llm_defaults_loaded()
+                updated = {}
+                if isinstance(cur.get("default_llm"), dict):
+                    updated["default_llm"] = dict(cur["default_llm"])
+                if isinstance(cur.get("lexical_model"), str):
+                    updated["lexical_model"] = cur["lexical_model"]
+                if isinstance(cur.get("mode_default_llms"), dict):
+                    updated["mode_default_llms"] = {
+                        k: (dict(v) if isinstance(v, dict) else None)
+                        for k, v in cur["mode_default_llms"].items()
+                    }
+
+                if "default_llm" in payload:
+                    raw_def = payload["default_llm"]
+                    if raw_def is None:
+                        updated.pop("default_llm", None)
+                    else:
+                        updated["default_llm"] = self._validate_app_llm_override(raw_def)
+
+                if "lexical_model" in payload:
+                    raw_lex = payload["lexical_model"]
+                    if raw_lex is None or (isinstance(raw_lex, str) and not raw_lex.strip()):
+                        updated.pop("lexical_model", None)
+                    elif not isinstance(raw_lex, str):
+                        raise ProtocolError("BAD_REQUEST", "lexical_model must be a string or null")
+                    else:
+                        cand = raw_lex.strip()
+                        if len(cand) > 80 or "\x00" in cand:
+                            raise ProtocolError("BAD_REQUEST", "invalid lexical_model")
+                        allowed = set(self.app.app_config.allowed_models or [])
+                        config_lex = self._config_lexical_model()
+                        if cand not in allowed and cand != config_lex:
+                            raise ProtocolError("BAD_REQUEST", "lexical_model is not in allowed_models")
+                        meta_overrides = getattr(self.app.app_config, "model_metadata", None) or {}
+                        if describe_allowed_model(cand, meta_overrides.get(cand))["llm"] != "gemini":
+                            raise ProtocolError("BAD_REQUEST", "lexical_model must be a Gemini model")
+                        updated["lexical_model"] = cand
+
+                if "mode_default_llms" in payload:
+                    raw_modes = payload["mode_default_llms"]
+                    if not isinstance(raw_modes, dict):
+                        raise ProtocolError("BAD_REQUEST", "mode_default_llms must be an object")
+                    config_modes = self._config_mode_default_llms()
+                    stored_modes = dict(updated.get("mode_default_llms") or {})
+                    for mode_id, val in raw_modes.items():
+                        if (
+                            not isinstance(mode_id, str)
+                            or "\x00" in mode_id
+                            or self.app.app_config.get_mode(mode_id) is None
+                        ):
+                            raise ProtocolError("BAD_REQUEST", f"unknown mode '{mode_id}'")
+                        if val is None:
+                            if mode_id in config_modes:
+                                stored_modes[mode_id] = None
+                            else:
+                                stored_modes.pop(mode_id, None)
+                        else:
+                            stored_modes[mode_id] = self._validate_app_llm_override(val)
+                    if stored_modes:
+                        updated["mode_default_llms"] = stored_modes
+                    else:
+                        updated.pop("mode_default_llms", None)
+
+            persisted = await asyncio.to_thread(self.db.set_app_llm_defaults, updated)
+            self._llm_defaults_cache = persisted
+            result = {**self.llm_defaults_snapshot(), "updated_at": time.time()}
+            await self.app.broadcast("llm.defaults.updated", result)
+            return result
 
     async def handle_mode_defaults_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`mode.defaults.set{mode_id, prefs}` -> validate, merge & persist per-mode default prefs."""
@@ -2199,7 +2408,7 @@ class RequestHandlers:
         provider = str(getattr(getattr(cfg, "agent", None), "llm", "") or "").strip().lower()
         return provider == "gemini" and getattr(cfg, "gemini", None) is not None
 
-    def _get_lexical_llm(self) -> tuple[Any, str]:
+    def _get_lexical_llm(self, *, model_name_override: str | None = None) -> tuple[Any, str]:
         """Resolve the LLM client and model id for fast Japanese lexical analysis.
 
         When the active provider is Gemini and `context.get_llm` is not mocked/overridden, returns a
@@ -2213,11 +2422,7 @@ class RequestHandlers:
         provider = str(getattr(getattr(cfg, "agent", None), "llm", "") or "").strip().lower()
         gemini_cfg = getattr(cfg, "gemini", None)
         if provider == "gemini" and gemini_cfg is not None and not self._has_mock_or_injected_llm():
-            model_name = (
-                (gemini_cfg.lexical_model_name or "").strip()
-                or (gemini_cfg.search_model_name or "").strip()
-                or DEFAULT_LEXICAL_MODEL
-            )
+            model_name = model_name_override or self.lexical_model_name()
             if model_name in self._low_thinking_unsupported_models:
                 thinking = {"thinking_level": None, "thinking_budget": None}
             elif model_name in self._zero_thinking_unsupported_models:
@@ -2287,6 +2492,7 @@ class RequestHandlers:
         Supports background `prefetch=True` (token optional) with a dedicated concurrency cap, in-flight
         deduplication shared with interactive taps, and offset-aware span disambiguation.
         """
+        await self.ensure_llm_defaults_loaded()
         session_id = require_session_id(payload)
         raw_prefetch = payload.get("prefetch", False)
         if not isinstance(raw_prefetch, bool):
@@ -2513,12 +2719,12 @@ class RequestHandlers:
             tl = getattr(getattr(llm, "config", None), "thinking_level", None)
             if not model_name or not _is_thinking_unsupported_error(e):
                 raise
-            if tb == 0 and model_name not in self._zero_thinking_unsupported_models:
+            if (tb == 0 or tl == "minimal") and model_name not in self._zero_thinking_unsupported_models:
                 self._zero_thinking_unsupported_models.add(model_name)
                 logger.info(
-                    f"lexical.explain: model '{model_name}' rejected thinking_budget=0 ({e}); retrying with low."
+                    f"lexical.explain: model '{model_name}' rejected minimal/zero thinking ({e}); retrying with low."
                 )
-                fallback_llm, _ = self._get_lexical_llm()
+                fallback_llm, _ = self._get_lexical_llm(model_name_override=model_name)
                 return await self._call_lexical_llm(fallback_llm, prompt)
             if tl is not None and model_name not in self._low_thinking_unsupported_models:
                 self._low_thinking_unsupported_models.add(model_name)
@@ -2526,7 +2732,7 @@ class RequestHandlers:
                     f"lexical.explain: model '{model_name}' rejected thinking_level='{tl}' ({e}); "
                     "retrying without thinking_config."
                 )
-                fallback_llm, _ = self._get_lexical_llm()
+                fallback_llm, _ = self._get_lexical_llm(model_name_override=model_name)
                 return await fallback_llm.generate(prompt=prompt)
             raise
 

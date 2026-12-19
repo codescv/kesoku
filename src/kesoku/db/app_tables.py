@@ -1142,3 +1142,56 @@ class AppTablesMixin:
                     conn.execute("ROLLBACK")
                 raise
         return clean
+
+    def get_app_llm_defaults(self) -> dict[str, Any]:
+        """Return persisted App-channel LLM defaults from `app_meta['llm_defaults']`."""
+        parsed = _loads(self.get_app_meta("llm_defaults"), {})
+        if not isinstance(parsed, dict):
+            return {}
+        out: dict[str, Any] = {}
+        if isinstance(parsed.get("default_llm"), dict):
+            out["default_llm"] = dict(parsed["default_llm"])
+        if isinstance(parsed.get("lexical_model"), str) and parsed["lexical_model"].strip():
+            out["lexical_model"] = parsed["lexical_model"].strip()
+        raw_modes = parsed.get("mode_default_llms")
+        if isinstance(raw_modes, dict):
+            modes: dict[str, dict[str, Any] | None] = {}
+            for k, v in raw_modes.items():
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                if v is None:
+                    modes[k.strip()] = None
+                elif isinstance(v, dict):
+                    modes[k.strip()] = dict(v)
+            if modes:
+                out["mode_default_llms"] = modes
+        return out
+
+    def set_app_llm_defaults(self, data: Mapping[str, Any]) -> dict[str, Any]:
+        """Atomically persist App-channel LLM defaults under `app_meta['llm_defaults']`."""
+        clean: dict[str, Any] = {}
+        if isinstance(data.get("default_llm"), dict):
+            clean["default_llm"] = dict(data["default_llm"])
+        if isinstance(data.get("lexical_model"), str) and data["lexical_model"].strip():
+            clean["lexical_model"] = data["lexical_model"].strip()
+        raw_modes = data.get("mode_default_llms")
+        if isinstance(raw_modes, dict):
+            modes: dict[str, dict[str, Any] | None] = {}
+            for k, v in raw_modes.items():
+                if not isinstance(k, str) or not k.strip():
+                    continue
+                if v is None:
+                    modes[k.strip()] = None
+                elif isinstance(v, dict):
+                    modes[k.strip()] = dict(v)
+            if modes:
+                clean["mode_default_llms"] = modes
+        body = json.dumps(clean, ensure_ascii=False, separators=(",", ":"))
+        with self.connection_provider.connection() as conn:
+            with conn:
+                conn.execute(
+                    "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    ("llm_defaults", body),
+                )
+        return clean

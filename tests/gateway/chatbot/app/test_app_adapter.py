@@ -5015,3 +5015,132 @@ async def test_mode_defaults_get_includes_server_engine_config(env) -> None:
     assert ec["limits"]["RULE_TEXT_MAX_BYTES"] == LIMITS["RULE_TEXT_MAX_BYTES"]
     assert ec["limits"]["PROPOSAL_TEXT_MAX"] == LIMITS["PROPOSAL_TEXT_MAX"]
 
+
+async def test_llm_defaults_set_persistence_dispatch_lexical_and_validation(env) -> None:
+    """`llm.defaults.set` persists App-channel model defaults, updates dispatch & lexical model, and broadcasts."""
+    from kesoku.gateway.chatbot.app.lexical import lexical_thinking_config_for_model
+
+    bot, gw, link = env["bot"], env["gw"], env["link"]
+    bot.app_config.allowed_models = [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-4-neon",
+        "gemini-3.5-flash-lite",
+        "claude-sonnet-5-5",
+        "model-a",
+        "model-b",
+    ]
+    bot.kconfig.gemini.model_name = "gemini-4-hydrogen"
+    bot.kconfig.gemini.thinking_level = "low"
+    bot.kconfig.gemini.search_model_name = "gemini-3.5-flash-lite"
+
+    # Factory baseline exposed via mode.defaults.get
+    init = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert init["default_llm"]["model_name"] == "gemini-4-hydrogen"
+    assert init["lexical_model"] == "gemini-3.5-flash-lite"
+    assert init["config_default_llm"]["model_name"] == "gemini-4-hydrogen"
+    assert init["config_lexical_model"] == "gemini-3.5-flash-lite"
+    assert init["config_mode_default_llms"]["quiz"]["model_name"] == "model-b"
+
+    # Update global default, lexical fast model, and per-mode overrides (including nulling quiz back to global default).
+    res = await rpc(
+        env,
+        "llm.defaults.set",
+        {
+            "default_llm": {"llm": "gemini", "model_name": "gemini-4-neon", "thinking_level": "medium", "stream": True},
+            "lexical_model": "gemini-helium",
+            "mode_default_llms": {
+                "quiz": None,
+                "chat": {"llm": "gemini", "model_name": "gemini-helium", "thinking_level": "minimal", "stream": True},
+            },
+        },
+    )
+    assert res["type"] == "llm.defaults.set.result"
+    payload = res["payload"]
+    assert payload["default_llm"] == {
+        "llm": "gemini",
+        "model_name": "gemini-4-neon",
+        "thinking_level": "medium",
+        "stream": True,
+    }
+    assert payload["lexical_model"] == "gemini-helium"
+    assert "quiz" not in payload["mode_default_llms"]
+    assert payload["mode_default_llms"]["chat"]["model_name"] == "gemini-helium"
+    assert payload["config_default_llm"]["model_name"] == "gemini-4-hydrogen"
+    assert payload["config_mode_default_llms"]["quiz"]["model_name"] == "model-b"
+
+    # Broadcast emitted to all connected clients.
+    broadcasts = link.of_type("llm.defaults.updated")
+    assert broadcasts
+    assert broadcasts[-1]["payload"]["lexical_model"] == "gemini-helium"
+
+    # Survives cache clear (persisted in SQLite app_meta).
+    bot.requests._llm_defaults_cache = None
+    reloaded = (await rpc(env, "mode.defaults.get", {}))["payload"]
+    assert reloaded["default_llm"]["model_name"] == "gemini-4-neon"
+    assert reloaded["lexical_model"] == "gemini-helium"
+    assert "quiz" not in reloaded["mode_default_llms"]
+    assert reloaded["mode_default_llms"]["chat"]["model_name"] == "gemini-helium"
+
+    # Lexical thinking helper uses minimal for gemini-helium.
+    assert lexical_thinking_config_for_model("gemini-helium") == {
+        "thinking_level": "minimal",
+        "thinking_budget": None,
+    }
+
+    # Dynamic dispatch precedence: session explicit override > mode default > App global default.
+    posted: list[Message] = []
+    orig_post = gw.post
+
+    async def capture(msg: Message) -> Message:
+        posted.append(msg)
+        return await orig_post(msg)
+
+    gw.post = capture
+
+    sid = await create_session(env)
+    # Chat mode has mode_default_llms["chat"] = gemini-helium -> dynamically applied.
+    await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "m1", "text": "hi"})
+    assert posted[-1].metadata["llm_override"]["model_name"] == "gemini-helium"
+
+    # Clear chat mode override -> same session immediately follows App global default (gemini-4-neon).
+    await rpc(env, "llm.defaults.set", {"mode_default_llms": {"chat": None}})
+    await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "m2", "text": "hi2"})
+    assert posted[-1].metadata["llm_override"]["model_name"] == "gemini-4-neon"
+
+    # Explicit per-session override via model.set wins over both mode and global defaults.
+    await rpc(
+        env,
+        "model.set",
+        {
+            "session_id": sid,
+            "llm_override": {"llm": "claude", "model_name": "claude-sonnet-5-5", "thinking_level": "high"},
+        },
+    )
+    await rpc(env, "message.send", {"session_id": sid, "client_msg_id": "m3", "text": "hi3"})
+    assert posted[-1].metadata["llm_override"]["model_name"] == "claude-sonnet-5-5"
+
+    # Validation rejects disallowed model, unsupported thinking_level, non-Gemini lexical_model, unknown mode.
+    bad_model = await rpc(env, "llm.defaults.set", {"default_llm": {"model_name": "not-allowed"}})
+    assert bad_model["payload"]["code"] == "BAD_REQUEST"
+    bad_think = await rpc(
+        env,
+        "llm.defaults.set",
+        {"default_llm": {"llm": "gemini", "model_name": "gemini-4-neon", "thinking_level": "minimal"}},
+    )
+    assert bad_think["payload"]["code"] == "BAD_REQUEST"
+    bad_lex = await rpc(env, "llm.defaults.set", {"lexical_model": "claude-sonnet-5-5"})
+    assert bad_lex["payload"]["code"] == "BAD_REQUEST"
+    bad_mode = await rpc(env, "llm.defaults.set", {"mode_default_llms": {"nope_mode": None}})
+    assert bad_mode["payload"]["code"] == "BAD_REQUEST"
+
+    # Reset restores factory config.toml defaults.
+    reset_res = await rpc(env, "llm.defaults.set", {"reset": True})
+    assert reset_res["type"] == "llm.defaults.set.result"
+    rp = reset_res["payload"]
+    assert rp["default_llm"]["model_name"] == "gemini-4-hydrogen"
+    assert rp["lexical_model"] == "gemini-3.5-flash-lite"
+    assert rp["mode_default_llms"]["quiz"]["model_name"] == "model-b"
+    assert "chat" not in rp["mode_default_llms"]
+
+
