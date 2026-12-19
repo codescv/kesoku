@@ -632,6 +632,27 @@ def test_extract_japanese_sentences_from_segments() -> None:
         "電車に乗ります",
     ]
 
+    variant_segs = [
+        {
+            "type": "card",
+            "kind": "translation",
+            "data": {
+                "source": "我吃完了",
+                "target": "すみません、これ、下げてもらえますか？",
+                "variants": [
+                    {"label": "结账致谢", "target": "ごちそうさまでした。"},
+                    {"label": "更口语", "target": "もう食べ終わったよ！"},
+                    {"label": "English", "target": "I'm done eating."},
+                ],
+            },
+        },
+    ]
+    assert extract_japanese_sentences_from_segments(variant_segs) == [
+        "すみません、これ、下げてもらえますか？",
+        "ごちそうさまでした。",
+        "もう食べ終わったよ！",
+    ]
+
 
 async def test_proactive_prewarm_on_message_final_populates_cache_and_bounds_concurrency(lex_env, monkeypatch) -> None:
     sid = await _create_session(lex_env)

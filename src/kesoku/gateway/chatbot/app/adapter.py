@@ -74,8 +74,9 @@ ENGINE_CONTROL_TYPES = frozenset(
     {"pair.redeem", "pair.burned", "device.registered", "engine.welcome", "engine.status", "pong", "error"}
 )
 TRANSLATOR_PURE_AUDIO_PROMPT = (
-    "请先把这段语音完整识别成文字填入 source；若识别出的文字主要是母语（native_lang），"
-    "则增加当前外语翻译填入 target；反之（主要是外语）则增加母语翻译填入 target，仅输出 1 个 kind: translation 卡片块。"
+    "请先把这段语音完整识别成文字。若语音是待翻译的语句，则将其填入 source，按双向互译规则译入 target"
+    "（母语→当前外语，外语→母语），输出 kind: translation 卡片（需要时可附 variants 或简明说明）；"
+    "若语音本身是在提问或追问表达/用法/场景，则先简短标出识别内容再按翻译模式规则直接解答（按需附卡）。"
 )
 
 _CURRENT_MEDIA: contextvars.ContextVar[MediaJob | None] = contextvars.ContextVar("app_current_media", default=None)
