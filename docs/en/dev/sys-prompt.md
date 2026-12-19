@@ -97,8 +97,8 @@ Besides the cached system prompt, `TurnExecutor` prepends per-turn blocks to the
 
 1.  `<instructions>`: the active role's `roles/{role}/preferences.md` (every turn).
 2.  `<context name="...">` blocks (every turn, see `kesoku.agent.context_dir`):
-    *   System snapshots (`running_jobs`, `staging_artifacts`) prepended first.
-    *   One block per `$STAGING_DIR/context/*.md` file, sorted by filename. The block name is the filename without a leading numeric prefix (`20-`, `05_`) and without `.md`, e.g. `20-scene.md` → `<context name="scene">`, `50-rules.md` → `<context name="rules">` (rendered from `$STAGING_DIR/game/rules.json` with up to 20 active rules, 10 tombstones, 60 lines, and a 5500-char renderer budget; no YAML frontmatter). These files are written by the engine/tools; the agent must not edit them directly.
+    *   System snapshots (`running_jobs`, `staging_artifacts`) prepended first; `staging_artifacts` folds to the 8 most recently modified entries plus a per-extension summary when there are more than 30 entries.
+    *   One block per `$STAGING_DIR/context/*.md` file, sorted by filename. The block name is the filename without a leading numeric prefix (`20-`, `05_`) and without `.md`, e.g. `20-scene.md` → `<context name="scene">`, `50-rules.md` → `<context name="rules">` (rendered from `$STAGING_DIR/game/rules.json` with up to 20 active rules, 10 tombstones, 60 lines, and a 5500-char renderer budget; no YAML frontmatter; retired tombstones are kept for at most 3 user turns before a turn-start sweep purges them from `rules.json`). These files are written by the engine/tools; the agent must not edit them directly.
     *   Budget: each file is capped at 6000 characters (tail truncated, `[truncated]` appended); the total is capped by `agent.context_dir_max_chars` (default 20000). When exceeded, files are dropped from the end of the sorted list and a warning is logged.
 3.  `<facts>`: the role's `facts.md` (first message of the day only).
 4.  Bootstrap guidelines / auto-retrieved history, then `<current_message ...>`.

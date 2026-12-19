@@ -52,6 +52,7 @@ from kesoku.agent.memory_store import (
 from kesoku.agent.prompt import apply_clock_policy_to_system_prompt, apply_reply_channel_rule
 from kesoku.agent.reply_channel import ReplyStreamGate, split_reply
 from kesoku.agent.repo_rules import RepoRulesManager
+from kesoku.agent.rules_store import sweep_tombstones
 from kesoku.agent.session_digest import (
     DigestUpdater,
     extract_bootstrap_extra_context,
@@ -2207,6 +2208,12 @@ class TurnExecutor:
                                 instructions_prefix = f"<instructions>\n{role_prefs_content}\n</instructions>\n"
                         except Exception as e:
                             logger.warning(f"Failed to read preferences.md for role '{active_role}': {e}")
+
+            if target_staging_dir:
+                try:
+                    await asyncio.to_thread(sweep_tombstones, target_staging_dir, await self._get_session_turns_count())
+                except Exception as e:  # noqa: BLE001 - a failed sweep must never break the turn
+                    logger.warning(f"Failed to sweep rule tombstones for session '{self.session_id}': {e}")
 
             # 2.2. Read per-turn context blocks (R1 of each turn; frozen afterwards): every
             # $STAGING_DIR/context/*.md in filename order (including 50-rules.md -> <context name="rules">),
