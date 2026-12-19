@@ -5,7 +5,8 @@ Two snapshots are rendered next to the session notes in the latest user message:
 - `running_jobs`: background shell jobs of the session (from `ActiveJobsRegistry.snapshot`), naming each job's
   process group and the exact command that stops the whole group.
 - `staging_artifacts`: a deterministic listing of the files the agent created in `$STAGING_DIR` (internal logs
-  omitted), rendered by the caller only once the session has summary nodes.
+  omitted), rendered by the caller only once the session has summary nodes; folded to the most recently modified
+  entries plus a per-extension summary when there are many entries.
 
 Cache rule: the rendered text must be byte-identical across all LLM calls of one turn, so it never contains
 wall-clock-relative fields (no "elapsed"), timestamps are absolute, and staging mtimes are truncated to the minute.
@@ -55,6 +56,9 @@ STAGING_EXCLUDED_SUFFIXES: tuple[str, ...] = (
 )
 # Upper bound on files counted inside one first-level directory (keeps huge trees cheap to list).
 DIR_FILE_COUNT_CAP = 1000
+# Number of most recently modified entries listed when `staging_artifacts` folds a large directory.
+STAGING_RECENT_ENTRIES = 8
+_SUMMARY_TOP_GROUPS = 4
 
 _TIMESTAMP_FORMAT = "%Y-%m-%d %H:%M:%S"
 _MINUTE_FORMAT = "%Y-%m-%d %H:%M"
@@ -227,17 +231,51 @@ def _plural_files(count: int, capped: bool) -> str:
     return "1 file" if count == 1 else f"{count} files"
 
 
-def render_staging_artifacts(staging_dir: str, *, max_entries: int = 30) -> str | None:
+def _summarize_hidden_entries(hidden: Sequence[tuple[int, str, str, bool, str]]) -> str:
+    """Summarize folded entries by lowercase extension (or `dir`/`no-ext`), top groups then `+N other`."""
+    counts: dict[str, int] = {}
+    for _, _, name, is_dir, _ in hidden:
+        if is_dir:
+            key = "__dir__"
+        else:
+            ext = os.path.splitext(name)[1].lower()
+            key = ext if ext else "no-ext"
+        counts[key] = counts.get(key, 0) + 1
+    ranked = sorted(counts.items(), key=lambda kv: (-kv[1], "dirs" if kv[0] == "__dir__" else kv[0]))
+    parts: list[str] = []
+    for key, cnt in ranked[:_SUMMARY_TOP_GROUPS]:
+        if key == "__dir__":
+            label = "dir" if cnt == 1 else "dirs"
+        else:
+            label = key
+        parts.append(f"{cnt} {label}")
+    other = sum(cnt for _, cnt in ranked[_SUMMARY_TOP_GROUPS:])
+    if other > 0:
+        parts.append(f"+{other} other")
+    return ", ".join(parts)
+
+
+def render_staging_artifacts(
+    staging_dir: str,
+    *,
+    max_entries: int = 30,
+    recent_entries: int = STAGING_RECENT_ENTRIES,
+) -> str | None:
     """Render the `staging_artifacts` context block content (synchronous filesystem access).
 
-    Lists top-level files (size + mtime to the minute) and first-level directories (`dir/ (N files)`), sorted by
-    name, excluding kesoku's internal files (`llm-turn-*`, `cmd_output_*`, `hist_*`, `background_*`, `error_*`,
-    `turn_*`), `context/`, `game/` and dotfiles. At most `max_entries` entries are listed, followed by
-    `… and N more`.
+    Lists top-level files (size + mtime to the minute) and first-level directories (`dir/ (N files)`),
+    excluding kesoku's internal files (`llm-turn-*`, `cmd_output_*`, `hist_*`, `background_*`, `error_*`,
+    `turn_*`), `context/`, `game/` and dotfiles.
+
+    When the number of listable entries is `<= max_entries`, all entries are listed in case-insensitive
+    name order with no trailing line. When it exceeds `max_entries`, only the
+    `min(recent_entries, max_entries)` most recently modified entries (by minute-truncated mtime, ties
+    broken by name) are listed, followed by `… and N more (<ext summary>; most recent K shown)`.
 
     Args:
         staging_dir: Absolute path of the session staging directory.
-        max_entries: Maximum number of listed entries.
+        max_entries: Threshold above which the listing folds to recent entries plus a summary.
+        recent_entries: Maximum entries shown in folded mode.
 
     Returns:
         The block content, or None when the directory is missing or has no listable entries.
@@ -250,29 +288,42 @@ def render_staging_artifacts(staging_dir: str, *, max_entries: int = 30) -> str 
     except OSError:
         return None
 
-    # Case-insensitive name order, ties broken by the exact name for full determinism.
-    candidates.sort(key=lambda e: (e.name.lower(), e.name))
-
-    rendered: list[str] = []
+    items: list[tuple[int, str, str, bool, str]] = []
     for entry in candidates:
         try:
             if entry.is_dir(follow_symlinks=False):
+                st = entry.stat(follow_symlinks=False)
+                mtime_min = (int(st.st_mtime) // 60) * 60
                 count, capped = _count_files(entry.path)
-                rendered.append(f"- {entry.name}/ ({_plural_files(count, capped)})")
+                line = f"- {entry.name}/ ({_plural_files(count, capped)})"
+                items.append((mtime_min, entry.name.lower(), entry.name, True, line))
             elif entry.is_file():
                 st = entry.stat()
+                mtime_min = (int(st.st_mtime) // 60) * 60
                 mtime = _format_ts(st.st_mtime, None, _MINUTE_FORMAT)
-                rendered.append(f"- {entry.name} ({human_readable_size(st.st_size)}, modified {mtime})")
+                line = f"- {entry.name} ({human_readable_size(st.st_size)}, modified {mtime})"
+                items.append((mtime_min, entry.name.lower(), entry.name, False, line))
         except OSError:
             # Entry vanished or is unreadable between listing and stat; skip it.
             continue
 
-    if not rendered:
+    if not items:
         return None
-    lines = [STAGING_ARTIFACTS_HEADER, *rendered[: max(max_entries, 0)]]
-    remaining = len(rendered) - max(max_entries, 0)
-    if remaining > 0:
-        lines.append(f"… and {remaining} more")
+    cap = max(max_entries, 0)
+    if len(items) <= cap:
+        items.sort(key=lambda it: (it[1], it[2]))
+        return "\n".join([STAGING_ARTIFACTS_HEADER, *(it[4] for it in items)])
+
+    keep_n = max(0, min(recent_entries, cap))
+    items.sort(key=lambda it: (-it[0], it[1], it[2]))
+    shown = items[:keep_n]
+    hidden = items[keep_n:]
+    summary = _summarize_hidden_entries(hidden)
+    lines = [
+        STAGING_ARTIFACTS_HEADER,
+        *(it[4] for it in shown),
+        f"… and {len(hidden)} more ({summary}; most recent {keep_n} shown)",
+    ]
     return "\n".join(lines)
 
 

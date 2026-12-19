@@ -238,20 +238,80 @@ def test_render_staging_artifacts_dir_count_cap(tmp_path: Path, monkeypatch: pyt
 
 
 def test_render_staging_artifacts_max_entries(tmp_path: Path) -> None:
-    """Entries beyond max_entries collapse into `… and N more`."""
+    """Entries beyond max_entries fold to recent_entries most recent plus an extension summary."""
+    mtime = datetime(2026, 10, 19, 13, 42, 0).timestamp()
     for i in range(7):
-        _touch(tmp_path / f"f{i}.txt")
+        _touch(tmp_path / f"f{i}.txt", mtime=mtime)
     text = render_staging_artifacts(str(tmp_path), max_entries=3)
     assert text is not None
     lines = text.split("\n")
     assert len(lines) == 1 + 3 + 1
     assert lines[1].startswith("- f0.txt ")
     assert lines[3].startswith("- f2.txt ")
-    assert lines[-1] == "… and 4 more"
+    assert lines[-1] == "… and 4 more (4 .txt; most recent 3 shown)"
 
     full = render_staging_artifacts(str(tmp_path))
     assert full is not None
     assert "more" not in full
+
+
+def test_render_staging_artifacts_folded_recent_and_summary(tmp_path: Path) -> None:
+    """Over 30 entries folds to 8 newest-first (minute precision, name tie-break) plus top-4 summary."""
+    base = datetime(2026, 12, 19, 10, 0, 0).timestamp()
+    # 40 files + 1 directory = 41 listable entries.
+    # Most recent minute (base + 50m): tie between z_new.txt and a_new.txt (different seconds, same minute).
+    _touch(tmp_path / "z_new.txt", "z", base + 50 * 60 + 55)
+    _touch(tmp_path / "a_new.txt", "a", base + 50 * 60 + 5)
+    # Next 6 most recent entries (minutes 49..44), leaving 33 hidden entries.
+    for k in range(6):
+        _touch(tmp_path / f"recent_{k}.png", "p", base + (49 - k) * 60)
+    # Hidden entries (33 total): 15 .png, 10 .wav, 3 no-ext, 2 .md, 1 .log, 1 .json, 1 dir -> +3 other.
+    for i in range(15):
+        _touch(tmp_path / f"old_{i:02d}.PNG", "x", base + i * 60)
+    for i in range(10):
+        _touch(tmp_path / f"clip_{i:02d}.wav", "x", base + i * 60)
+    for i in range(3):
+        _touch(tmp_path / f"blob_{i}", "x", base + i * 60)
+    for i in range(2):
+        _touch(tmp_path / f"note_{i}.md", "x", base + i * 60)
+    _touch(tmp_path / "run.log", "x", base)
+    _touch(tmp_path / "data.json", "x", base)
+    sub = tmp_path / "subdir"
+    sub.mkdir()
+    _touch(sub / "inside.txt", "x", base)
+    os.utime(sub, (base, base))
+
+    first = render_staging_artifacts(str(tmp_path))
+    second = render_staging_artifacts(str(tmp_path))
+    assert first is not None and first == second
+    lines = first.split("\n")
+    assert len(lines) == 1 + 8 + 1
+    assert lines[1].startswith("- a_new.txt ")
+    assert lines[2].startswith("- z_new.txt ")
+    assert lines[3].startswith("- recent_0.png ")
+    assert lines[8].startswith("- recent_5.png ")
+    assert lines[-1] == "… and 33 more (15 .png, 10 .wav, 3 no-ext, 2 .md, +3 other; most recent 8 shown)"
+
+
+def test_render_staging_artifacts_folded_exact_threshold_and_dir_recent(tmp_path: Path) -> None:
+    """Exactly 30 entries stay unfolded; over 30 treats directories by their own minute-truncated mtime."""
+    base = datetime(2026, 12, 19, 10, 0, 0).timestamp()
+    for i in range(30):
+        _touch(tmp_path / f"f{i:02d}.txt", "x", base + i * 60)
+    exact = render_staging_artifacts(str(tmp_path))
+    assert exact is not None and "more" not in exact
+    assert len(exact.split("\n")) == 1 + 30
+
+    newest_dir = tmp_path / "fresh_dir"
+    newest_dir.mkdir()
+    _touch(newest_dir / "item.bin", "x", base + 100 * 60)
+    os.utime(newest_dir, (base + 100 * 60, base + 100 * 60))
+    folded = render_staging_artifacts(str(tmp_path))
+    assert folded is not None
+    lines = folded.split("\n")
+    assert len(lines) == 1 + 8 + 1
+    assert lines[1] == "- fresh_dir/ (1 file)"
+    assert lines[-1] == "… and 23 more (23 .txt; most recent 8 shown)"
 
 
 def test_render_staging_artifacts_stable_within_minute(tmp_path: Path) -> None:

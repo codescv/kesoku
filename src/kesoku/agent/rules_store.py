@@ -31,6 +31,8 @@ RULES_CONTEXT_MAX_LINES = 60
 RULES_CONTEXT_MAX_CHARS = 5500
 RULES_LOCK_TIMEOUT_SECONDS = 10.0
 RULES_LOCK_POLL_INTERVAL = 0.02
+TOMBSTONE_TTL_TURNS = 3
+_TOMB_SINCE_KEY = "tomb_since"
 
 RULES_ACTIONS = ("add", "update", "retire", "revive", "pin")
 RULE_ID_RE = re.compile(r"^(?:[Rr])?(\d{1,6})$")
@@ -887,3 +889,84 @@ def mutate_rules(
         else:
             target.setdefault("pinned", new_pinned)
         return _result(target)
+
+
+def sweep_tombstones(
+    staging_dir: str,
+    current_turn: Any,
+    *,
+    ttl_turns: int = TOMBSTONE_TTL_TURNS,
+    timeout: float = 2.0,
+) -> dict[str, list[str]]:
+    """Stamp newly seen tombstones and purge those kept for `ttl_turns` user turns.
+
+    A rule retired during turn `T` is stamped by the sweep of turn `T+1`, remains in `rules.json`
+    and `50-rules.md` for turns `T+1..T+ttl_turns`, and is purged at turn `T+ttl_turns+1`.
+    The stamp is tied to `retired_at` so revive -> retire gets a fresh TTL automatically.
+
+    Returns:
+        `{"stamped": [...], "purged": [...]}`.
+    """
+    if not isinstance(current_turn, int) or isinstance(current_turn, bool) or current_turn <= 0:
+        return {"stamped": [], "purged": []}
+
+    _, rules_path, _, _, rules_md_path = jail_rules_paths(staging_dir, create_dirs=False)
+    if not os.path.isfile(rules_path):
+        return {"stamped": [], "purged": []}
+
+    try:
+        pre_data = _read_validated_rules_json(staging_dir, rules_path, create_if_missing=False)
+    except RuleStoreError as err:
+        if err.code == "NOT_FOUND":
+            return {"stamped": [], "purged": []}
+        raise
+    pre_rules = [r for r in pre_data["rules"] if isinstance(r, dict)]
+    if not any(r.get("status") == "retired" or _TOMB_SINCE_KEY in r for r in pre_rules):
+        return {"stamped": [], "purged": []}
+
+    stamped: list[str] = []
+    purged: list[str] = []
+    with with_rules_lock(staging_dir, timeout=timeout):
+        if not os.path.isfile(rules_path):
+            return {"stamped": [], "purged": []}
+        data = _read_validated_rules_json(staging_dir, rules_path, create_if_missing=False)
+        kept: list[Any] = []
+        changed = False
+        for rule in data["rules"]:
+            if not isinstance(rule, dict):
+                kept.append(rule)
+                continue
+            if rule.get("status") == "retired":
+                retired_at = rule.get("retired_at")
+                since = rule.get(_TOMB_SINCE_KEY)
+                since_turn = since.get("turn") if isinstance(since, dict) else None
+                valid = (
+                    isinstance(since, dict)
+                    and since.get("retired_at") == retired_at
+                    and isinstance(since_turn, int)
+                    and not isinstance(since_turn, bool)
+                    and 0 < since_turn <= current_turn
+                )
+                if not valid:
+                    rule[_TOMB_SINCE_KEY] = {"turn": current_turn, "retired_at": retired_at}
+                    stamped.append(str(rule.get("id") or ""))
+                    changed = True
+                    kept.append(rule)
+                elif current_turn - since_turn >= ttl_turns:
+                    purged.append(str(rule.get("id") or ""))
+                    changed = True
+                else:
+                    kept.append(rule)
+            else:
+                if _TOMB_SINCE_KEY in rule:
+                    rule.pop(_TOMB_SINCE_KEY, None)
+                    changed = True
+                kept.append(rule)
+
+        if changed:
+            data["rules"] = kept
+            jail_rules_paths(staging_dir, create_dirs=True)
+            atomic_write_text(rules_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            atomic_write_text(rules_md_path, render_rules_markdown(staging_dir, data))
+
+    return {"stamped": stamped, "purged": purged}

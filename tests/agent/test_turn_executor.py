@@ -3390,6 +3390,32 @@ async def test_snapshot_entries_gating_and_failures(tmp_path: Path) -> None:
         assert await executor._get_state_snapshot_entries(str(tmp_path)) == []
 
 
+@pytest.mark.asyncio
+async def test_sweep_tombstones_called_before_context_and_failures_do_not_break_turn(tmp_path: Path) -> None:
+    """Turn start calls sweep_tombstones(staging_dir, turn_count) and swallows sweep errors."""
+    gw, cfg, msgs, active = await _session(tmp_path, n_completed=1)
+    staging = tmp_path / "staging"
+    ctx_dir = staging / "context"
+    ctx_dir.mkdir(parents=True)
+    (ctx_dir / "20-scene.md").write_text("location: beach\n", encoding="utf-8")
+    llm = _CaptureLLM([LLMResponse(content="ok")])
+    tool_runner = MagicMock()
+    tool_runner.tool_context = MagicMock(transitioned_to_session=None)
+    context = KesokuContext(config=cfg, llm=llm)
+    executor = TurnExecutor("sess_p1", gw, tool_runner, MagicMock(spec=TurnLogger), context=context)
+
+    with patch("kesoku.context.get_config", return_value=cfg), \
+            patch("kesoku.agent.compressor.HistoryCompressor.auto_compact_session", return_value=False), \
+            patch("kesoku.agent.turn_executor.sweep_tombstones", side_effect=RuntimeError("lock boom")) as mock_sweep, \
+            patch.object(TurnExecutor, "_assemble_scaffold_history", side_effect=_identity):
+        await executor.process_turn(current_msg=active, worker=_worker(1), session_staging_dir=str(staging))
+
+    expected_turn = await gw.db.get_session_turns_count("sess_p1")
+    mock_sweep.assert_called_once_with(str(staging), expected_turn)
+    latest_user = next(m.content for m in reversed(llm.histories[0]) if m.role == MessageRole.USER)
+    assert '<context name="scene">\nlocation: beach\n</context>' in latest_user
+
+
 # origin: tests/agent/test_turn_executor_p1.py
 @pytest.mark.asyncio
 async def test_running_jobs_block_from_real_registry(tmp_path: Path) -> None:

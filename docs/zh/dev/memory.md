@@ -88,7 +88,7 @@ CREATE TABLE IF NOT EXISTS agent_memories (
 4. 在 SQLite 数据库中更新原消息记录，将其 `summary_node_id` 字段指向新创建的 0 级摘要节点。
 5. 当 L 级摘要节点累积到 $2 \times K$ 个时，最老的 $K$ 个节点会被进一步合并并巩固为 Level-L+1 级的更高阶摘要节点（其中 $K$ 为配置的 `context_consolidation_k`）。
 6. 动态拼装活跃上下文：未压缩的受保护头部回合 -> scaffold 消息 -> scaffold 确认应答 -> 其余所有未压缩回合。带有 `summary_node_id` 的回合无论位于何处都只由 scaffold 表示（手动压缩可能压到尾部）。scaffold 开头声明"摘要是历史记录，可能过时；与 `<context name="rules">` 或最近消息冲突时以后者为准"，随后是摘要森林，以及 `<recent_user_messages>` 块：保留已压缩回合中最近 `recent_user_messages_limit` 条用户原话，长度按 **max-min 注水算法**在 `recent_user_messages_total_chars`（默认 12000）的总预算内分配，单条上限 `recent_user_message_ceiling_chars`（默认 6000）：短消息保留全文并把剩余额度让给长消息，因此长规格说明能完整保留，而超长粘贴会被从中间截断。scaffold 只在压缩时变化，便于缓存。
-6b. 实时状态按回合注入在 `context/*.md` 之前（不在 scaffold 中）：`<context name="running_jobs">`（来自 `ActiveJobsRegistry` 的后台任务，含进程组、日志路径和精确的 `kill -TERM -- -<pgid>` 停止命令，以及最近结束的任务）；会话已有摘要节点后，还有 `<context name="staging_artifacts">`（`$STAGING_DIR` 中 agent 创建的文件的确定性列表，省略内部日志）。两者每回合只计算一次，保证同一回合内每次 LLM 调用看到完全相同的文本（隐式前缀缓存）。
+6b. 实时状态按回合注入在 `context/*.md` 之前（不在 scaffold 中）：`<context name="running_jobs">`（来自 `ActiveJobsRegistry` 的后台任务，含进程组、日志路径和精确的 `kill -TERM -- -<pgid>` 停止命令，以及最近结束的任务）；会话已有摘要节点后，还有 `<context name="staging_artifacts">`（`$STAGING_DIR` 中 agent 创建的文件的确定性列表，省略内部日志；超过 30 条时折叠为最近修改的 8 条加按扩展名分组的摘要）。两者每回合只计算一次，保证同一回合内每次 LLM 调用看到完全相同的文本（隐式前缀缓存）。
 6c. `/compact [指示]` 不受水位限制，强制压缩受保护头尾之间所有未压缩的回合；可选文字是新 L0 摘要的关注方向（合并时只影响排序，不会丢弃仍未完成的内容）。回合进行中会拒绝执行，同一会话的所有压缩路径由会话级锁串行化。
 7. 已完成回合中 `update_file`（以及旧历史中已移除的 `update_session_notes`）工具调用的长字符串参数截断到 300 字；工具结果仍沿用 500 字上限。
 

@@ -93,8 +93,8 @@
 
 1.  `<instructions>`：当前角色的 `roles/{role}/preferences.md`（每回合）。
 2.  `<context name="...">` 块（每回合，见 `kesoku.agent.context_dir`）：
-    *   系统快照块（`running_jobs`、`staging_artifacts`）排在最前。
-    *   `$STAGING_DIR/context/*.md` 中每个文件一个块，按文件名排序。块名为去掉开头数字序号（`20-`、`05_`）和 `.md` 后的文件名，例如 `20-scene.md` → `<context name="scene">`，`50-rules.md` → `<context name="rules">`（由 `$STAGING_DIR/game/rules.json` 渲染，最多 20 条生效规则、10 条墓碑、60 行与 5500 字符渲染器预算，无 YAML frontmatter）。这些文件由引擎/工具写入，Agent 不得直接编辑。
+    *   系统快照块（`running_jobs`、`staging_artifacts`）排在最前；当 `staging_artifacts` 超过 30 条时折叠为最近修改的 8 条及按扩展名分组的摘要。
+    *   `$STAGING_DIR/context/*.md` 中每个文件一个块，按文件名排序。块名为去掉开头数字序号（`20-`、`05_`）和 `.md` 后的文件名，例如 `20-scene.md` → `<context name="scene">`，`50-rules.md` → `<context name="rules">`（由 `$STAGING_DIR/game/rules.json` 渲染，最多 20 条生效规则、10 条墓碑、60 行与 5500 字符渲染器预算，无 YAML frontmatter；已废弃墓碑在废除后最多保留 3 个用户回合，随后由回合开始时的清理任务从 `rules.json` 物理删除）。这些文件由引擎/工具写入，Agent 不得直接编辑。
     *   预算：单文件上限 6000 字符（截断尾部并追加 `[truncated]`）；总量上限为 `agent.context_dir_max_chars`（默认 20000），超出时从排序列表末尾开始丢弃文件并记录 warning。
 3.  `<facts>`：角色的 `facts.md`（仅当天第一条消息）。
 4.  启动引导 / 自动检索的历史片段，然后是 `<current_message ...>`。
