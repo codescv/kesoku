@@ -637,6 +637,23 @@ def extract_japanese_sentences_from_segments(
                     )
                     if val is not None and _add(val, require_kana=True):
                         return out
+                for vkey in ("variants", "alternatives", "expressions"):
+                    vlist = data.get(vkey)
+                    if not isinstance(vlist, list):
+                        continue
+                    for item in vlist:
+                        if not isinstance(item, dict):
+                            continue
+                        val = next(
+                            (
+                                item[k]
+                                for k in ("target", "translation", "text", "ja_plain", "ja", "jp_ruby")
+                                if isinstance(item.get(k), str) and item[k].strip()
+                            ),
+                            None,
+                        )
+                        if val is not None and _add(val, require_kana=True):
+                            return out
             elif kind in ("lesson", "lesson_card"):
                 for key in ("examples", "example", "textbook", "native", "colloquial", "real"):
                     for candidate in _extract_card_line_texts(data.get(key)):
