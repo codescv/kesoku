@@ -488,6 +488,7 @@ class AppChatbot(Chatbot):
             "mode.prefs.set": r.handle_mode_prefs_set,
             "mode.defaults.get": r.handle_mode_defaults_get,
             "mode.defaults.set": r.handle_mode_defaults_set,
+            "llm.defaults.set": r.handle_llm_defaults_set,
             "character.list": r.handle_character_list,
             "roster.update": r.handle_roster_update,
             "party.update": r.handle_party_update,
@@ -733,6 +734,20 @@ class AppChatbot(Chatbot):
             if pending_events:
                 metadata["client_events"] = pending_events
             eff_override = llm_override if llm_override is not None else prefs.get("llm_override")
+            if eff_override is None:
+                await self.requests.ensure_llm_defaults_loaded()
+                eff_mode_for_llm = (
+                    "chat"
+                    if cross_channel
+                    else (
+                        mode_hint
+                        or (pending_mode if isinstance(pending_mode, str) and pending_mode else None)
+                        or await asyncio.to_thread(self.policy.current_mode, session_id)
+                    )
+                )
+                eff_override = self.requests.mode_default_llms().get(str(eff_mode_for_llm or ""))
+                if eff_override is None:
+                    eff_override = self.requests.stored_default_llm_override()
             if eff_override:
                 metadata["llm_override"] = eff_override
             if prefs.get("mode_prefs"):
@@ -860,20 +875,7 @@ class AppChatbot(Chatbot):
             await self.requests.apply_mode_prefs(session_id, seed_prefs)
         if mode_id == "translator":
             await self._translator_launch_prompt(session_id)
-        override = mode.llm_override.model_dump(exclude_none=True) if mode.llm_override else None
         fields: dict[str, Any] = {"pending_mode": mode_id if mode_id != "chat" else None}
-        if override is not None:
-            fields["llm_override"] = override
-        elif mode_id == "chat":
-            stored = await asyncio.to_thread(self.sync_db.get_app_session_prefs, session_id) or {}
-            prev_mode = self.app_config.get_mode(str(stored.get("pending_mode") or ""))
-            prev_override = (
-                prev_mode.llm_override.model_dump(exclude_none=True)
-                if prev_mode and prev_mode.llm_override
-                else None
-            )
-            if prev_override and stored.get("llm_override") == prev_override:
-                fields["llm_override"] = None
         await asyncio.to_thread(self.sync_db.upsert_app_session_prefs, session_id, **fields)
 
     async def start_mode(
@@ -920,17 +922,12 @@ class AppChatbot(Chatbot):
             return None
         if current != mode_id:
             await self._notify_mode_exit(session_id, current)
-        override = (
-            llm_override
-            if llm_override is not None
-            else (mode.llm_override.model_dump(exclude_none=True) if mode.llm_override else None)
-        )
         stored = await asyncio.to_thread(self.sync_db.get_app_session_prefs, session_id) or {}
         fields: dict[str, Any] = {}
         if stored.get("pending_mode"):
             fields["pending_mode"] = None
-        if override:
-            fields["llm_override"] = override
+        if llm_override is not None:
+            fields["llm_override"] = llm_override
         if fields:
             await asyncio.to_thread(self.sync_db.upsert_app_session_prefs, session_id, **fields)
         launch_prompt = mode.launch_prompt
@@ -942,7 +939,7 @@ class AppChatbot(Chatbot):
             client_msg_id=f"mode-{mode_id}-{int(time.time() * 1000)}",
             text=launch_prompt,
             attachments=[],
-            llm_override=override,
+            llm_override=llm_override,
             mode_hint=mode_id,
         )
 
@@ -1002,9 +999,6 @@ class AppChatbot(Chatbot):
         fields: dict[str, Any] = {}
         if prefs.get("pending_mode"):
             fields["pending_mode"] = None
-        if mode is not None and mode.llm_override is not None:
-            if prefs.get("llm_override") == mode.llm_override.model_dump(exclude_none=True):
-                fields["llm_override"] = None
         if fields:
             await asyncio.to_thread(self.sync_db.upsert_app_session_prefs, session_id, **fields)
         return await self.ingest_app_message(

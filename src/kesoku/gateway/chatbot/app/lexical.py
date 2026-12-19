@@ -48,6 +48,7 @@ _RUBY_PAREN_RE = re.compile(r"([\u3400-\u9fff\uf900-\ufaff々ヶヵ〆〇]+)[(�
 _ANY_TAG_RE = re.compile(r"<\s*/?\s*[a-zA-Z][a-zA-Z0-9_-]*(?:\s[^>]*)?>")
 _EMPTY_PLACEHOLDER_RE = re.compile(r"^(?:-|—|–|なし|無し|无|無|null|none|n/a)$", re.IGNORECASE)
 _LOW_THINK_MODEL_RE = re.compile(r"(?:hydrogen|neon|carbon|argon|3\.8-flash)", re.IGNORECASE)
+_MINIMAL_THINK_MODEL_RE = re.compile(r"(?:helium)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:yaml|yml|json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _JSON_SLICE_RE = re.compile(r"(\[[\s\S]*\]|\{[\s\S]*\})")
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
@@ -98,8 +99,11 @@ def to_hiragana(text: Any) -> str:
 
 
 def lexical_thinking_config_for_model(model_name: str | None) -> dict[str, Any]:
-    """Return Gemini thinking settings (`thinking_budget=0` by default, else `thinking_level='low'`)."""
-    if _LOW_THINK_MODEL_RE.search(str(model_name or "")):
+    """Return Gemini thinking settings (`thinking_budget=0` by default, `minimal` for Helium, else `low`)."""
+    name = str(model_name or "")
+    if _MINIMAL_THINK_MODEL_RE.search(name):
+        return {"thinking_level": "minimal", "thinking_budget": None}
+    if _LOW_THINK_MODEL_RE.search(name):
         return {"thinking_level": "low", "thinking_budget": None}
     return {"thinking_level": None, "thinking_budget": 0}
 
