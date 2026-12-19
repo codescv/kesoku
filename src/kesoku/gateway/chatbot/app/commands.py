@@ -188,6 +188,137 @@ _FRONTMATTER_BLOCK_RE = re.compile(r"\A---\r?\n(?P<body>.*?)\r?\n---[ \t]*(?:\r?
 _VISIBILITY_LINE_RE = re.compile(r"^visibility\s*:.*$", re.MULTILINE)
 CROSS_CHANNEL_IGNORE_GLOBS = ["game-*"]
 _CLIENT_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+_CLIENT_THINKING_ORDER: tuple[str, ...] = ("minimal", "low", "medium", "high")
+
+# Built-in display/capability defaults for well-known model IDs; overridable via `AppConfig.model_metadata`.
+_KNOWN_MODEL_INFO: dict[str, dict[str, Any]] = {
+    "gemini-4-neon": {
+        "llm": "gemini",
+        "label": "Neon",
+        "short_label": "Neon",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": False,
+    },
+    "gemini-4-hydrogen": {
+        "llm": "gemini",
+        "label": "Hydrogen",
+        "short_label": "Hydrogen",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": False,
+    },
+    "gemini-helium": {
+        "llm": "gemini",
+        "label": "Helium",
+        "short_label": "Helium",
+        "thinking_levels": ["minimal", "low", "medium", "high"],
+        "supports_explicit_cache": False,
+    },
+    "gemini-3.5-flash-lite": {
+        "llm": "gemini",
+        "label": "Flash Lite",
+        "short_label": "Lite",
+        "thinking_levels": ["minimal", "low", "medium", "high"],
+        "supports_explicit_cache": True,
+    },
+    "gemini-3.1-flash-lite": {
+        "llm": "gemini",
+        "label": "Flash Lite 3.1",
+        "short_label": "Lite 3.1",
+        "thinking_levels": ["minimal", "low", "medium", "high"],
+        "supports_explicit_cache": True,
+    },
+    "gemini-4-carbon": {
+        "llm": "gemini",
+        "label": "Carbon",
+        "short_label": "Carbon",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": False,
+    },
+    "gemini-4-argon": {
+        "llm": "gemini",
+        "label": "Argon",
+        "short_label": "Argon",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": False,
+    },
+    "claude-sonnet-5-5": {
+        "llm": "claude",
+        "label": "Sonnet 5.5",
+        "short_label": "Sonnet",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": True,
+    },
+    "claude-opus-5-5": {
+        "llm": "claude",
+        "label": "Opus 5.5",
+        "short_label": "Opus",
+        "thinking_levels": ["low", "medium", "high"],
+        "supports_explicit_cache": True,
+    },
+}
+
+
+def _humanize_model_name(model_name: str) -> tuple[str, str]:
+    """Derive readable `(label, short_label)` for an unlisted model ID (e.g. `gemini-5-lithium` -> `Lithium`)."""
+    raw = model_name.strip()
+    m = re.match(r"^(?:gemini|claude)-(?:\d+(?:\.\d+)?-)?(.+)$", raw, re.IGNORECASE)
+    body = m.group(1) if m else raw
+    parts = [p for p in re.split(r"[-_]+", body) if p]
+    if not parts:
+        return raw, raw
+    # Combine trailing version digits like `sonnet-5-5` -> `Sonnet 5.5`.
+    if len(parts) >= 3 and parts[-1].isdigit() and parts[-2].isdigit():
+        ver = f"{parts[-2]}.{parts[-1]}"
+        words = [p.capitalize() for p in parts[:-2]]
+        label = f"{' '.join(words)} {ver}"
+        short = words[0] if words else label
+        return label, short
+    words = [p.capitalize() for p in parts]
+    label = " ".join(words)
+    short = words[-1] if len(words) > 1 and words[0].lower() == "flash" else words[0]
+    return label, short
+
+
+def describe_allowed_model(model_name: str, override: Any = None) -> dict[str, Any]:
+    """Build one wire `ModelCatalogEntry` dict for `engine_config.models`."""
+    known = _KNOWN_MODEL_INFO.get(model_name)
+    low_name = model_name.lower()
+    inferred_llm = "claude" if low_name.startswith("claude") else "gemini"
+    inferred_label, inferred_short = _humanize_model_name(model_name)
+    inferred_levels = (
+        ["minimal", "low", "medium", "high"]
+        if (inferred_llm == "gemini" and ("flash-lite" in low_name or "helium" in low_name))
+        else ["low", "medium", "high"]
+    )
+    inferred_cache = inferred_llm == "claude" or (
+        not low_name.startswith("gemini-4-") and "helium" not in low_name
+    )
+
+    entry: dict[str, Any] = {
+        "model_name": model_name[:80],
+        "llm": known["llm"] if known else inferred_llm,
+        "label": (known["label"] if known else inferred_label)[:80],
+        "short_label": (known["short_label"] if known else inferred_short)[:40],
+        "thinking_levels": list(known["thinking_levels"]) if known else inferred_levels,
+        "supports_explicit_cache": known["supports_explicit_cache"] if known else inferred_cache,
+    }
+    if override is not None:
+        ov = override.model_dump(exclude_none=True) if hasattr(override, "model_dump") else dict(override)
+        if ov.get("llm") in ("gemini", "claude"):
+            entry["llm"] = ov["llm"]
+        if isinstance(ov.get("label"), str) and ov["label"].strip():
+            entry["label"] = ov["label"].strip()[:80]
+            if not ov.get("short_label"):
+                entry["short_label"] = entry["label"][:40]
+        if isinstance(ov.get("short_label"), str) and ov["short_label"].strip():
+            entry["short_label"] = ov["short_label"].strip()[:40]
+        if isinstance(ov.get("thinking_levels"), list):
+            lvls = [lv for lv in _CLIENT_THINKING_ORDER if lv in ov["thinking_levels"]]
+            if lvls:
+                entry["thinking_levels"] = lvls
+        if isinstance(ov.get("supports_explicit_cache"), bool):
+            entry["supports_explicit_cache"] = ov["supports_explicit_cache"]
+    return entry
 
 
 def _encode_cursor(updated_at: float, session_id: str) -> str:
@@ -820,8 +951,56 @@ class RequestHandlers:
         merged = await self.apply_mode_prefs(session_id, prefs)
         return {"ok": True, "session_id": session_id, "prefs": merged}
 
+    def engine_config(self) -> dict[str, Any]:
+        """Return server-authoritative client config (models, roles, presets, modes, and limits)."""
+        app_cfg = self.app.app_config
+        meta_map = getattr(app_cfg, "model_metadata", None) or {}
+        seen_models: set[str] = set()
+        models: list[dict[str, Any]] = []
+        for raw_name in app_cfg.allowed_models:
+            name = (raw_name or "").strip()
+            if not name or name in seen_models:
+                continue
+            seen_models.add(name)
+            models.append(describe_allowed_model(name, meta_map.get(name)))
+
+        seen_voices: set[str] = set()
+        voice_presets: list[dict[str, str]] = []
+        for vp in getattr(app_cfg, "voice_presets", None) or []:
+            vid = (vp.id if hasattr(vp, "id") else vp.get("id", "")).strip()
+            lbl = (vp.label if hasattr(vp, "label") else vp.get("label", "")).strip()
+            if vid and lbl and vid not in seen_voices:
+                seen_voices.add(vid)
+                voice_presets.append({"id": vid[:64], "label": lbl[:80]})
+
+        modes: list[dict[str, Any]] = []
+        for m in app_cfg.modes:
+            modes.append(
+                {
+                    "id": m.id,
+                    "title": (m.title or m.id)[:80],
+                    "prefs_schema": dict(m.prefs_schema or {}),
+                }
+            )
+
+        seen_styles: set[str] = set()
+        avatar_presets: list[str] = []
+        for s in app_cfg.avatar_style_presets:
+            if isinstance(s, str) and MODE_ID_RE.fullmatch(s) and s not in seen_styles:
+                seen_styles.add(s)
+                avatar_presets.append(s)
+        default_role = ((app_cfg.default_role or "default").strip() or "default")[:32]
+        return {
+            "models": models,
+            "default_role": default_role,
+            "avatar_style_presets": avatar_presets,
+            "voice_presets": voice_presets,
+            "modes": modes,
+            "limits": dict(LIMITS),
+        }
+
     async def handle_mode_defaults_get(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`mode.defaults.get{mode_id?}` -> `{defaults, default_llm, mode_default_llms}`."""
+        """`mode.defaults.get{mode_id?}` -> `{defaults, default_llm, mode_default_llms, engine_config}`."""
         mode_id = optional_str(payload, "mode_id", max_len=40)
         if mode_id is not None:
             mode_id = mode_id.strip()
@@ -837,6 +1016,7 @@ class RequestHandlers:
             "defaults": defaults,
             "default_llm": self.default_llm_config(),
             "mode_default_llms": self.mode_default_llms(),
+            "engine_config": self.engine_config(),
         }
 
     async def handle_mode_defaults_set(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:

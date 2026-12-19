@@ -932,6 +932,34 @@ class AppModeConfig(BaseModel):
         return self
 
 
+class AppVoicePreset(BaseModel):
+    """One voice timbre preset exposed to app clients for persona voice binding."""
+
+    id: str = Field(..., min_length=1, max_length=64, description="Voice identifier passed to TTS scripts")
+    label: str = Field(..., min_length=1, max_length=80, description="Human-readable label shown in client pickers")
+
+
+class AppModelMetadata(BaseModel):
+    """Optional display/capability metadata override for an entry in `AppConfig.allowed_models`."""
+
+    llm: Literal["gemini", "claude"] | None = Field(default=None, description="Provider override")
+    label: str | None = Field(default=None, max_length=80, description="Full display label shown in model sheet")
+    short_label: str | None = Field(default=None, max_length=40, description="Compact capsule label")
+    thinking_levels: list[Literal["minimal", "low", "medium", "high"]] | None = Field(
+        default=None, description="Supported thinking levels rendered as selectable cells"
+    )
+    supports_explicit_cache: bool | None = Field(default=None, description="Whether explicit caching is supported")
+
+
+DEFAULT_APP_VOICE_PRESETS: tuple[tuple[str, str], ...] = (
+    ("cherry", "甜美少女 Cherry"),
+    ("serena", "温柔知性 Serena"),
+    ("chelsie", "元气二次元 Chelsie"),
+    ("ethan", "阳光少年 Ethan"),
+    ("dylan", "沉稳青年 Dylan"),
+)
+
+
 class AppConfig(BaseModel):
     """App channel adapter settings (outbound connection to a relay; see `kesoku app`)."""
 
@@ -948,9 +976,17 @@ class AppConfig(BaseModel):
     allowed_models: list[str] = Field(
         default_factory=list, description="Model names accepted in message llm_override (empty = no overrides)"
     )
+    model_metadata: dict[str, AppModelMetadata] = Field(
+        default_factory=dict,
+        description="Optional display/capability overrides keyed by model_name for `allowed_models`",
+    )
     avatar_style_presets: list[str] = Field(
         default_factory=lambda: ["anime_clean", "cyber_flat", "watercolor", "pixel"],
         description="Enabled avatar restyle presets",
+    )
+    voice_presets: list[AppVoicePreset] = Field(
+        default_factory=lambda: [AppVoicePreset(id=vid, label=lbl) for vid, lbl in DEFAULT_APP_VOICE_PRESETS],
+        description="Voice timbres offered to app clients in persona settings",
     )
     avatar_generator_command: list[str] = Field(
         default_factory=list,
