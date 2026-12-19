@@ -4957,3 +4957,61 @@ async def test_media_failed_and_unannounced_pending_payloads_carry_ref(env) -> N
     failed = [e["payload"] for e in link.of_type("media.failed") if e.get("session_id") == sid]
     assert [f.get("ref") for f in failed[1:]] == ["cg.png", "other.png"]
     assert failed[1]["placeholder_id"] == "ph_pre"
+
+
+async def test_mode_defaults_get_includes_server_engine_config(env) -> None:
+    """`mode.defaults.get` returns server-driven `engine_config` (models, roles, presets, modes, limits)."""
+    from kesoku.config import AppModelMetadata, AppVoicePreset
+
+    bot = env["bot"]
+    bot.app_config.allowed_models = [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "gemini-helium",  # duplicate skipped
+        "claude-sonnet-5-5",
+        "gemini-5-lithium",
+    ]
+    bot.app_config.model_metadata = {
+        "gemini-5-lithium": AppModelMetadata(
+            label="Lithium Preview",
+            short_label="Lithium",
+            thinking_levels=["minimal", "low", "high"],
+            supports_explicit_cache=False,
+        )
+    }
+    bot.app_config.default_role = "guide_role"
+    bot.app_config.avatar_style_presets = ["anime_clean", "oil_painting"]
+    bot.app_config.voice_presets = [AppVoicePreset(id="guide_v2", label="Guide v2")]
+
+    reply = await rpc(env, "mode.defaults.get", {})
+    assert reply["type"] == "mode.defaults.get.result"
+    ec = reply["payload"]["engine_config"]
+
+    # 1. Models in configured order, deduplicated, with per-model thinking_levels & metadata overrides.
+    models = ec["models"]
+    assert [m["model_name"] for m in models] == [
+        "gemini-4-hydrogen",
+        "gemini-helium",
+        "claude-sonnet-5-5",
+        "gemini-5-lithium",
+    ]
+    by_name = {m["model_name"]: m for m in models}
+    assert by_name["gemini-4-hydrogen"]["thinking_levels"] == ["low", "medium", "high"]
+    assert by_name["gemini-4-hydrogen"]["supports_explicit_cache"] is False
+    assert by_name["gemini-helium"]["thinking_levels"] == ["minimal", "low", "medium", "high"]
+    assert by_name["gemini-helium"]["label"] == "Helium"
+    assert by_name["claude-sonnet-5-5"]["llm"] == "claude"
+    assert by_name["claude-sonnet-5-5"]["short_label"] == "Sonnet"
+    assert by_name["claude-sonnet-5-5"]["thinking_levels"] == ["low", "medium", "high"]
+    assert by_name["gemini-5-lithium"]["label"] == "Lithium Preview"
+    assert by_name["gemini-5-lithium"]["short_label"] == "Lithium"
+    assert by_name["gemini-5-lithium"]["thinking_levels"] == ["minimal", "low", "high"]
+
+    # 2–6. Default role, avatar styles, voice presets, modes, and protocol limits.
+    assert ec["default_role"] == "guide_role"
+    assert ec["avatar_style_presets"] == ["anime_clean", "oil_painting"]
+    assert ec["voice_presets"] == [{"id": "guide_v2", "label": "Guide v2"}]
+    assert any(m["id"] == "chat" for m in ec["modes"])
+    assert ec["limits"]["RULE_TEXT_MAX_BYTES"] == LIMITS["RULE_TEXT_MAX_BYTES"]
+    assert ec["limits"]["PROPOSAL_TEXT_MAX"] == LIMITS["PROPOSAL_TEXT_MAX"]
+
