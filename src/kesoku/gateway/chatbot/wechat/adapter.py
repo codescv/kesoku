@@ -13,7 +13,9 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import ssl
+import subprocess
 import tempfile
 import textwrap
 import time
@@ -80,6 +82,8 @@ TYPING_MAX_DURATION_SECONDS = 600.0
 TYPING_MAX_CONSECUTIVE_ERRORS = 3
 ATTACHMENT_DOWNLOAD_CONCURRENCY = 6
 WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES = 5 * 1024 * 1024
+WECHAT_VIDEO_COMPRESS_THRESHOLD_BYTES = 5 * 1024 * 1024
+WECHAT_VIDEO_COMPRESS_TIMEOUT_SECONDS = 60.0
 MAX_BUFFERED_ATTACHMENTS = 20
 PENDING_BATCH_MAX_AGE_SECONDS = 24 * 3600  # Restart replay cutoff (CDN tickets stale past 24h)
 MIN_ATTACHMENT_MAX_HOLD_SECONDS = 45.0
@@ -105,6 +109,81 @@ _DEFAULT_WECHAT_TOOL_LABEL = "🛠️ 正在调用工具…"
 def _format_wechat_tool_status(tool_name: str) -> str:
     """Format a concise, user-friendly Chinese status line for a WeChat tool call."""
     return _WECHAT_TOOL_LABELS.get(tool_name, _DEFAULT_WECHAT_TOOL_LABEL)
+
+
+def _compress_video(path: str) -> bytes | None:
+    """Transcode an outbound video into a smaller faststart H.264/AAC MP4 for WeChat CDN reliability.
+
+    Returns the compressed bytes only when `ffmpeg` succeeds and shrinks the file; otherwise returns `None`
+    so the caller safely falls back to the original payload.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        logger.warning("WeChat: ffmpeg not found; skipping video compression for %s", Path(path).name)
+        return None
+    try:
+        orig_size = os.path.getsize(path)
+    except OSError as exc:
+        logger.warning("WeChat: failed to stat video %s before compression: %s", Path(path).name, exc)
+        return None
+
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as tmp_fh:
+            tmp_path = tmp_fh.name
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                path,
+                "-c:v",
+                "libx264",
+                "-crf",
+                "26",
+                "-preset",
+                "fast",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                tmp_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=WECHAT_VIDEO_COMPRESS_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or b"").decode("utf-8", errors="replace").strip().splitlines()[-1:]
+            logger.warning(
+                "WeChat: ffmpeg failed for %s (rc=%d): %s",
+                Path(path).name,
+                res.returncode,
+                err_tail[0] if err_tail else "unknown error",
+            )
+            return None
+        compressed = Path(tmp_path).read_bytes()
+        if not compressed or len(compressed) >= orig_size:
+            logger.info(
+                "WeChat: ffmpeg output for %s (%d bytes) did not shrink original (%d bytes); keeping original",
+                Path(path).name,
+                len(compressed),
+                orig_size,
+            )
+            return None
+        return compressed
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("WeChat: video compression error for %s: %s", Path(path).name, exc)
+        return None
+    finally:
+        if tmp_path:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
 
 
 @dataclass
@@ -1899,11 +1978,13 @@ You are interacting with the user via WeChat (Weixin).
 
         retry_delays = (2, 5, 10)
         max_attempts = len(retry_delays) + 1  # 1 original attempt + 3 retries
-        is_image = (mimetypes.guess_type(file_path)[0] or "").startswith("image/")
+        guessed_mime = mimetypes.guess_type(file_path)[0] or ""
+        is_image = guessed_mime.startswith("image/")
+        is_video = guessed_mime.startswith("video/")
         attempt = 0
         while attempt < max_attempts:
             attempt += 1
-            force_compress = is_image and attempt >= 3
+            force_compress = (is_image and attempt >= 3) or (is_video and attempt >= 2)
             if attempt > 1:
                 if force_compress:
                     logger.info(
@@ -2053,6 +2134,23 @@ You are interacting with the user via WeChat (Weixin).
             )
             mime = "image/jpeg"
             logger.info("WeChat: Compressed image size: %d bytes", len(plaintext))
+        # Compress outbound videos when > 5 MiB or when forced on CDN retry attempts (attempt >= 2).
+        elif mime.startswith("video/") and (force_compress or len(plaintext) > WECHAT_VIDEO_COMPRESS_THRESHOLD_BYTES):
+            logger.info(
+                "WeChat: Outbound video %s (%d bytes, %s), compressing with ffmpeg...",
+                Path(path).name,
+                len(plaintext),
+                "recompressed" if force_compress else "large",
+            )
+            compressed_video = await asyncio.to_thread(_compress_video, path)
+            if compressed_video is not None and len(compressed_video) < len(plaintext):
+                logger.info(
+                    "WeChat: Compressed video %s: %d -> %d bytes",
+                    Path(path).name,
+                    len(plaintext),
+                    len(compressed_video),
+                )
+                plaintext = compressed_video
 
         # Determine media type
         if mime.startswith("image/"):

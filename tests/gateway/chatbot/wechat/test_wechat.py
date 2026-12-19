@@ -1,8 +1,10 @@
 """Unit tests for Kesoku WeChat chatbot adapter."""
 
+import hashlib
 import json
 import os
 import tempfile
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1076,6 +1078,120 @@ async def test_wechat_send_file_compress_threshold_5mb(
             await bot._send_file("user_alice", str(huge_img), "tok", force_compress=False)
             mock_comp.assert_called_once_with(huge_bytes, max_size=WECHAT_IMAGE_COMPRESS_THRESHOLD_BYTES)
             assert bot.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == b"compressed"
+
+
+@pytest.mark.asyncio
+@patch("aiohttp.ClientSession")
+async def test_wechat_send_file_video_compression_and_retry(
+    mock_session_cls: MagicMock,
+    mock_config: KesokuConfig,
+    mock_gateway: MagicMock,
+    tmp_path,
+) -> None:
+    """Video retries force ffmpeg compression from attempt 2; >5 MiB compresses proactively with safe fallback."""
+    from kesoku.gateway.chatbot.wechat.adapter import (
+        WECHAT_VIDEO_COMPRESS_THRESHOLD_BYTES,
+        _compress_video,
+    )
+
+    mock_session_cls.return_value = MagicMock()
+    assert WECHAT_VIDEO_COMPRESS_THRESHOLD_BYTES == 5 * 1024 * 1024
+
+    mid_vid = tmp_path / "clip.mp4"
+    mid_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"\x01" * (3 * 1024 * 1024))
+    mid_vid.write_bytes(mid_bytes)
+
+    huge_vid = tmp_path / "huge.mp4"
+    huge_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"\x02" * (WECHAT_VIDEO_COMPRESS_THRESHOLD_BYTES + 256))
+    huge_vid.write_bytes(huge_bytes)
+
+    outbound_msg = Message(
+        id="m_vid",
+        session_id="s_vid",
+        chatbot_id="wechat_test",
+        channel_id="user_alice",
+        sender="Kesoku",
+        role=MessageRole.ASSISTANT,
+        type=MessageType.TEXT,
+        content="clip.mp4",
+    )
+
+    with patch("kesoku.gateway.chatbot.wechat.adapter.get_config", return_value=mock_config):
+        bot = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+
+        # 1. `send_file_segment` forces video compression starting on attempt 2 (attempts 2..4).
+        seen_kwargs: list[dict] = []
+
+        async def _always_500(**kwargs):
+            seen_kwargs.append(dict(kwargs))
+            raise RuntimeError("CDN upload failed HTTP 500")
+
+        bot._send_file = AsyncMock(side_effect=_always_500)
+        with patch("asyncio.sleep", new=AsyncMock()):
+            with pytest.raises(RuntimeError, match="HTTP 500"):
+                await bot.send_file_segment("user_alice", str(mid_vid), outbound_msg)
+        assert [bool(k.get("force_compress")) for k in seen_kwargs] == [False, True, True, True]
+
+        # 2. `_send_file` leaves <=5 MiB video untouched on attempt 1, compresses on force_compress=True or >5 MiB.
+        bot_real = WechatChatbot(chatbot_id="wechat_test", gateway=mock_gateway)
+        bot_real.media_manager = MagicMock()
+        bot_real.media_manager.encrypt_and_upload = AsyncMock(return_value="enc_vid")
+        bot_real.send_client = MagicMock()
+        bot_real.send_client.send_raw_message = AsyncMock(return_value="sent_vid")
+
+        shrunk = b"\x00\x00\x00\x18ftypmp42small"
+        with patch("kesoku.gateway.chatbot.wechat.adapter._compress_video", return_value=shrunk) as mock_vcomp:
+            await bot_real._send_file("user_alice", str(mid_vid), "tok", force_compress=False)
+            mock_vcomp.assert_not_called()
+            assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == mid_bytes
+
+            await bot_real._send_file("user_alice", str(mid_vid), "tok", force_compress=True)
+            mock_vcomp.assert_called_once_with(str(mid_vid))
+            assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == shrunk
+            sent_payload = bot_real.send_client.send_raw_message.await_args.args[0]["item_list"][0]["video_item"]
+            assert sent_payload["video_md5"] == hashlib.md5(shrunk).hexdigest()
+
+            mock_vcomp.reset_mock()
+            await bot_real._send_file("user_alice", str(huge_vid), "tok", force_compress=False)
+            mock_vcomp.assert_called_once_with(str(huge_vid))
+            assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == shrunk
+
+        # 3. Safe fallback to original bytes when `_compress_video` returns None (e.g. ffmpeg unavailable/failed).
+        with patch("kesoku.gateway.chatbot.wechat.adapter._compress_video", return_value=None) as mock_none:
+            await bot_real._send_file("user_alice", str(mid_vid), "tok", force_compress=True)
+            mock_none.assert_called_once_with(str(mid_vid))
+            assert bot_real.media_manager.encrypt_and_upload.await_args.kwargs["plaintext"] == mid_bytes
+
+    # 4. `_compress_video` helper handles missing ffmpeg, successful shrink, and non-zero rc cleanly.
+    small_src = tmp_path / "src.mp4"
+    small_src.write_bytes(b"X" * 200)
+    with patch("kesoku.gateway.chatbot.wechat.adapter.shutil.which", return_value=None):
+        assert _compress_video(str(small_src)) is None
+
+    def _fake_ffmpeg_ok(cmd: list[str], **_kwargs: object) -> MagicMock:
+        Path(cmd[-1]).write_bytes(b"Y" * 50)
+        return MagicMock(returncode=0, stderr=b"")
+
+    with (
+        patch("kesoku.gateway.chatbot.wechat.adapter.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("kesoku.gateway.chatbot.wechat.adapter.subprocess.run", side_effect=_fake_ffmpeg_ok) as mock_run,
+    ):
+        out = _compress_video(str(small_src))
+        assert out == b"Y" * 50
+        cmd_used = mock_run.call_args.args[0]
+        assert "-movflags" in cmd_used and "+faststart" in cmd_used
+        assert not Path(cmd_used[-1]).exists()
+
+    def _fake_ffmpeg_fail(cmd: list[str], **_kwargs: object) -> MagicMock:
+        Path(cmd[-1]).write_bytes(b"partial")
+        return MagicMock(returncode=1, stderr=b"invalid input")
+
+    with (
+        patch("kesoku.gateway.chatbot.wechat.adapter.shutil.which", return_value="/usr/bin/ffmpeg"),
+        patch("kesoku.gateway.chatbot.wechat.adapter.subprocess.run", side_effect=_fake_ffmpeg_fail) as mock_run_fail,
+    ):
+        assert _compress_video(str(small_src)) is None
+        assert not Path(mock_run_fail.call_args.args[0][-1]).exists()
 
 
 # ---------------------------------------------------------------------------------------------------------------
