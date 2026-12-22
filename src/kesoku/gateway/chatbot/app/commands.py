@@ -133,6 +133,7 @@ ROSTER_MD_MAX_LINES = 40
 ROSTER_MD_MAX_CHARS = 5500
 ROSTER_MD_PROMPT_CELL_CHARS = 200
 ROSTER_MD_BASE_CELL_CHARS = 80
+ROSTER_GM_TIMEOUT_SECONDS = 15.0
 PARTY_KEY_MAX_CHARS = 120
 PARTY_JSON_MAX_BYTES = 512 * 1024
 PARTY_GM_TIMEOUT_SECONDS = 15.0
@@ -1870,8 +1871,9 @@ class RequestHandlers:
         staging = os.path.join(self.app.sessions_dir, session.workspace_name)
         if not realpath_within(self.app.sessions_dir, staging):
             raise ProtocolError("BAD_REQUEST", "invalid session staging path")
+        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
 
-        def _update() -> dict[str, Any]:
+        def _update() -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
             game_dir = os.path.join(staging, "game")
             roster_path = os.path.join(game_dir, "roster.json")
             lock_path = os.path.join(game_dir, ".gm.lock")
@@ -1979,10 +1981,32 @@ class RequestHandlers:
                     raise ProtocolError("BAD_REQUEST", "invalid context directory")
                 if os.path.islink(roster_md_path) or not realpath_within(staging, roster_md_path):
                     raise ProtocolError("BAD_REQUEST", "invalid roster context path")
-                atomic_write_text(roster_md_path, _render_roster_markdown(members))
-                return dict(card)
 
-        updated_card = await asyncio.to_thread(_update)
+                has_gm_script = (
+                    not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+                )
+                awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
+                if not has_gm_script:
+                    atomic_write_text(roster_md_path, _render_roster_markdown(members))
+                return dict(card), dict(members), has_gm_script, awd_dir
+
+        updated_card, members_snapshot, has_gm, awd_cwd = await asyncio.to_thread(_update)
+        if has_gm:
+            rendered_ok, rc, err_msg = await _run_roster_gm_render(self.app.awd, awd_cwd, gm_py, staging)
+            if not rendered_ok:
+                if rc == 2:
+                    logger.info(
+                        "roster.update: gm.py roster render exited 2 (%s); falling back to in-process renderer",
+                        err_msg or "unknown subcommand",
+                    )
+                else:
+                    logger.warning(
+                        "roster.update: gm.py roster render failed (rc=%s, err=%s); "
+                        "falling back to in-process renderer",
+                        rc,
+                        err_msg,
+                    )
+                await asyncio.to_thread(_write_roster_markdown_fallback, staging, members_snapshot)
         await self.app.state_watcher.scan(session_id)
         return {"session_id": session_id, "key": key, "member": updated_card}
 
@@ -3570,6 +3594,79 @@ async def _exec_gm_subprocess(
             err_lines = (stderr or b"").decode("utf-8", errors="replace").strip().splitlines()
             err_msg = " ".join(err_lines[-3:]).strip() or f"{label} failed (exit {proc.returncode})"
     return int(proc.returncode or 0), parsed, err_msg
+
+
+def _write_roster_markdown_fallback(staging: str, fallback_members: dict[str, Any]) -> None:
+    """Write `context/60-roster.md` via `_render_roster_markdown` under `.gm.lock` after a gm.py fallback."""
+    game_dir = os.path.join(staging, "game")
+    roster_path = os.path.join(game_dir, "roster.json")
+    lock_path = os.path.join(game_dir, ".gm.lock")
+    ctx_dir = os.path.join(staging, "context")
+    roster_md_path = os.path.join(ctx_dir, "60-roster.md")
+    if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
+        raise ProtocolError("BAD_REQUEST", "invalid lock path")
+    with _with_gm_lock(lock_path):
+        members = fallback_members
+        if (
+            not os.path.islink(roster_path)
+            and realpath_within(staging, roster_path)
+            and os.path.isfile(roster_path)
+        ):
+            try:
+                if os.path.getsize(roster_path) <= ROSTER_JSON_MAX_BYTES:
+                    with open(roster_path, encoding="utf-8") as f:
+                        latest = json.load(f)
+                    if isinstance(latest, dict) and isinstance(latest.get("members"), dict):
+                        members = latest["members"]
+            except (OSError, ValueError):
+                pass
+        os.makedirs(ctx_dir, exist_ok=True)
+        if os.path.islink(ctx_dir) or not realpath_within(staging, ctx_dir):
+            raise ProtocolError("BAD_REQUEST", "invalid context directory")
+        if os.path.islink(roster_md_path) or not realpath_within(staging, roster_md_path):
+            raise ProtocolError("BAD_REQUEST", "invalid roster context path")
+        atomic_write_text(roster_md_path, _render_roster_markdown(members))
+
+
+async def _run_roster_gm_render(
+    awd: str,
+    awd_cwd: str | None,
+    gm_py: str,
+    staging: str,
+) -> tuple[bool, int | None, str]:
+    """Delegate `roster.update` context refresh to `<awd>/skills/gm/gm.py roster render`.
+
+    Returns `(ok, returncode, err_msg)` without raising on subprocess failures or timeouts so the caller
+    can log and fall back to `_render_roster_markdown` cleanly.
+    """
+    argv: list[str] = [
+        sys.executable,
+        gm_py,
+        "--staging-dir",
+        staging,
+        "--games-dir",
+        os.path.join(awd, "games"),
+        "roster",
+        "render",
+    ]
+    env = os.environ.copy()
+    env["GM_DIRECTOR"] = "0"
+    env.pop("USER_TURN", None)
+    try:
+        rc, parsed, err_msg = await _exec_gm_subprocess(
+            argv,
+            awd_cwd=awd_cwd,
+            env=env,
+            timeout_secs=ROSTER_GM_TIMEOUT_SECONDS,
+            label="roster render",
+        )
+    except (ProtocolError, OSError) as exc:
+        return False, None, str(exc)
+    if rc != 0:
+        return False, rc, err_msg
+    if parsed is not None and parsed.get("ok") is False:
+        return False, rc, str(parsed.get("error") or "roster render returned ok=false")
+    return True, rc, ""
 
 
 async def _run_party_gm_command(

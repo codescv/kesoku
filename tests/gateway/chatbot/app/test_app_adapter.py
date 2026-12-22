@@ -3093,6 +3093,170 @@ async def test_character_list_and_roster_update(env) -> None:
     assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "NOT_FOUND"
 
 
+async def test_roster_update_gm_render_delegation_and_fallbacks(env, monkeypatch) -> None:
+    """`roster.update` delegates context refresh to `gm.py roster render` and falls back cleanly on absence/errors."""
+    from kesoku.gateway.chatbot.app import commands as app_commands
+
+    tmp = env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    roster_path = staging / "game" / "roster.json"
+
+    def write_roster(prompt: str = "initial look", ref: str = "OldRef") -> None:
+        roster_path.write_text(
+            json.dumps(
+                {
+                    "members": {
+                        "Lead": {
+                            "name": "Lead",
+                            "ref": ref,
+                            "prompt": prompt,
+                            "base_appearance": {"prompt": prompt, "ref": ref},
+                        },
+                        "HiddenNpc": {
+                            "name": "HiddenNpc",
+                            "ref": "",
+                            "prompt": "stale npc",
+                            "base_appearance": {"prompt": "stale npc", "ref": ""},
+                        },
+                    }
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+    # 1. Absent skills/gm/gm.py -> falls back to in-process `_render_roster_markdown`.
+    write_roster()
+    res_absent = await rpc(env, "roster.update", {"session_id": sid, "key": "Lead", "prompt": "fallback look"})
+    assert res_absent["type"] == "roster.update.result"
+    md_absent = (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    assert "| Lead |" in md_absent and "fallback look" in md_absent and "| HiddenNpc |" in md_absent
+
+    # 2. Symlinked gm.py escaping awd is NOT executed; falls back cleanly to `_render_roster_markdown`.
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    outside_gm = tmp / "outside_roster_gm.py"
+    outside_gm.write_text("raise RuntimeError('must not execute outside symlink')\n", encoding="utf-8")
+    gm_py = gm_dir / "gm.py"
+    os.symlink(outside_gm, gm_py)
+    res_sym = await rpc(env, "roster.update", {"session_id": sid, "key": "Lead", "prompt": "symlink fallback"})
+    assert res_sym["type"] == "roster.update.result"
+    assert "symlink fallback" in (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    gm_py.unlink()
+
+    # 3. Delegation: valid gm.py supporting `roster render` is invoked after releasing `.gm.lock`
+    #    with `GM_DIRECTOR=0`, no `USER_TURN`, and its rendered `60-roster.md` + `20-scene.md` are kept.
+    record_file = tmp / "roster_gm_calls.jsonl"
+    gm_py.write_text(
+        f"""
+import fcntl, json, os, sys
+from pathlib import Path
+
+rec_path = Path({json.dumps(str(record_file))})
+args = sys.argv[1:]
+idx = args.index("--staging-dir")
+staging_dir = Path(args[idx + 1])
+lock_path = staging_dir / "game" / ".gm.lock"
+lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    lock_free = True
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+except BlockingIOError:
+    lock_free = False
+finally:
+    os.close(lock_fd)
+
+data = json.loads((staging_dir / "game" / "roster.json").read_text(encoding="utf-8"))
+lead = data["members"]["Lead"]
+with rec_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "argv": args,
+        "gm_director": os.environ.get("GM_DIRECTOR"),
+        "has_user_turn": "USER_TURN" in os.environ,
+        "lock_free": lock_free,
+        "lead_ref": lead.get("ref"),
+        "lead_prompt": lead.get("prompt"),
+    }}) + "\\n")
+
+ctx = staging_dir / "context"
+ctx.mkdir(parents=True, exist_ok=True)
+(ctx / "60-roster.md").write_text(
+    "---\\nmemory_policy: real_facts_only\\n---\\n# GM-RENDERED\\n"
+    f"| Lead | {{lead['ref']}} | 基础形态 | {{lead['prompt']}} | （同左） |\\n"
+    "（另有 1 人未列出：HiddenNpc；再出场前先 `roster show`）\\n",
+    encoding="utf-8",
+)
+(ctx / "20-scene.md").write_text(
+    f"---\\nmemory_policy: real_facts_only\\n---\\n# Scene\\n- Lead ({{lead['ref']}})\\n",
+    encoding="utf-8",
+)
+print(json.dumps({{"ok": True, "rendered": ["60-roster.md", "20-scene.md"]}}))
+""",
+        encoding="utf-8",
+    )
+
+    write_roster()
+    os.environ["USER_TURN"] = "99"
+    try:
+        res_del = await rpc(
+            env,
+            "roster.update",
+            {"session_id": sid, "key": "Lead", "ref": "NewRef", "prompt": "delegated look"},
+        )
+    finally:
+        os.environ.pop("USER_TURN", None)
+    assert res_del["type"] == "roster.update.result"
+    assert res_del["payload"]["member"]["ref"] == "NewRef"
+
+    calls = [json.loads(line) for line in record_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(calls) == 1
+    assert calls[0]["argv"] == ["--staging-dir", str(staging), "--games-dir", str(tmp / "games"), "roster", "render"]
+    assert calls[0]["gm_director"] == "0"
+    assert calls[0]["has_user_turn"] is False
+    assert calls[0]["lock_free"] is True
+    assert calls[0]["lead_ref"] == "NewRef"
+    assert calls[0]["lead_prompt"] == "delegated look"
+
+    md_del = (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    assert "# GM-RENDERED" in md_del
+    assert "| HiddenNpc |" not in md_del
+    assert "roster show" in md_del
+    scene_del = (staging / "context" / "20-scene.md").read_text(encoding="utf-8")
+    assert "Lead (NewRef)" in scene_del
+    syncs = [e for e in env["link"].of_type("state.sync") if e["session_id"] == sid]
+    assert syncs and "context/20-scene.md" in syncs[-1]["payload"]["files"]
+
+    # 4. Older band gm.py exiting 2 (unknown `render` subcommand) -> falls back cleanly to `_render_roster_markdown`.
+    gm_py.write_text(
+        'import json, sys\nprint(json.dumps({"ok": False, "error": "invalid choice: \'render\'"}))\nsys.exit(2)\n',
+        encoding="utf-8",
+    )
+    (staging / "context" / "60-roster.md").unlink()
+    res_rc2 = await rpc(env, "roster.update", {"session_id": sid, "key": "Lead", "prompt": "rc2 fallback"})
+    assert res_rc2["type"] == "roster.update.result"
+    md_rc2 = (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    assert "| Lead |" in md_rc2 and "rc2 fallback" in md_rc2 and "| HiddenNpc |" in md_rc2
+
+    # 5. Unexpected subprocess failure (exit 1) -> logs warning and still writes `60-roster.md` via fallback.
+    gm_py.write_text('import sys\nsys.stderr.write("boom\\n")\nsys.exit(1)\n', encoding="utf-8")
+    (staging / "context" / "60-roster.md").unlink()
+    warn_msgs: list[str] = []
+    monkeypatch.setattr(
+        app_commands.logger,
+        "warning",
+        lambda msg, *a, **_kw: warn_msgs.append(msg % a if a else str(msg)),
+    )
+    res_rc1 = await rpc(env, "roster.update", {"session_id": sid, "key": "Lead", "prompt": "rc1 fallback"})
+    assert res_rc1["type"] == "roster.update.result"
+    md_rc1 = (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    assert "| Lead |" in md_rc1 and "rc1 fallback" in md_rc1
+    assert any("roster render failed" in m and "rc=1" in m and "boom" in m for m in warn_msgs)
+
+
 async def test_party_update_fallback_and_gm_delegation(env) -> None:
     import fcntl
     import sys
