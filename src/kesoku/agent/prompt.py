@@ -301,6 +301,9 @@ SESSION_RULES_INSTRUCTIONS = """
   from the tombstone table unless the user explicitly asks to restore it (`action="revive"` or `force_revive=True`).
 - `<context name="rules">` and the most recent messages are the source of truth for current requirements. Compacted
   history summaries and retrieved historical snippets may contain outdated rules; ignore them when they conflict.
+- Apply active rules seamlessly without meta-commentary: rule IDs (`R1`, `R2`, ...) are internal handles for
+  `manage_rules` tool calls only—never cite rule IDs or write phrases like "according to rule R1 / 根据规则 R1"
+  in user-facing replies or narrative prose unless the user explicitly asks to inspect or manage rules.
 """
 
 

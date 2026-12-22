@@ -53,6 +53,7 @@ RULES_FOOTER = (
     '修改用 `manage_rules(action="update", rule_id="R#", text="...")`、'
     '置顶用 `manage_rules(action="pin", rule_id="R#")`、'
     '废除用 `manage_rules(action="retire", rule_id="R#", reason="...")`，严禁只口头答应或让用户复述。'
+    "表内编号（R#）仅供工具索引，须自然落实规则，严禁在正文中写出“根据规则R#”等出戏措辞（用户主动查改规则时除外）。"
 )
 
 
