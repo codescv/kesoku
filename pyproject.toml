@@ -1,6 +1,6 @@
 [project]
 name = "kesoku"
-version = "0.3.50"
+version = "0.3.51"
 description = "Kesoku - A readable AI Agent implementation"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -35,4 +35,4 @@
 | R110 | trpg | retired rule 10 | reason 10 |
 | R111 | global | retired rule 11 | reason 11 |
 | R112 | trpg | retired rule 12 | reason 12 |
-- 💡 当用户在本会话提出持续生效的规则、偏好、格式约束或禁令时，须当回合调用 `manage_rules(action="add", text="...")`（默认 `scope="global"`；仅在激活模式/游戏时可传上下文中显示的活跃实例或模式 `scope`）落档并持续遵守；修改用 `manage_rules(action="update", rule_id="R#", text="...")`、置顶用 `manage_rules(action="pin", rule_id="R#")`、废除用 `manage_rules(action="retire", rule_id="R#", reason="...")`，严禁只口头答应或让用户复述。
+- 💡 当用户在本会话提出持续生效的规则、偏好、格式约束或禁令时，须当回合调用 `manage_rules(action="add", text="...")`（默认 `scope="global"`；仅在激活模式/游戏时可传上下文中显示的活跃实例或模式 `scope`）落档并持续遵守；修改用 `manage_rules(action="update", rule_id="R#", text="...")`、置顶用 `manage_rules(action="pin", rule_id="R#")`、废除用 `manage_rules(action="retire", rule_id="R#", reason="...")`，严禁只口头答应或让用户复述。表内编号（R#）仅供工具索引，须自然落实规则，严禁在正文中写出“根据规则R#”等出戏措辞（用户主动查改规则时除外）。
