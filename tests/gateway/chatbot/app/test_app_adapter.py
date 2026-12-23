@@ -195,6 +195,7 @@ def test_protocol_envelope_and_binary_frames() -> None:
     assert reply_type_for("mode.defaults.set") == "mode.defaults.set.result"
     assert reply_type_for("character.list") == "character.list.result"
     assert reply_type_for("roster.update") == "roster.update.result"
+    assert reply_type_for("roster.delete") == "roster.delete.result"
     assert reply_type_for("party.update") == "party.update.result"
     assert reply_type_for("rules.update") == "rules.update.result"
     assert LIMITS["MODE_PREFS_MAX_BYTES"] == 4096
@@ -3091,6 +3092,185 @@ async def test_character_list_and_roster_update(env) -> None:
     os.symlink(outside_roster, roster_path)
     sym_err = await rpc(env, "roster.update", {"session_id": sid, "key": "Char00", "ref": "x"})
     assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "NOT_FOUND"
+
+
+async def test_roster_delete_and_gm_render_delegation(env) -> None:
+    """`roster.delete` validates input/channel/jail, locks .gm.lock, delegates render, and notifies next turn."""
+    import fcntl
+    import threading
+
+    tmp = env["tmp"]
+    sid = await create_session(env)
+    staging = tmp / "sessions" / sid
+    (staging / "game").mkdir(parents=True, exist_ok=True)
+    roster_path = staging / "game" / "roster.json"
+
+    # 1. Missing roster.json -> NOT_FOUND.
+    missing_file = await rpc(env, "roster.delete", {"session_id": sid, "key": "Lead"})
+    assert missing_file["type"] == "error" and missing_file["payload"]["code"] == "NOT_FOUND"
+
+    # 2. Validation errors.
+    for bad_payload in (
+        {"session_id": sid},
+        {"session_id": sid, "key": ""},
+        {"session_id": sid, "key": "   "},
+        {"session_id": sid, "key": "k" * 121},
+        {"session_id": sid, "key": "bad\x00key"},
+    ):
+        err = await rpc(env, "roster.delete", bad_payload)
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", bad_payload
+
+    # 3. Fallback delete (no gm.py) removes member, updates 60-roster.md, emits state.sync, and queues event.
+    roster_path.write_text(
+        json.dumps(
+            {
+                "members": {
+                    "Lead": {"name": "Lead<tag>;1", "ref": "Alpha", "prompt": "silver coat"},
+                    "Side": {"name": "Side", "ref": "", "prompt": "sidekick"},
+                }
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    not_found_key = await rpc(env, "roster.delete", {"session_id": sid, "key": "NoSuchChar"})
+    assert not_found_key["type"] == "error" and not_found_key["payload"]["code"] == "NOT_FOUND"
+
+    del_res = await rpc(env, "roster.delete", {"session_id": sid, "key": "Lead"})
+    assert del_res["type"] == "roster.delete.result"
+    assert del_res["payload"] == {"ok": True, "session_id": sid, "key": "Lead", "deleted": True}
+
+    stored = json.loads(roster_path.read_text(encoding="utf-8"))
+    assert list(stored["members"].keys()) == ["Side"]
+    md_after = (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+    assert "| Lead" not in md_after and "| Side |" in md_after
+
+    syncs = [e for e in env["link"].of_type("state.sync") if e["session_id"] == sid]
+    assert syncs and list(syncs[-1]["payload"]["files"]["game/roster.json"]["members"].keys()) == ["Side"]
+
+    prefs = env["bot"].sync_db.get_app_session_prefs(sid)
+    assert prefs and prefs["pending_events"]
+    assert prefs["pending_events"][-1]["kind"] == "roster.delete"
+    assert "Lead＜tag＞,1" in prefs["pending_events"][-1]["summary"]
+
+    # 4. gm.py roster render delegation + .gm.lock serialization + empty-roster render.
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    gm_py = gm_dir / "gm.py"
+    gm_py.write_text(
+        """
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+idx = args.index("--staging-dir")
+staging_dir = Path(args[idx + 1])
+data = json.loads((staging_dir / "game" / "roster.json").read_text(encoding="utf-8"))
+ctx_dir = staging_dir / "context"
+ctx_dir.mkdir(parents=True, exist_ok=True)
+names = list(data["members"].keys())
+(ctx_dir / "60-roster.md").write_text("# GM-RENDERED\\n" + (",".join(names) or "EMPTY") + "\\n", encoding="utf-8")
+print(json.dumps({"ok": True}))
+""",
+        encoding="utf-8",
+    )
+
+    lock_path = staging / "game" / ".gm.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    released = threading.Event()
+    try:
+        task = asyncio.create_task(rpc(env, "roster.delete", {"session_id": sid, "key": "Side"}))
+        await asyncio.sleep(0.05)
+        assert not task.done(), "roster.delete must wait while .gm.lock is exclusively locked"
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        released.set()
+        res_last = await asyncio.wait_for(task, timeout=2.0)
+        assert res_last["type"] == "roster.delete.result"
+    finally:
+        if not released.is_set():
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+
+    assert json.loads(roster_path.read_text(encoding="utf-8"))["members"] == {}
+    assert "EMPTY" in (staging / "context" / "60-roster.md").read_text(encoding="utf-8")
+
+    # 5. Foreign-channel read-only session is rejected.
+    foreign_sid = "ff001122"
+    await env["gw"].create_session(
+        session_id=foreign_sid,
+        title="WeChat Story",
+        chatbot_id="wechat",
+        channel_id="wx-room",
+        role="helper",
+    )
+    f_staging = tmp / "sessions" / foreign_sid
+    (f_staging / "game").mkdir(parents=True, exist_ok=True)
+    (f_staging / "game" / "roster.json").write_text(
+        json.dumps({"members": {"Lead": {"name": "Lead"}}}),
+        encoding="utf-8",
+    )
+    foreign_err = await rpc(env, "roster.delete", {"session_id": foreign_sid, "key": "Lead"})
+    assert foreign_err["type"] == "error" and foreign_err["payload"]["code"] == "BAD_REQUEST"
+    assert "Lead" in json.loads((f_staging / "game" / "roster.json").read_text(encoding="utf-8"))["members"]
+
+    # 6. Symlinked roster.json escaping staging is refused.
+    outside_roster = tmp / "outside_roster_del.json"
+    outside_roster.write_text(json.dumps({"members": {"Lead": {"name": "Lead"}}}), encoding="utf-8")
+    roster_path.unlink()
+    os.symlink(outside_roster, roster_path)
+    sym_err = await rpc(env, "roster.delete", {"session_id": sid, "key": "Lead"})
+    assert sym_err["type"] == "error" and sym_err["payload"]["code"] == "NOT_FOUND"
+
+    # 7. Symlinked staging directory inside sessions_dir is refused.
+    sym_sid = "aa112233"
+    await env["gw"].create_session(
+        session_id=sym_sid,
+        title="Sym Staging",
+        chatbot_id="app",
+        channel_id="app:sym",
+        role="helper",
+    )
+    sym_staging = tmp / "sessions" / sym_sid
+    if sym_staging.exists():
+        import shutil
+
+        shutil.rmtree(sym_staging)
+    os.symlink(tmp / "sessions" / foreign_sid, sym_staging)
+    sym_stg_err = await rpc(env, "roster.delete", {"session_id": sym_sid, "key": "Lead"})
+    assert sym_stg_err["type"] == "error" and sym_stg_err["payload"]["code"] == "BAD_REQUEST"
+
+    # 8. Taken-over foreign-channel session (app bound alongside wechat) allows roster.delete,
+    #    whitespace-only `name` falls back to `key` (capped), and pending_events delivers to next turn.
+    from kesoku.agent.history import prepare_history_for_llm
+
+    await asyncio.to_thread(
+        env["bot"].sync_db.set_active_session_for_channel,
+        "app",
+        "app:takeover",
+        foreign_sid,
+    )
+    (f_staging / "game" / "roster.json").write_text(
+        json.dumps({"members": {"FallbackKey": {"name": "   ", "prompt": "npc"}}}),
+        encoding="utf-8",
+    )
+    takeover_del = await rpc(env, "roster.delete", {"session_id": foreign_sid, "key": "FallbackKey"})
+    assert takeover_del["type"] == "roster.delete.result" and takeover_del["payload"]["deleted"] is True
+
+    ack = await rpc(
+        env,
+        "message.send",
+        {"session_id": foreign_sid, "client_msg_id": "rd-msg-1", "text": "继续演戏"},
+    )
+    assert ack["type"] == "message.ack"
+    msg = await env["gw"].db.get_message(ack["payload"]["message_id"])
+    assert msg is not None
+    prepared = prepare_history_for_llm([msg])
+    assert (
+        "<delivery_report>client state updates before this message: "
+        "roster.delete: removed FallbackKey</delivery_report>"
+    ) in prepared[0].content
 
 
 async def test_roster_update_gm_render_delegation_and_fallbacks(env, monkeypatch) -> None:

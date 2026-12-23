@@ -1820,6 +1820,105 @@ class RequestHandlers:
 
         return {"characters": await asyncio.to_thread(_scan)}
 
+    async def _mutate_roster_and_refresh(
+        self,
+        session_id: str,
+        rpc_name: str,
+        mutator: Callable[[dict[str, Any]], Any],
+        *,
+        require_writable_channel: bool = False,
+    ) -> Any:
+        """Mutate `game/roster.json` under `.gm.lock`, refresh `60-roster.md`/`20-scene.md`, and emit `state.sync`."""
+        session = await self._get_session(session_id)
+        if require_writable_channel:
+            bindings = await asyncio.to_thread(self.db.list_channel_bindings, session_id)
+            bound_chatbots = {b[0] for b in bindings}
+            if bound_chatbots and self.app.chatbot_id not in bound_chatbots:
+                raise ProtocolError("BAD_REQUEST", "sessions from other channels are read-only here")
+
+        staging = os.path.join(self.app.sessions_dir, session.workspace_name)
+        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
+
+        def _apply() -> tuple[Any, dict[str, Any], bool, str | None]:
+            if os.path.islink(staging) or not realpath_within(self.app.sessions_dir, staging):
+                raise ProtocolError("BAD_REQUEST", "invalid session staging path")
+            game_dir = os.path.join(staging, "game")
+            roster_path = os.path.join(game_dir, "roster.json")
+            lock_path = os.path.join(game_dir, ".gm.lock")
+            ctx_dir = os.path.join(staging, "context")
+            roster_md_path = os.path.join(ctx_dir, "60-roster.md")
+
+            if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
+                raise ProtocolError("NOT_FOUND", "roster.json not found")
+            if (
+                os.path.islink(roster_path)
+                or not realpath_within(staging, roster_path)
+                or not os.path.isfile(roster_path)
+            ):
+                raise ProtocolError("NOT_FOUND", "roster.json not found")
+            if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
+                raise ProtocolError("BAD_REQUEST", "invalid lock path")
+
+            with _with_gm_lock(lock_path):
+                if (
+                    os.path.islink(roster_path)
+                    or not realpath_within(staging, roster_path)
+                    or not os.path.isfile(roster_path)
+                ):
+                    raise ProtocolError("NOT_FOUND", "roster.json not found")
+                try:
+                    if os.path.getsize(roster_path) > ROSTER_JSON_MAX_BYTES:
+                        raise ProtocolError("BAD_REQUEST", "roster.json too large")
+                    with open(roster_path, encoding="utf-8") as f:
+                        data = json.load(f)
+                except ProtocolError:
+                    raise
+                except (OSError, ValueError) as e:
+                    raise ProtocolError("BAD_REQUEST", "invalid roster.json") from e
+
+                if not isinstance(data, dict) or not isinstance(data.get("members"), dict):
+                    raise ProtocolError("BAD_REQUEST", "invalid roster.json structure")
+
+                members: dict[str, Any] = data["members"]
+                result = mutator(members)
+
+                atomic_write_text(roster_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+                os.makedirs(ctx_dir, exist_ok=True)
+                if os.path.islink(ctx_dir) or not realpath_within(staging, ctx_dir):
+                    raise ProtocolError("BAD_REQUEST", "invalid context directory")
+                if os.path.islink(roster_md_path) or not realpath_within(staging, roster_md_path):
+                    raise ProtocolError("BAD_REQUEST", "invalid roster context path")
+
+                has_gm_script = (
+                    not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+                )
+                awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
+                if not has_gm_script:
+                    atomic_write_text(roster_md_path, _render_roster_markdown(members))
+                return result, dict(members), has_gm_script, awd_dir
+
+        result, members_snapshot, has_gm, awd_cwd = await asyncio.to_thread(_apply)
+        if has_gm:
+            rendered_ok, rc, err_msg = await _run_roster_gm_render(self.app.awd, awd_cwd, gm_py, staging)
+            if not rendered_ok:
+                if rc == 2:
+                    logger.info(
+                        "%s: gm.py roster render exited 2 (%s); falling back to in-process renderer",
+                        rpc_name,
+                        err_msg or "unknown subcommand",
+                    )
+                else:
+                    logger.warning(
+                        "%s: gm.py roster render failed (rc=%s, err=%s); falling back to in-process renderer",
+                        rpc_name,
+                        rc,
+                        err_msg,
+                    )
+                await asyncio.to_thread(_write_roster_markdown_fallback, staging, members_snapshot)
+        await self.app.state_watcher.scan(session_id)
+        return result
+
     async def handle_roster_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`roster.update{session_id, key, ref?, prompt?, fusion?, transform_prompt?}` -> update `game/roster.json`."""
         session_id = require_session_id(payload)
@@ -1868,148 +1967,101 @@ class RequestHandlers:
                 raise ProtocolError("BAD_REQUEST", "'fusion' must be a boolean")
             fusion_val = raw_fusion
 
-        session = await self._get_session(session_id)
-        staging = os.path.join(self.app.sessions_dir, session.workspace_name)
-        if not realpath_within(self.app.sessions_dir, staging):
-            raise ProtocolError("BAD_REQUEST", "invalid session staging path")
-        gm_py = os.path.join(self.app.awd, "skills", "gm", "gm.py")
+        resolved_ref: str | None = None
+        if ref_val is not None:
+            trimmed = ref_val.strip()
+            resolved_ref = await asyncio.to_thread(self._resolve_character_ref, trimmed) if trimmed else ""
 
-        def _update() -> tuple[dict[str, Any], dict[str, Any], bool, str | None]:
-            game_dir = os.path.join(staging, "game")
-            roster_path = os.path.join(game_dir, "roster.json")
-            lock_path = os.path.join(game_dir, ".gm.lock")
-            ctx_dir = os.path.join(staging, "context")
-            roster_md_path = os.path.join(ctx_dir, "60-roster.md")
+        def _update(members: dict[str, Any]) -> dict[str, Any]:
+            card = members.get(key)
+            if not isinstance(card, dict):
+                raise ProtocolError("NOT_FOUND", f"roster member '{key}' not found")
 
-            if os.path.islink(game_dir) or not realpath_within(staging, game_dir):
-                raise ProtocolError("NOT_FOUND", "roster.json not found")
-            if (
-                os.path.islink(roster_path)
-                or not realpath_within(staging, roster_path)
-                or not os.path.isfile(roster_path)
-            ):
-                raise ProtocolError("NOT_FOUND", "roster.json not found")
-            if os.path.islink(lock_path) or not realpath_within(staging, lock_path):
-                raise ProtocolError("BAD_REQUEST", "invalid lock path")
+            base = card.get("base_appearance")
+            if not isinstance(base, dict):
+                base = {
+                    "prompt": str(card.get("prompt") or ""),
+                    "ref": str(card.get("ref") or ""),
+                }
+                card["base_appearance"] = base
+            else:
+                base.setdefault("prompt", str(card.get("prompt") or ""))
+                base.setdefault("ref", str(card.get("ref") or ""))
 
-            resolved_ref: str | None = None
-            if ref_val is not None:
-                trimmed = ref_val.strip()
-                resolved_ref = self._resolve_character_ref(trimmed) if trimmed else ""
+            tf = card.get("transformed_appearance")
+            is_transformed = card.get("form_state") == "transformed" and isinstance(tf, dict)
 
-            with _with_gm_lock(lock_path):
-                if (
-                    os.path.islink(roster_path)
-                    or not realpath_within(staging, roster_path)
-                    or not os.path.isfile(roster_path)
-                ):
-                    raise ProtocolError("NOT_FOUND", "roster.json not found")
-                try:
-                    if os.path.getsize(roster_path) > ROSTER_JSON_MAX_BYTES:
-                        raise ProtocolError("BAD_REQUEST", "roster.json too large")
-                    with open(roster_path, encoding="utf-8") as f:
-                        data = json.load(f)
-                except ProtocolError:
-                    raise
-                except (OSError, ValueError) as e:
-                    raise ProtocolError("BAD_REQUEST", "invalid roster.json") from e
+            if transform_prompt_val is not None and not is_transformed:
+                if not (has_ref or has_prompt or has_fusion):
+                    raise ProtocolError("BAD_REQUEST", "member is not transformed")
 
-                if not isinstance(data, dict) or not isinstance(data.get("members"), dict):
-                    raise ProtocolError("BAD_REQUEST", "invalid roster.json structure")
+            if resolved_ref is not None:
+                base["ref"] = resolved_ref
+                card["ref"] = resolved_ref
+                if is_transformed and isinstance(tf, dict):
+                    tf["ref"] = resolved_ref
 
-                members: dict[str, Any] = data["members"]
-                card = members.get(key)
-                if not isinstance(card, dict):
-                    raise ProtocolError("NOT_FOUND", f"roster member '{key}' not found")
+            if prompt_val is not None:
+                clean_prompt = prompt_val.strip()
+                base["prompt"] = clean_prompt
+                outfit = str(card.get("outfit") or "").strip()
+                if outfit and clean_prompt != outfit and not clean_prompt.endswith("，" + outfit):
+                    card.pop("outfit", None)
+                if not is_transformed:
+                    card["prompt"] = clean_prompt
 
-                base = card.get("base_appearance")
-                if not isinstance(base, dict):
-                    base = {
-                        "prompt": str(card.get("prompt") or ""),
-                        "ref": str(card.get("ref") or ""),
-                    }
-                    card["base_appearance"] = base
-                else:
-                    base.setdefault("prompt", str(card.get("prompt") or ""))
-                    base.setdefault("ref", str(card.get("ref") or ""))
-
-                tf = card.get("transformed_appearance")
-                is_transformed = card.get("form_state") == "transformed" and isinstance(tf, dict)
-
-                if transform_prompt_val is not None and not is_transformed:
-                    if not (has_ref or has_prompt or has_fusion):
-                        raise ProtocolError("BAD_REQUEST", "member is not transformed")
-
-                if resolved_ref is not None:
-                    base["ref"] = resolved_ref
-                    card["ref"] = resolved_ref
-                    if is_transformed and isinstance(tf, dict):
-                        tf["ref"] = resolved_ref
-
-                if prompt_val is not None:
-                    clean_prompt = prompt_val.strip()
-                    base["prompt"] = clean_prompt
-                    outfit = str(card.get("outfit") or "").strip()
-                    if outfit and clean_prompt != outfit and not clean_prompt.endswith("，" + outfit):
-                        card.pop("outfit", None)
-                    if not is_transformed:
-                        card["prompt"] = clean_prompt
-
-                if transform_prompt_val is not None and is_transformed and isinstance(tf, dict):
-                    clean_tf = transform_prompt_val.strip()
-                    effective_ref = (
-                        resolved_ref
-                        if resolved_ref is not None
-                        else str(tf.get("ref") or base.get("ref") or card.get("ref") or "")
-                    )
-                    card["transformed_appearance"] = {
-                        "prompt": clean_tf,
-                        "ref": effective_ref,
-                        "rendered": True,
-                    }
-                    card["prompt"] = clean_tf
-
-                if fusion_val is not None:
-                    if fusion_val:
-                        card["fusion"] = True
-                    else:
-                        card.pop("fusion", None)
-
-                atomic_write_text(roster_path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-
-                os.makedirs(ctx_dir, exist_ok=True)
-                if os.path.islink(ctx_dir) or not realpath_within(staging, ctx_dir):
-                    raise ProtocolError("BAD_REQUEST", "invalid context directory")
-                if os.path.islink(roster_md_path) or not realpath_within(staging, roster_md_path):
-                    raise ProtocolError("BAD_REQUEST", "invalid roster context path")
-
-                has_gm_script = (
-                    not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+            if transform_prompt_val is not None and is_transformed and isinstance(tf, dict):
+                clean_tf = transform_prompt_val.strip()
+                effective_ref = (
+                    resolved_ref
+                    if resolved_ref is not None
+                    else str(tf.get("ref") or base.get("ref") or card.get("ref") or "")
                 )
-                awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
-                if not has_gm_script:
-                    atomic_write_text(roster_md_path, _render_roster_markdown(members))
-                return dict(card), dict(members), has_gm_script, awd_dir
+                card["transformed_appearance"] = {
+                    "prompt": clean_tf,
+                    "ref": effective_ref,
+                    "rendered": True,
+                }
+                card["prompt"] = clean_tf
 
-        updated_card, members_snapshot, has_gm, awd_cwd = await asyncio.to_thread(_update)
-        if has_gm:
-            rendered_ok, rc, err_msg = await _run_roster_gm_render(self.app.awd, awd_cwd, gm_py, staging)
-            if not rendered_ok:
-                if rc == 2:
-                    logger.info(
-                        "roster.update: gm.py roster render exited 2 (%s); falling back to in-process renderer",
-                        err_msg or "unknown subcommand",
-                    )
+            if fusion_val is not None:
+                if fusion_val:
+                    card["fusion"] = True
                 else:
-                    logger.warning(
-                        "roster.update: gm.py roster render failed (rc=%s, err=%s); "
-                        "falling back to in-process renderer",
-                        rc,
-                        err_msg,
-                    )
-                await asyncio.to_thread(_write_roster_markdown_fallback, staging, members_snapshot)
-        await self.app.state_watcher.scan(session_id)
+                    card.pop("fusion", None)
+
+            return dict(card)
+
+        updated_card = await self._mutate_roster_and_refresh(session_id, "roster.update", _update)
         return {"session_id": session_id, "key": key, "member": updated_card}
+
+    async def handle_roster_delete(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
+        """`roster.delete{session_id, key}` -> remove a member from `game/roster.json`."""
+        session_id = require_session_id(payload)
+        key = require_str(payload, "key", max_len=ROSTER_KEY_MAX_CHARS)
+        if "\x00" in key:
+            raise ProtocolError("BAD_REQUEST", "'key' must not contain NUL bytes")
+
+        def _delete(members: dict[str, Any]) -> dict[str, Any]:
+            if key not in members:
+                raise ProtocolError("NOT_FOUND", f"roster member '{key}' not found")
+            removed = members.pop(key)
+            return dict(removed) if isinstance(removed, dict) else {"name": key}
+
+        removed_card = await self._mutate_roster_and_refresh(
+            session_id,
+            "roster.delete",
+            _delete,
+            require_writable_channel=True,
+        )
+        raw_name = str(removed_card.get("name") or "").strip() or key
+        safe_label = _clip_one_line(_sanitize_event_label(raw_name).replace(";", ","), ROSTER_KEY_MAX_CHARS)
+        await asyncio.to_thread(
+            self.db.append_pending_session_event,
+            session_id,
+            {"kind": "roster.delete", "summary": f"roster.delete: removed {safe_label}", "ts": time.time()},
+        )
+        return {"ok": True, "session_id": session_id, "key": key, "deleted": True}
 
     async def handle_party_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`party.update{session_id, action, member, replace_member?, to_role?}` -> update `game/party.json`.
