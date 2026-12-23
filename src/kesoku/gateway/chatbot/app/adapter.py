@@ -492,6 +492,7 @@ class AppChatbot(Chatbot):
             "llm.defaults.set": r.handle_llm_defaults_set,
             "character.list": r.handle_character_list,
             "roster.update": r.handle_roster_update,
+            "roster.delete": r.handle_roster_delete,
             "party.update": r.handle_party_update,
             "rules.update": r.handle_rules_update,
             "model.set": r.handle_model_set,
