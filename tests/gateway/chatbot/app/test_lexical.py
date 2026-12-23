@@ -272,6 +272,7 @@ def test_gemini_llm_build_native_input_zero_thinking_and_json() -> None:
     llm._thinking_budget = 0
     llm._temperature = 0.1
     llm._response_mime_type = "application/json"
+    llm._response_schema = {"type": "ARRAY", "items": {"type": "OBJECT"}}
     llm._include_thoughts = False
 
     turns = [LLMTurn(role=MessageRole.USER, blocks=[TextBlock(text="hello")])]
@@ -282,6 +283,7 @@ def test_gemini_llm_build_native_input_zero_thinking_and_json() -> None:
     assert gc.thinking_config.thinking_level is None
     assert gc.temperature == pytest.approx(0.1)
     assert gc.response_mime_type == "application/json"
+    assert gc.response_schema is not None
 
     # Low-thinking model path (e.g. hydrogen).
     llm.config = GeminiConfig(model_name="gemini-4-hydrogen", thinking_level="low")
@@ -313,6 +315,7 @@ async def test_get_lexical_llm_selects_fast_gemini_and_falls_back_cleanly(lex_en
     assert created[-1]["config"].thinking_level is None
     assert created[-1]["temperature"] == pytest.approx(0.1)
     assert created[-1]["response_mime_type"] == "application/json"
+    assert created[-1]["response_schema"]["type"] == "ARRAY"
     assert created[-1]["include_thoughts"] is False
     # Subsequent call reuses cached instance.
     llm1_again, _ = bot.requests._get_lexical_llm()
@@ -1131,5 +1134,36 @@ async def test_lexical_json_repair_and_bounded_retry_on_truncated_json(
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert f"len={len(truncated)}" in warnings[0] and "finish_reason=MAX_TOKENS" in warnings[0]
+
+
+def test_lexical_json_repairs_stray_bullet_and_diff_prefixes() -> None:
+    """Play-Log v32 K1: stray `- {` / `+ {` line prefixes emitted inside JSON arrays parse cleanly."""
+    raw_with_stray = """[
+  {
+    "surface": "あーもう",
+    "reading": "あーもう",
+    "pos": "感叹词",
+    "gloss_zh": "啊真是够了",
+    "words": [
+      {"surface": "あー", "reading": "あー", "pos": "感叹词", "gloss_zh": "啊"},
+      - {"surface": "もう", "reading": "もう", "pos": "副词", "gloss_zh": "够了"}
+    ]
+  },
+  +  {
+    "surface": "見たくない",
+    "reading": "みたくない",
+    "pos": "形容词短语",
+    "gloss_zh": "不想看",
+    "words": [
+      {"surface": "見", "reading": "み", "pos": "动词", "gloss_zh": "看"},
+      + {"surface": "たくない", "reading": "たくない", "pos": "助动词", "gloss_zh": "不想"}
+    ]
+  }
+]"""
+    parsed = _parse_lexical_tokens("見たくない", raw_with_stray, sentence="あーもう！見たくない")
+    assert [t["surface"] for t in parsed] == ["あーもう", "見たくない"]
+    assert [w["surface"] for w in parsed[0]["words"]] == ["あー", "もう"]
+    assert [w["surface"] for w in parsed[1]["words"]] == ["見", "たくない"]
+
 
 

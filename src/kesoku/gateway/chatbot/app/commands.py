@@ -60,6 +60,7 @@ from kesoku.gateway.chatbot.app.lexical import (
     LEXICAL_MAX_CONCURRENT,
     LEXICAL_PREFETCH_CAP,
     LEXICAL_PREWARM_MAX_SENTENCES,
+    LEXICAL_RESPONSE_SCHEMA,
     LEXICAL_TEXT_MAX_CHARS,
     LEXICAL_TIMEOUT_SECONDS,
     LEXICAL_TOKEN_MAX_CHARS,
@@ -2486,6 +2487,7 @@ class RequestHandlers:
                 thinking_budget=thinking["thinking_budget"],
                 temperature=0.1,
                 response_mime_type="application/json",
+                response_schema=LEXICAL_RESPONSE_SCHEMA,
                 include_thoughts=False,
             )
             self._lexical_llm_entry = (cache_key, instance)

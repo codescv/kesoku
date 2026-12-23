@@ -52,7 +52,43 @@ _MINIMAL_THINK_MODEL_RE = re.compile(r"(?:helium)", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"```(?:yaml|yml|json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _JSON_SLICE_RE = re.compile(r"(\[[\s\S]*\]|\{[\s\S]*\})")
 _TRAILING_COMMA_RE = re.compile(r",(\s*[}\]])")
+_STRAY_LIST_PREFIX_RE = re.compile(r"(?m)^([ \t]*)[+-][ \t]+(?=[{\[\"])")
 _YAML_DASH_RE = re.compile(r"^\s*-\s*(.*)$")
+
+# Constrained-decoding JSON schema for Gemini `lexical.explain` (eliminates stray list/diff tokens).
+LEXICAL_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "surface": {"type": "STRING"},
+            "reading": {"type": "STRING"},
+            "pos": {"type": "STRING"},
+            "gloss_zh": {"type": "STRING"},
+            "lemma": {"type": "STRING"},
+            "conj": {"type": "STRING"},
+            "textbook": {"type": "STRING"},
+            "colloquial": {"type": "STRING"},
+            "note": {"type": "STRING"},
+            "words": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "surface": {"type": "STRING"},
+                        "reading": {"type": "STRING"},
+                        "pos": {"type": "STRING"},
+                        "lemma": {"type": "STRING"},
+                        "conj": {"type": "STRING"},
+                        "gloss_zh": {"type": "STRING"},
+                    },
+                    "required": ["surface", "reading", "pos", "gloss_zh"],
+                },
+            },
+        },
+        "required": ["surface", "reading", "pos", "gloss_zh"],
+    },
+}
 _YAML_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.*)$")
 _KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
 _JP_CHAR_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u3400-\u9fff\uf900-\ufaff々ヶヵ〆〇]")
@@ -443,11 +479,17 @@ def _is_lex_container(val: Any) -> bool:
 
 
 def _try_json_decode(text: str) -> Any:
-    """Decode one complete JSON container leniently (allows raw control chars, trailing commas, and trailing text)."""
+    """Decode one JSON container leniently (control chars, trailing commas, stray +/- bullets, trailing text)."""
     if not text:
         return None
     decoder = json.JSONDecoder(strict=False)
-    for candidate in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
+    no_trailing = _TRAILING_COMMA_RE.sub(r"\1", text)
+    no_stray_prefix = _STRAY_LIST_PREFIX_RE.sub(r"\1", no_trailing)
+    seen: set[str] = set()
+    for candidate in (text, no_trailing, no_stray_prefix):
+        if candidate in seen:
+            continue
+        seen.add(candidate)
         try:
             val, _ = decoder.raw_decode(candidate)
             if _is_lex_container(val):

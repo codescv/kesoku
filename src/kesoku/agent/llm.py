@@ -1075,6 +1075,7 @@ class GeminiLLM(BaseLLM):
         thinking_budget: int | None = None,
         temperature: float | None = None,
         response_mime_type: str | None = None,
+        response_schema: Any = None,
         include_thoughts: bool = True,
     ) -> None:
         """Initialize the Gemini LLM client.
@@ -1084,6 +1085,7 @@ class GeminiLLM(BaseLLM):
             thinking_budget: Optional explicit thinking token budget (e.g. `0` to disable thinking).
             temperature: Optional sampling temperature override.
             response_mime_type: Optional response MIME type override (e.g. `"application/json"`).
+            response_schema: Optional structured JSON schema enforced by Gemini constrained decoding.
             include_thoughts: Whether to request thought parts when `thinking_level` is set.
         """
         if config is None:
@@ -1093,6 +1095,7 @@ class GeminiLLM(BaseLLM):
         self._thinking_budget = thinking_budget
         self._temperature = temperature
         self._response_mime_type = response_mime_type
+        self._response_schema = response_schema
         self._include_thoughts = include_thoughts
         self.context_window_limit = 1048576  # 1M tokens context limit for Gemini Flash
         logger.info(f"Using GeminiLLM backend ({self.model_name}).")
@@ -1209,6 +1212,8 @@ class GeminiLLM(BaseLLM):
             config.temperature = self._temperature
         if self._response_mime_type is not None:
             config.response_mime_type = self._response_mime_type
+        if getattr(self, "_response_schema", None) is not None:
+            config.response_schema = self._response_schema
         if self.config.safety_threshold is not None:
             threshold = self.config.safety_threshold.upper()
             categories = list(CONFIGURABLE_HARM_CATEGORIES)
