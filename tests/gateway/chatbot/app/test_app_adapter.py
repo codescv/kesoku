@@ -5488,3 +5488,157 @@ async def test_llm_defaults_set_persistence_dispatch_lexical_and_validation(env)
     assert "chat" not in rp["mode_default_llms"]
 
 
+async def test_media_info_sidecar_legacy_and_jail(env) -> None:
+    from PIL import Image
+
+    sid = await create_session(env)
+    staging = env["tmp"] / "sessions" / sid
+    staging.mkdir(parents=True, exist_ok=True)
+    chars_dir = env["tmp"] / "characters" / "group"
+    (chars_dir / "images").mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(chars_dir / "images" / "hero.png")
+    (chars_dir / "characters.json").write_text(
+        json.dumps([{"name": "Heroine Alpha", "aliases": ["阿尔法"], "image": "characters/group/images/hero.png"}]),
+        encoding="utf-8",
+    )
+
+    # 1. Primary `.meta.json` sidecar with valid + out-of-jail ref_path filtering
+    img_path = staging / "scene_01.png"
+    Image.new("RGB", (128, 72), (100, 150, 200)).save(img_path)
+    (staging / "scene_01.png.meta.json").write_text(
+        json.dumps(
+            {
+                "v": 1,
+                "producer": "ai-image",
+                "turn": 7,
+                "model": "gemini-nano-banana-2.1",
+                "aspect_ratio": "16:9",
+                "image_size": "1K",
+                "shot": "duo",
+                "elapsed_ms": 4321.5,
+                "safety_retries": 1,
+                "rewrite_model": "gemini-3.8-flash",
+                "enhanced": True,
+                "prompt_format": "json",
+                "compiler_model": "gemini-helium",
+                "compiler_ms": 610.2,
+                "style_summary": "watercolor · warm",
+                "brief": "Heroine Alpha smiling at dusk",
+                "base_prompt": "Art style: watercolor. Heroine Alpha smiling at dusk",
+                "final_prompt": '{"art_style":"watercolor","subjects":[{"name":"Heroine Alpha [Image 1]"}]}',
+                "refs": [
+                    {
+                        "index": 1,
+                        "name": "Heroine Alpha",
+                        "ref_kind": "base",
+                        "file": "hero.png",
+                        "rel_path": "characters/group/images/hero.png",
+                        "auto": True,
+                    },
+                    {
+                        "index": 2,
+                        "name": "Escape Attempt",
+                        "ref_kind": "extra",
+                        "file": "passwd",
+                        "rel_path": "../../etc/passwd",
+                        "auto": False,
+                    },
+                ],
+                "cast": [{"name": "Heroine Alpha", "has_ref": True, "mascot": False, "outfit": "blue coat"}],
+                "scene": {"location": "rooftop garden", "absent_names": ["Offstage Bob"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = await rpc(env, "media.info", {"session_id": sid, "ref": "scene_01.png"})
+    assert res["type"] == "media.info.result"
+    p = res["payload"]
+    assert p["ok"] is True and p["available"] is True and p["reconstructed"] is False
+    assert p["file"]["width"] == 128 and p["file"]["height"] == 72 and p["file"]["mime"] == "image/png"
+    assert p["model"] == "gemini-nano-banana-2.1"
+    assert p["compiler_model"] == "gemini-helium" and p["compiler_ms"] == 610.2
+    assert p["elapsed_ms"] == 4321.5 and p["safety_retries"] == 1
+    assert p["refs"][0]["ref"] == "characters/group/images/hero.png"
+    assert "ref" not in p["refs"][1]  # traversal ref_path stripped
+    assert p["cast"][0]["outfit"] == "blue coat"
+    assert p["scene"]["location"] == "rooftop garden"
+
+    # 2. Legacy fallback from `.playtest_media.jsonl` when no `.meta.json` exists
+    legacy_img = staging / "old_scene.png"
+    Image.new("RGB", (64, 96), (50, 80, 110)).save(legacy_img)
+    compiled = json.dumps(
+        {
+            "art_style": "cel-shaded anime",
+            "camera": {"shot_type": "solo", "aspect_ratio": "9:16"},
+            "setting_and_lighting": "moonlit shrine",
+            "subjects": [{"name": "Heroine Alpha [Image 1]", "outfit": "kimono"}],
+        }
+    )
+    (staging / ".playtest_media.jsonl").write_text(
+        json.dumps(
+            {
+                "kind": "image_compiler",
+                "turn": 3,
+                "output": str(legacy_img),
+                "brief": "Heroine Alpha at a moonlit shrine",
+                "cast": ["Heroine Alpha"],
+                "compiler_model": "gemini-helium",
+                "compiler_ms": 900.0,
+                "compiler_error": None,
+                "compiled_json": compiled,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    leg = (await rpc(env, "media.info", {"session_id": sid, "ref": "[file: old_scene.png]"}))["payload"]
+    assert leg["available"] is True and leg["reconstructed"] is True
+    assert leg["enhanced"] is True and leg["prompt_format"] == "json"
+    assert leg["aspect_ratio"] == "9:16" and leg["shot"] == "solo"
+    assert leg["refs"][0]["ref"] == "characters/group/images/hero.png"
+    assert leg["cast"][0]["outfit"] == "kimono"
+    assert leg["scene"]["location"] == "moonlit shrine"
+
+    # 3. Plain image without metadata returns `available: False` + file stats
+    plain_img = staging / "upload.png"
+    Image.new("RGB", (32, 32), (0, 0, 0)).save(plain_img)
+    plain = (await rpc(env, "media.info", {"session_id": sid, "ref": "upload.png"}))["payload"]
+    assert plain["ok"] is True and plain["available"] is False
+    assert plain["file"]["name"] == "upload.png" and plain["file"]["width"] == 32
+
+    # 4. Workspace ref without session_id works (both characters/ and sessions/<sid>/ via FileBrowser),
+    # and shared workspace media.hydrate (RefThumb) works without session_id while staging refs still require it.
+    ws_res = (await rpc(env, "media.info", {"ref": "characters/group/images/hero.png"}))["payload"]
+    assert ws_res["ok"] is True and ws_res["available"] is False and ws_res["file"]["width"] == 64
+
+    fb_res = (await rpc(env, "media.info", {"ref": f"sessions/{sid}/scene_01.png"}))["payload"]
+    assert fb_res["ok"] is True and fb_res["available"] is True and fb_res["model"] == "gemini-nano-banana-2.1"
+    assert fb_res["refs"][0]["ref"] == "characters/group/images/hero.png"
+
+    fb_hyd = await rpc(env, "media.hydrate", {"ref": "characters/group/images/hero.png"})
+    assert fb_hyd["type"] == "media.ready" and fb_hyd["payload"]["url"]
+
+    # 5. Malformed boolean numeric fields are ignored and `.meta.json` is excluded from deferred sidecars
+    from kesoku.gateway.chatbot.deferred_media import is_deferred_sidecar_name
+
+    assert is_deferred_sidecar_name("scene_01.png.meta.json") is True
+    bool_img = staging / "bool_meta.png"
+    Image.new("RGB", (16, 16), (1, 2, 3)).save(bool_img)
+    (staging / "bool_meta.png.meta.json").write_text(
+        json.dumps({"turn": True, "elapsed_ms": True, "safety_retries": True, "refs": [{"index": True, "name": "A"}]}),
+        encoding="utf-8",
+    )
+    bool_p = (await rpc(env, "media.info", {"session_id": sid, "ref": "bool_meta.png"}))["payload"]
+    assert "turn" not in bool_p and "elapsed_ms" not in bool_p and bool_p["safety_retries"] == 0
+    assert bool_p["refs"][0]["index"] == 1
+
+    (env["tmp"] / "secret.png").write_bytes(b"secret")
+    for bad_ref in ("../../secret.png", str(env["tmp"] / "secret.png")):
+        bad = await rpc(env, "media.info", {"session_id": sid, "ref": bad_ref})
+        assert bad["type"] == "error" and bad["payload"]["code"] == "NOT_FOUND"
+    os.symlink(env["tmp"] / "secret.png", staging / "sym.png")
+    sym = await rpc(env, "media.info", {"session_id": sid, "ref": "sym.png"})
+    assert sym["type"] == "error" and sym["payload"]["code"] == "NOT_FOUND"
+
+
+

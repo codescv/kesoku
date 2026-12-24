@@ -35,6 +35,7 @@ DEFERRED_EXCLUDED_SUFFIXES: tuple[str, ...] = (
     ".pending.json",
     ".error.json",
     ".job.json",
+    ".meta.json",
     ".part",
 )
 

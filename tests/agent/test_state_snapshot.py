@@ -332,3 +332,13 @@ def test_render_staging_artifacts_skips_broken_symlink(tmp_path: Path) -> None:
     assert text is not None
     assert "dangling" not in text
     assert "real.txt" in text
+
+
+def test_render_staging_artifacts_skips_meta_sidecar(tmp_path: Path) -> None:
+    """Image info sidecars (`*.meta.json`) are excluded from staging artifacts."""
+    _touch(tmp_path / "scene.png")
+    _touch(tmp_path / "scene.png.meta.json", "{}")
+    text = render_staging_artifacts(str(tmp_path))
+    assert text is not None
+    assert "scene.png" in text
+    assert "scene.png.meta.json" not in text
