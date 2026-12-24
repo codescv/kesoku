@@ -50,11 +50,19 @@ logger = setup_logger(__name__)
 
 MEDIA_FENCE_INFO = "media"
 # Keys of a media block with engine meaning (never forwarded as handler placeholders).
-RESERVED_SPEC_KEYS = frozenset({"kind", "output", "attach"})
+RESERVED_SPEC_KEYS = frozenset({"kind", "output", "attach", "context_before"})
 MAX_OUTPUT_NAME_CHARS = 120
+MAX_CONTEXT_BEFORE_CHARS = 800
 MAX_CAPTURED_OUTPUT_BYTES = 16384
 PROCESS_TERM_GRACE_SEC = 2.0
 FRESH_MTIME_EPSILON_SEC = 0.05
+
+_INLINE_TAG_RE = re.compile(r"\[(?:file|voice):[^\]]*\]", re.IGNORECASE)
+_DETAILS_BLOCK_RE = re.compile(r"<details\b[^>]*>.*?</details>", re.IGNORECASE | re.DOTALL)
+_SPOILER_TAG_RE = re.compile(r"</?spoiler\b[^>]*>", re.IGNORECASE)
+_MULTI_BLANK_RE = re.compile(r"\n{3,}")
+_SENTENCE_BOUNDARY_RE = re.compile(r"(?:\n\n|\n|[。！？!?]\s*|\.\s+)")
+_CLEAN_BEFORE_TAIL_CHARS = frozenset("\n。！？!?.")
 
 _FENCE_OPEN_RE = re.compile(r"^[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^\r\n]*?)[ \t]*\r?$")
 _BRACKET_OPEN_RE = re.compile(r"^[ \t]*\[media\][ \t]*\r?$", re.IGNORECASE)
@@ -497,6 +505,91 @@ def parse_media_body(body: str) -> dict[str, Any] | None:
     return {str(k).strip().lower(): v for k, v in data.items()}
 
 
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove line-anchored fenced code blocks (backticks or tildes) without breaking inline code spans."""
+    out: list[str] = []
+    open_fence: str | None = None
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        if open_fence is not None:
+            if _closes(content, open_fence):
+                open_fence = None
+                out.append("\n")
+            continue
+        match = _FENCE_OPEN_RE.match(content)
+        if match:
+            fence = match.group("fence")
+            info = match.group("info").strip()
+            # Inline backtick spans on one line (e.g. ```cmd```) are not block fences.
+            if not (fence[0] == "`" and "`" in info):
+                open_fence = fence
+                continue
+        out.append(line)
+    return "".join(out)
+
+
+def _extract_context_before(
+    text: str,
+    blocks: list[MediaBlock],
+    block: MediaBlock,
+    *,
+    since_offset: int = 0,
+    orphan_lines: Iterable[int] = (),
+    max_chars: int = MAX_CONTEXT_BEFORE_CHARS,
+) -> str:
+    """Return cleaned narrative prose immediately preceding `block` (since `since_offset`, bounded to `max_chars`).
+
+    Intervening media blocks, orphan `[media]` lines, `<details>` receipts, line-anchored fenced code blocks, and
+    `[file:]`/`[voice:]` tags are stripped so handlers receive only the fresh narrative context grounding this beat.
+    """
+    start = max(0, min(since_offset, block.start))
+    orphan_set = set(orphan_lines)
+    if orphan_set:
+        # Blank out stray `[media]` lines inside the raw text while preserving character offsets.
+        raw_lines = text.splitlines(keepends=True)
+        src = "".join(
+            (" " * len(ln.rstrip("\r\n")) + ln[len(ln.rstrip("\r\n")) :]) if i in orphan_set else ln
+            for i, ln in enumerate(raw_lines)
+        )
+    else:
+        src = text
+    pieces: list[str] = []
+    cursor = start
+    for prior in blocks:
+        if prior.index >= block.index or prior.end <= start:
+            continue
+        if prior.start > cursor:
+            pieces.append(src[cursor : prior.start])
+        pieces.append("\n")
+        cursor = max(cursor, prior.end)
+    if block.start > cursor:
+        pieces.append(src[cursor : block.start])
+    raw = "".join(pieces)
+    if not raw.strip():
+        return ""
+    cleaned = _DETAILS_BLOCK_RE.sub("\n", raw)
+    cleaned = _strip_fenced_code_blocks(cleaned)
+    cleaned = _INLINE_TAG_RE.sub("", cleaned)
+    cleaned = _SPOILER_TAG_RE.sub("", cleaned)
+    cleaned = "\n".join(ln.rstrip() for ln in cleaned.splitlines())
+    cleaned = _MULTI_BLANK_RE.sub("\n\n", cleaned).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    cut = len(cleaned) - max_chars
+    tail = cleaned[cut:]
+    # Already starts right after a clean newline/sentence boundary: keep full tail without dropping the first sentence.
+    if cut > 0 and cleaned[cut - 1] in _CLEAN_BEFORE_TAIL_CHARS:
+        return tail.lstrip()
+    # Snap forward to a clean paragraph/line/sentence boundary while preserving at least half the budget.
+    max_trim = max_chars // 2
+    for match in _SENTENCE_BOUNDARY_RE.finditer(tail):
+        if match.end() <= max_trim:
+            snapped = tail[match.end() :].lstrip()
+            if snapped:
+                return snapped
+    return tail.lstrip()
+
+
 def _is_scalar(value: Any) -> bool:
     return isinstance(value, (str, int, float, bool))
 
@@ -669,6 +762,7 @@ class InlineMediaDispatcher:
         self.extra_env = dict(extra_env or {})
         self._all_kinds = {r.kind for r in (all_rules or rules)}
         self._tasks: dict[tuple[int, str], asyncio.Task[MediaOutcome]] = {}
+        self._task_kinds: dict[tuple[int, str], str] = {}
         self._task_targets: dict[str, tuple[int, str]] = {}
         self._round_targets_by_body: dict[str, tuple[str, str]] = {}
         self._claimed_targets: set[str] = set()
@@ -716,7 +810,7 @@ class InlineMediaDispatcher:
         cand_name = f"{stem[:max_stem]}{rand_suffix}{ext}"
         return cand_name, os.path.join(self.staging_dir, cand_name)
 
-    def _prepare(self, block: MediaBlock) -> _Job:
+    def _prepare(self, block: MediaBlock, *, context_before: str = "") -> _Job:
         """Resolve a block's rule, collision-safe output path and argv."""
         spec = parse_media_body(block.body)
         if spec is None:
@@ -767,6 +861,8 @@ class InlineMediaDispatcher:
             "user_turn": self.user_turn,
             "deferred": self.supports_deferred_media,
         }
+        if context_before:
+            job.spec["context_before"] = context_before
         values = self._placeholder_values(job, spec_file="")
         unresolved = sorted(
             {
@@ -985,15 +1081,32 @@ class InlineMediaDispatcher:
         if not self.rules or not visible_text:
             return 0
         started = 0
-        for block in find_media_blocks(visible_text):
+        scan = _scan(visible_text)
+        blocks = scan.blocks
+        last_end_by_kind: dict[str, int] = {}
+        for block in blocks:
             if block.index >= self.max_per_turn:
                 break
             if block.key in self._tasks:
+                cached_kind = self._task_kinds.get(block.key, "")
+                if cached_kind:
+                    last_end_by_kind[cached_kind] = block.end
                 continue
-            job = self._prepare(block)
+            parsed = parse_media_body(block.body) or {}
+            kind_key = str(parsed.get("kind") or "").strip().lower()
+            if not kind_key and len(self.rules) == 1:
+                kind_key = next(iter(self.rules))
+            since_offset = last_end_by_kind.get(kind_key, 0) if kind_key else 0
+            ctx_before = _extract_context_before(
+                visible_text, blocks, block, since_offset=since_offset, orphan_lines=scan.orphan_lines
+            )
+            job = self._prepare(block, context_before=ctx_before)
             if not job.runnable or job.target in self._task_targets:
                 continue
             self._tasks[block.key] = self._spawn(job)
+            if job.rule is not None:
+                self._task_kinds[block.key] = job.rule.kind
+                last_end_by_kind[job.rule.kind] = block.end
             self._task_targets[job.target] = block.key
             started += 1
             logger.info(f"Inline media block {block.index} ({job.output_name}) dispatched while streaming")
@@ -1003,6 +1116,7 @@ class InlineMediaDispatcher:
         """Cancel speculative handler runs of the current round (terminating their processes) and reset."""
         tasks = list(self._tasks.values())
         self._tasks = {}
+        self._task_kinds = {}
         self._task_targets = {}
         self._round_targets_by_body = {}
         self._claimed_targets = set()
@@ -1070,16 +1184,27 @@ class InlineMediaDispatcher:
         waits: dict[int, asyncio.Task[MediaOutcome]] = {}
         unused = dict(self._tasks)
         seen_targets: set[str] = set()
+        last_end_by_kind: dict[str, int] = {}
         for block in blocks:
             if block.index >= self.max_per_turn:
                 logger.warning(f"Dropping inline media block {block.index}: over the per-turn limit")
                 jobs.append(None)
                 continue
-            job = self._prepare(block)
+            parsed = parse_media_body(block.body) or {}
+            kind_key = str(parsed.get("kind") or "").strip().lower()
+            if not kind_key and len(self.rules) == 1:
+                kind_key = next(iter(self.rules))
+            since_offset = last_end_by_kind.get(kind_key, 0) if kind_key else 0
+            ctx_before = _extract_context_before(
+                final_text, blocks, block, since_offset=since_offset, orphan_lines=scan.orphan_lines
+            )
+            job = self._prepare(block, context_before=ctx_before)
             jobs.append(job)
             if job.rule is None:
                 logger.warning(f"Removing inline media block {block.index}: {job.error}")
                 continue
+            if job.runnable:
+                last_end_by_kind[job.rule.kind] = block.end
             if job.target in seen_targets:
                 job.duplicate = True  # same output twice: one handler run, one attachment
                 continue
@@ -1094,6 +1219,7 @@ class InlineMediaDispatcher:
         for task in unused.values():
             task.cancel()
         self._tasks = {}
+        self._task_kinds = {}
         self._task_targets = {}
         self._round_targets_by_body = {}
         self._claimed_targets = set()

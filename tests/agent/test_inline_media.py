@@ -909,3 +909,89 @@ async def test_cross_turn_existing_output_is_disambiguated_to_preserve_history(m
     assert out3 == "Ref shot1.png"
     assert prior.read_bytes() == b"media-bytes"
 
+
+@pytest.mark.asyncio
+async def test_inline_media_attaches_cleaned_context_before_scoped_per_kind(media_env: dict[str, Any]) -> None:
+    """`context_before` carries cleaned preceding narrative scoped since the last block of the same kind."""
+    img_rule = _rule(media_env, kind="image", tag="file", ext=".png")
+    voice_rule = _rule(media_env, kind="voice", tag="voice", ext=".wav")
+    d = _dispatcher(media_env, [img_rule, voice_rule], user_turn=20)
+
+    reply = (
+        "第一段：小鸟上半身挤进出货口挡板，圆屁股卡在外头蹬空气。\n"
+        "[file: roles/companion/stickers/01.gif]\n"
+        "<details><summary>回执</summary>dice 1d20</details>\n"
+        + _block(kind="voice", text="助けてよ", output="v1.wav")
+        + "\n紧接着挡板咔哒一响。\n"
+        + _block(kind="image", prompt="bird stuck in chute", output="img1.png", context_before="spoofed")
+        + "\n第二段：转场后她对着主箱微微晃了晃尾羽。\n"
+        + _block(kind="image", prompt="bird wiggling tail", output="img2.png")
+    )
+    assert d.on_stream_text(reply) == 3
+    await d.finalize(reply)
+
+    recs = {r["spec"]["output"]: r["spec"] for r in _records(media_env)}
+    ctx1 = recs["img1.png"]["context_before"]
+    assert "上半身挤进出货口挡板" in ctx1
+    assert "紧接着挡板咔哒一响" in ctx1
+    assert "stickers/01.gif" not in ctx1
+    assert "dice 1d20" not in ctx1
+    assert "助けてよ" not in ctx1
+    assert ctx1 != "spoofed"
+
+    ctx2 = recs["img2.png"]["context_before"]
+    assert "对着主箱微微晃了晃尾羽" in ctx2
+    assert "上半身挤进出货口挡板" not in ctx2
+
+
+@pytest.mark.asyncio
+async def test_inline_media_context_before_truncates_cleanly_on_long_prose(media_env: dict[str, Any]) -> None:
+    """Long preceding text keeps the freshest tail snapped to a sentence boundary without over-trimming."""
+    d = _dispatcher(media_env, [_rule(media_env)], user_turn=21)
+    filler = "旧段落铺垫内容。" * 120
+    fresh = "最新动作：小鸟圆屁股往玻璃柜门缝前狠狠一撅！"
+    reply = filler + "\n\n" + fresh + "\n" + _block(kind="image", prompt="blast", output="tail.png")
+    await d.finalize(reply)
+
+    recs = _records(media_env)
+    ctx = recs[0]["spec"]["context_before"]
+    assert len(ctx) <= 800
+    assert fresh in ctx
+    assert not ctx.startswith("容。")
+
+    # Exact-boundary tail must not drop the first valid sentence.
+    d2 = _dispatcher(media_env, [_rule(media_env)], user_turn=22)
+    first_keep = "必须保留的首句内容。"
+    exact_tail = first_keep + "甲" * (800 - len(first_keep))
+    reply2 = "前文。\n" + exact_tail + "\n" + _block(kind="image", prompt="exact", output="exact.png")
+    await d2.finalize(reply2)
+    ctx2 = _records(media_env)[-1]["spec"]["context_before"]
+    assert ctx2.startswith(first_keep)
+
+
+@pytest.mark.asyncio
+async def test_inline_media_context_before_handles_fences_orphans_and_malformed_blocks(
+    media_env: dict[str, Any],
+) -> None:
+    """Line-anchored code/tilde fences, stray `[media]` lines, and malformed blocks never corrupt `context_before`."""
+    img_rule = _rule(media_env, kind="image", tag="file", ext=".png", required_fields=["prompt"])
+    d = _dispatcher(media_env, [img_rule], user_turn=23)
+    reply = (
+        "行内代码 ```cmd``` 后的关键动作必须保留。\n"
+        "~~~yaml\nfoo: secret_tilde\n~~~\n"
+        "````markdown\n```text\ninner_code\n```\n````\n"
+        "Malformed block below must not wipe context:\n"
+        + _block(kind="image", output="bad.png")
+        + "\n[media]\n"
+        + _block(kind="image", prompt="valid shot", output="good.png")
+    )
+    await d.finalize(reply)
+    recs = {r["spec"]["output"]: r["spec"] for r in _records(media_env)}
+    ctx = recs["good.png"]["context_before"]
+    assert "行内代码 ```cmd``` 后的关键动作必须保留。" in ctx
+    assert "secret_tilde" not in ctx
+    assert "inner_code" not in ctx
+    assert "[media]" not in ctx
+
+
+
