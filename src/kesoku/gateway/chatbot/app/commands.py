@@ -83,13 +83,14 @@ from kesoku.gateway.chatbot.app.lexical import (
 from kesoku.gateway.chatbot.app.lexical import (
     _parse_lexical_token as _parse_lexical_token,
 )
-from kesoku.gateway.chatbot.app.media import probe_audio_duration_ms
+from kesoku.gateway.chatbot.app.media import guess_mime, probe_audio_duration_ms
 from kesoku.gateway.chatbot.app.proposals import proposal_for_wire
 from kesoku.gateway.chatbot.app.protocol import (
     AVATAR_REF_RE,
     LIMITS,
     MODE_ID_RE,
     ROLE_ID_RE,
+    SESSION_ID_RE,
     ProtocolError,
     bounded_int,
     optional_str,
@@ -97,6 +98,7 @@ from kesoku.gateway.chatbot.app.protocol import (
     require_str,
 )
 from kesoku.gateway.chatbot.app.segments import media_file_rev, message_to_record
+from kesoku.gateway.chatbot.deferred_media import sanitize_error_reason
 from kesoku.logger import setup_logger
 from kesoku.utils.ui_markup import format_multi_selection
 
@@ -2401,6 +2403,12 @@ class RequestHandlers:
         session_id: str | None = None
         if AVATAR_REF_RE.match(ref):
             path = self.app.persona.resolve_avatar_ref(ref)
+        elif not payload.get("session_id") and self._is_shared_workspace_media_ref(ref):
+            raw = ref
+            m = re.match(r"^\[(?:file|voice):\s*(.+?)\s*\]$", raw)
+            if m:
+                raw = m.group(1)
+            path = await asyncio.to_thread(self._resolve_local_ref, raw, None)
         else:
             session_id = require_session_id(payload)
             session = await self._get_session(session_id)
@@ -2415,7 +2423,11 @@ class RequestHandlers:
             is_avatar = bool(AVATAR_REF_RE.match(ref))
             ref_inner = raw if not is_avatar else ref
             ref_name = os.path.basename(ref_inner.rstrip("/\\")) or ref_inner
-            if not is_avatar and await asyncio.to_thread(self._has_pending_hydrate_candidate, staging, raw):
+            if (
+                not is_avatar
+                and session_id
+                and await asyncio.to_thread(self._has_pending_hydrate_candidate, staging, raw)
+            ):
                 logger.debug(
                     "media.hydrate pending (session=%s, ref_basename=%s)",
                     session_id or "-",
@@ -2457,6 +2469,502 @@ class RequestHandlers:
             if duration_ms is not None:
                 out["duration_ms"] = duration_ms
         return Reply("media.ready", out, session_id=session_id)
+
+    # ------------------------------------------------------------------ media.info
+    _MEDIA_META_MAX_BYTES = 256 * 1024
+    _MEDIA_JSONL_TAIL_BYTES = 16 * 1024 * 1024
+    _MEDIA_PROMPT_MAX_CHARS = 24000
+    _MEDIA_TEXT_MAX_CHARS = 4000
+
+    @staticmethod
+    def _is_shared_workspace_media_ref(ref: str) -> bool:
+        raw = str(ref or "").strip()
+        m = re.match(r"^\[(?:file|voice):\s*(.+?)\s*\]$", raw)
+        if m:
+            raw = m.group(1)
+        if not raw or "\x00" in raw or os.path.isabs(raw):
+            return False
+        parts = raw.replace("\\", "/").split("/")
+        return bool(parts) and parts[0] in ("roles", "characters", "user", "games", "pkmn")
+
+    @staticmethod
+    def _is_real_int(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    @staticmethod
+    def _is_real_num(value: Any) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+    @staticmethod
+    def _clip_info_str(value: Any, max_len: int) -> str:
+        if not isinstance(value, str):
+            return ""
+        text = value.strip()
+        if len(text) > max_len:
+            return text[: max_len - 1] + "…"
+        return text
+
+    @staticmethod
+    def _read_image_dimensions(path: str) -> tuple[int, int] | None:
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                w, h = img.size
+            if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0:
+                return w, h
+        except Exception:  # noqa: BLE001 - non-image or unreadable header
+            return None
+        return None
+
+    def _is_jailed_media_sidecar(self, candidate: str, staging: str | None) -> str | None:
+        roots = [r for r in (staging, *self._hydrate_roots()) if r and os.path.isdir(r)]
+        for root in roots:
+            if realpath_within(root, candidate):
+                real = os.path.realpath(candidate)
+                if os.path.isfile(real):
+                    return real
+        return None
+
+    def _resolve_safe_client_ref(self, raw_rel: str, staging: str | None) -> str | None:
+        """Validate a relative media path from metadata and return a jailed client `ref` for `media.hydrate`."""
+        rel = str(raw_rel or "").strip().replace("\\", "/")
+        if not rel or "\x00" in rel or os.path.isabs(rel) or ".." in rel.split("/"):
+            return None
+        resolved = self._resolve_local_ref(rel, staging)
+        if not resolved or not os.path.isfile(resolved):
+            return None
+        norm = os.path.normpath(rel).replace("\\", "/")
+        if not norm or norm in (".", "..") or ".." in norm.split("/"):
+            return None
+        return norm
+
+    def _resolve_character_photo_rel(self, name: str) -> tuple[str | None, str]:
+        """Resolve a character name/alias to `(awd_rel_path, basename)` preferring `image` over `avatar`."""
+        needle = str(name or "").strip().lower()
+        chars_root = os.path.join(self.app.awd, "characters")
+        if not needle or not os.path.isdir(chars_root):
+            return None, ""
+        for sub, entry in self._iter_character_registry():
+            names = [str(entry.get("name") or ""), str(entry.get("trigger") or "")]
+            aliases = entry.get("aliases")
+            if isinstance(aliases, list):
+                names.extend(str(a) for a in aliases)
+            if not any(n.strip().lower() == needle for n in names if n):
+                continue
+            for field in ("image", "avatar"):
+                raw_val = entry.get(field)
+                if not isinstance(raw_val, str):
+                    continue
+                rel = raw_val.strip().replace("\\", "/")
+                if not rel or "\x00" in rel or os.path.isabs(rel) or ".." in rel.split("/"):
+                    continue
+                for cand in (os.path.join(self.app.awd, rel), os.path.join(chars_root, sub, rel)):
+                    jailed = self._jail_hydrate_path(cand)
+                    if jailed and os.path.isfile(jailed) and realpath_within(self.app.awd, jailed):
+                        rel_out = os.path.relpath(jailed, os.path.realpath(self.app.awd)).replace(os.sep, "/")
+                        return rel_out, os.path.basename(jailed)
+        return None, ""
+
+    def _read_media_meta_sidecar(self, real_path: str, staging: str | None) -> dict[str, Any] | None:
+        meta_cand = f"{real_path}.meta.json"
+        meta_real = self._is_jailed_media_sidecar(meta_cand, staging)
+        if not meta_real:
+            return None
+        try:
+            with open(meta_real, "rb") as fh:
+                raw = fh.read(self._MEDIA_META_MAX_BYTES + 1)
+            if len(raw) > self._MEDIA_META_MAX_BYTES:
+                return None
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+
+    def _lookup_legacy_playtest_media(self, staging: str, real_path: str) -> dict[str, Any] | None:
+        """Reconstruct generation metadata for older images from `$STAGING_DIR/.playtest_media.jsonl`."""
+        jsonl_cand = os.path.join(staging, ".playtest_media.jsonl")
+        if not realpath_within(staging, jsonl_cand) or not os.path.isfile(jsonl_cand):
+            return None
+        target_real = os.path.realpath(real_path)
+        target_base = os.path.basename(target_real)
+        target_base_bytes = target_base.encode("utf-8")
+        exact_hit: dict[str, Any] | None = None
+        base_hit: dict[str, Any] | None = None
+        try:
+            file_size = os.path.getsize(jsonl_cand)
+            with open(jsonl_cand, "rb") as fh:
+                if file_size > self._MEDIA_JSONL_TAIL_BYTES:
+                    fh.seek(file_size - self._MEDIA_JSONL_TAIL_BYTES)
+                    fh.readline()  # discard partial first line
+                for raw_line in fh:
+                    if target_base_bytes not in raw_line:
+                        continue
+                    try:
+                        rec = json.loads(raw_line.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    kind = str(rec.get("kind") or "")
+                    if kind not in ("image_compiler", "image"):
+                        continue
+                    out_raw = str(rec.get("output") or "").strip()
+                    if not out_raw:
+                        continue
+                    if os.path.basename(out_raw) != target_base:
+                        continue
+                    try:
+                        if os.path.realpath(out_raw) == target_real:
+                            exact_hit = rec
+                            continue
+                    except OSError:
+                        pass
+                    base_hit = rec
+        except OSError:
+            return None
+
+        hit = exact_hit or base_hit
+        if not hit:
+            return None
+
+        compiled_raw = hit.get("compiled_json")
+        compiled_str = compiled_raw if isinstance(compiled_raw, str) and compiled_raw.strip() else ""
+        brief = str(hit.get("brief") or hit.get("prompt") or "").strip()
+        base_prompt = str(hit.get("final_prompt") or hit.get("prompt") or brief).strip()
+        final_prompt = compiled_str or base_prompt
+        parsed_compiled: dict[str, Any] = {}
+        if compiled_str:
+            with contextlib.suppress(ValueError):
+                obj = json.loads(compiled_str)
+                if isinstance(obj, dict):
+                    parsed_compiled = obj
+
+        cam = parsed_compiled.get("camera") if isinstance(parsed_compiled.get("camera"), dict) else {}
+        aspect_ratio = str(hit.get("aspect_ratio") or cam.get("aspect_ratio") or "").strip()
+        shot = str(hit.get("shot") or cam.get("shot_type") or "").strip()
+        style_summary = str(parsed_compiled.get("art_style") or "").strip()
+
+        raw_cast = hit.get("cast") if isinstance(hit.get("cast"), list) else []
+        cast_names = [str(c).strip() for c in raw_cast if str(c or "").strip()]
+        forms_map = hit.get("forms") if isinstance(hit.get("forms"), dict) else {}
+        form_keys_map = hit.get("form_keys") if isinstance(hit.get("form_keys"), dict) else {}
+        raw_subjects = parsed_compiled.get("subjects") if isinstance(parsed_compiled.get("subjects"), list) else []
+
+        refs: list[dict[str, Any]] = []
+        cast_list: list[dict[str, Any]] = []
+        for idx, cname in enumerate(cast_names, 1):
+            rel_path, fname = self._resolve_character_photo_rel(cname)
+            fk = str(form_keys_map.get(cname) or "").strip()
+            fm = str(forms_map.get(cname) or "").strip()
+            # Also infer mascot/subject details from compiled JSON subjects when available.
+            subj_outfit = ""
+            is_mascot = bool(fk)
+            for s in raw_subjects:
+                if not isinstance(s, dict):
+                    continue
+                sname = str(s.get("name") or s.get("id") or "")
+                if cname.lower() in sname.lower():
+                    if "[fuse" in sname.lower():
+                        is_mascot = True
+                    outfit_val = s.get("outfit") or s.get("appearance")
+                    if isinstance(outfit_val, str) and outfit_val.strip():
+                        subj_outfit = outfit_val.strip()
+                    break
+            ref_item: dict[str, Any] = {
+                "index": idx,
+                "name": cname,
+                "ref_kind": "mascot_identity" if is_mascot else "base",
+                "file": fname,
+                "auto": True,
+            }
+            if rel_path:
+                ref_item["rel_path"] = rel_path
+            if fm:
+                ref_item["form"] = fm
+            if fk:
+                ref_item["form_key"] = fk
+            refs.append(ref_item)
+            c_item: dict[str, Any] = {"name": cname, "has_ref": bool(rel_path), "mascot": is_mascot}
+            if fm:
+                c_item["form"] = fm
+            if fk:
+                c_item["form_key"] = fk
+            if subj_outfit:
+                c_item["outfit"] = subj_outfit
+            cast_list.append(c_item)
+
+        scene: dict[str, Any] = {}
+        setting = parsed_compiled.get("setting_and_lighting")
+        if isinstance(setting, str) and setting.strip():
+            scene["location"] = setting.strip()
+        raw_panels = parsed_compiled.get("panels")
+        if isinstance(raw_panels, list) and raw_panels:
+            panel_txts: list[str] = []
+            for p in raw_panels[:6]:
+                if isinstance(p, str) and p.strip():
+                    panel_txts.append(p.strip())
+                elif isinstance(p, dict):
+                    desc = str(p.get("action") or p.get("description") or p.get("beat") or p.get("scene") or "").strip()
+                    if desc:
+                        panel_txts.append(desc)
+            if panel_txts:
+                scene["panels"] = panel_txts
+                scene["multi_panel"] = True
+        raw_forbid = parsed_compiled.get("forbid")
+        if isinstance(raw_forbid, list) and raw_forbid:
+            absent = [str(f).strip() for f in raw_forbid if isinstance(f, str) and f.strip()][:8]
+            if absent:
+                scene["absent_names"] = absent
+
+        out: dict[str, Any] = {
+            "v": 1,
+            "producer": "ai-image",
+            "reconstructed": True,
+            "turn": hit.get("turn"),
+            "aspect_ratio": aspect_ratio,
+            "shot": shot,
+            "extra": bool(hit.get("extra", False)),
+            "style_summary": style_summary,
+            "brief": brief,
+            "base_prompt": base_prompt,
+            "final_prompt": final_prompt,
+            "enhanced": bool(compiled_str),
+            "prompt_format": "json" if final_prompt.lstrip().startswith("{") else "prose",
+            "compiler_model": hit.get("compiler_model"),
+            "compiler_ms": hit.get("compiler_ms"),
+            "compiler_error": hit.get("compiler_error"),
+            "refs": refs,
+            "cast": cast_list,
+            "scene": scene,
+        }
+        return out
+
+    def _build_media_info_payload(self, ref: str, real_path: str, staging: str | None) -> dict[str, Any]:
+        st = os.stat(real_path)
+        mime = guess_mime(real_path)
+        dims = self._read_image_dimensions(real_path) if mime.startswith("image/") else None
+        file_info: dict[str, Any] = {
+            "name": os.path.basename(real_path),
+            "mime": mime,
+            "bytes": int(st.st_size),
+            "mtime": float(st.st_mtime),
+        }
+        if dims is not None:
+            file_info["width"] = dims[0]
+            file_info["height"] = dims[1]
+
+        raw_meta = self._read_media_meta_sidecar(real_path, staging)
+        reconstructed = False
+        if raw_meta is None and staging and realpath_within(staging, real_path):
+            raw_meta = self._lookup_legacy_playtest_media(staging, real_path)
+            reconstructed = bool(raw_meta and raw_meta.get("reconstructed"))
+
+        if raw_meta is None:
+            return {
+                "ok": True,
+                "available": False,
+                "reconstructed": False,
+                "ref": ref,
+                "file": file_info,
+            }
+
+        refs_out: list[dict[str, Any]] = []
+        raw_refs = raw_meta.get("refs")
+        if isinstance(raw_refs, list):
+            for idx, item in enumerate(raw_refs[:12], 1):
+                if not isinstance(item, dict):
+                    continue
+                rk = str(item.get("ref_kind") or "base").strip()
+                if rk not in ("base", "mascot_identity", "mascot_design", "extra"):
+                    rk = "base"
+                rel_candidate = str(item.get("rel_path") or "").strip()
+                safe_ref = self._resolve_safe_client_ref(rel_candidate, staging) if rel_candidate else None
+                raw_idx = item.get("index")
+                entry: dict[str, Any] = {
+                    "index": int(raw_idx) if self._is_real_int(raw_idx) and raw_idx > 0 else idx,
+                    "name": self._clip_info_str(item.get("name"), 120),
+                    "ref_kind": rk,
+                    "file": self._clip_info_str(os.path.basename(str(item.get("file") or rel_candidate)), 160),
+                    "auto": bool(item.get("auto", False)),
+                }
+                if safe_ref:
+                    entry["ref"] = safe_ref
+                form_txt = self._clip_info_str(item.get("form"), 400)
+                if form_txt:
+                    entry["form"] = form_txt
+                form_key = self._clip_info_str(item.get("form_key"), 80)
+                if form_key:
+                    entry["form_key"] = form_key
+                refs_out.append(entry)
+
+        cast_out: list[dict[str, Any]] = []
+        raw_cast = raw_meta.get("cast")
+        if isinstance(raw_cast, list):
+            for item in raw_cast[:16]:
+                if not isinstance(item, dict):
+                    continue
+                cname = self._clip_info_str(item.get("name"), 120)
+                if not cname:
+                    continue
+                c_entry: dict[str, Any] = {
+                    "name": cname,
+                    "has_ref": bool(item.get("has_ref", False)),
+                    "mascot": bool(item.get("mascot", False)),
+                }
+                for field, lim in (
+                    ("role", 120),
+                    ("outfit", 400),
+                    ("form", 400),
+                    ("form_key", 80),
+                    ("round_skill", 300),
+                ):
+                    val = self._clip_info_str(item.get(field), lim)
+                    if val:
+                        c_entry[field] = val
+                for field in ("gear", "marks", "statuses"):
+                    vals = item.get(field)
+                    if isinstance(vals, list):
+                        cleaned = [self._clip_info_str(x, 200) for x in vals[:10] if self._clip_info_str(x, 200)]
+                        if cleaned:
+                            c_entry[field] = cleaned
+                cast_out.append(c_entry)
+
+        scene_out: dict[str, Any] = {}
+        raw_scene = raw_meta.get("scene")
+        if isinstance(raw_scene, dict):
+            loc = self._clip_info_str(raw_scene.get("location"), 600)
+            if loc:
+                scene_out["location"] = loc
+            if raw_scene.get("multi_panel"):
+                scene_out["multi_panel"] = True
+            raw_panels = raw_scene.get("panels")
+            if isinstance(raw_panels, list):
+                panels = [self._clip_info_str(p, 400) for p in raw_panels[:8] if self._clip_info_str(p, 400)]
+                if panels:
+                    scene_out["panels"] = panels
+            raw_absent = raw_scene.get("absent_names")
+            if isinstance(raw_absent, list):
+                absent = [self._clip_info_str(a, 160) for a in raw_absent[:12] if self._clip_info_str(a, 160)]
+                if absent:
+                    scene_out["absent_names"] = absent
+
+        final_prompt = self._clip_info_str(raw_meta.get("final_prompt"), self._MEDIA_PROMPT_MAX_CHARS)
+        base_prompt = self._clip_info_str(raw_meta.get("base_prompt"), self._MEDIA_PROMPT_MAX_CHARS)
+        brief = self._clip_info_str(raw_meta.get("brief"), self._MEDIA_TEXT_MAX_CHARS)
+        shown_prompt = final_prompt or base_prompt or brief
+        prompt_format = str(raw_meta.get("prompt_format") or "").strip()
+        if prompt_format not in ("json", "prose"):
+            prompt_format = "json" if shown_prompt.lstrip().startswith("{") else "prose"
+
+        turn_val = raw_meta.get("turn")
+        elapsed_val = raw_meta.get("elapsed_ms")
+        compiler_ms_val = raw_meta.get("compiler_ms")
+        retries_val = raw_meta.get("safety_retries")
+        created_val = raw_meta.get("created_at")
+
+        payload: dict[str, Any] = {
+            "ok": True,
+            "available": True,
+            "reconstructed": reconstructed,
+            "ref": ref,
+            "file": file_info,
+            "producer": self._clip_info_str(raw_meta.get("producer"), 40) or "ai-image",
+            "model": self._clip_info_str(raw_meta.get("model"), 120),
+            "aspect_ratio": self._clip_info_str(raw_meta.get("aspect_ratio"), 24),
+            "image_size": self._clip_info_str(raw_meta.get("image_size"), 24),
+            "shot": self._clip_info_str(raw_meta.get("shot"), 40),
+            "extra": bool(raw_meta.get("extra", False)),
+            "dry_run": bool(raw_meta.get("dry_run", False)),
+            "enhanced": bool(raw_meta.get("enhanced", False)),
+            "prompt_format": prompt_format,
+            "safety_retries": int(retries_val) if self._is_real_int(retries_val) and retries_val >= 0 else 0,
+            "brief": brief,
+            "base_prompt": base_prompt,
+            "final_prompt": shown_prompt,
+            "refs": refs_out,
+            "cast": cast_out,
+            "scene": scene_out,
+        }
+        if self._is_real_int(turn_val) and turn_val > 0:
+            payload["turn"] = turn_val
+        if self._is_real_num(created_val) and float(created_val) > 0:
+            payload["created_at"] = float(created_val)
+        if self._is_real_num(elapsed_val) and float(elapsed_val) >= 0:
+            payload["elapsed_ms"] = round(float(elapsed_val), 1)
+        if self._is_real_num(compiler_ms_val) and float(compiler_ms_val) >= 0:
+            payload["compiler_ms"] = round(float(compiler_ms_val), 1)
+        for field, lim in (
+            ("job_id", 40),
+            ("rewrite_model", 120),
+            ("compiler_model", 120),
+            ("compiler_skip_reason", 120),
+            ("style_arg", 240),
+            ("style_summary", 400),
+            ("style_line", 600),
+        ):
+            val = self._clip_info_str(raw_meta.get(field), lim)
+            if val:
+                payload[field] = val
+        raw_comp_err = raw_meta.get("compiler_error")
+        if isinstance(raw_comp_err, str) and raw_comp_err.strip():
+            payload["compiler_error"] = sanitize_error_reason(raw_comp_err, default="compiler failed")
+        return payload
+
+    def _infer_staging_from_path(self, real_path: str) -> str | None:
+        """If `real_path` sits inside `<sessions_dir>/<workspace>/...`, return that workspace staging dir."""
+        sdir = self.app.sessions_dir
+        if not sdir or not os.path.isdir(sdir) or not realpath_within(sdir, real_path):
+            return None
+        sdir_real = os.path.realpath(sdir)
+        rel = os.path.relpath(os.path.realpath(real_path), sdir_real)
+        parts = rel.split(os.sep)
+        if len(parts) < 2 or not parts[0] or parts[0] in (".", ".."):
+            return None
+        cand = os.path.join(sdir_real, parts[0])
+        return cand if os.path.isdir(cand) and realpath_within(sdir_real, cand) else None
+
+    async def handle_media_info(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
+        """`media.info{session_id?, ref}` -> `{ok, available, file, model, final_prompt, refs, cast, ...}`."""
+        del ctx
+        ref = require_str(payload, "ref", max_len=1024).strip()
+        session_id = optional_str(payload, "session_id", max_len=64)
+        staging: str | None = None
+        if AVATAR_REF_RE.match(ref):
+            path = self.app.persona.resolve_avatar_ref(ref)
+        elif session_id:
+            if not SESSION_ID_RE.match(session_id):
+                raise ProtocolError("BAD_REQUEST", "invalid session_id")
+            session = await self._get_session(session_id)
+            staging = os.path.join(self.app.sessions_dir, session.workspace_name)
+            raw = ref
+            m = re.match(r"^\[(?:file|voice):\s*(.+?)\s*\]$", raw)
+            if m:
+                raw = m.group(1)
+            raw = raw.replace("$STAGING_DIR", staging).replace("${STAGING_DIR}", staging)
+            path = await asyncio.to_thread(self._resolve_hydrate_candidate, staging, raw)
+        else:
+            raw = ref
+            m = re.match(r"^\[(?:file|voice):\s*(.+?)\s*\]$", raw)
+            if m:
+                raw = m.group(1)
+            path = await asyncio.to_thread(self._resolve_local_ref, raw, None)
+            if not path:
+                def _try_workspace() -> str | None:
+                    try:
+                        _, real_ws = self._resolve_workspace_path(raw, allow_root=False)
+                    except ProtocolError:
+                        return None
+                    return real_ws if os.path.isfile(real_ws) else None
+
+                path = await asyncio.to_thread(_try_workspace)
+            if path:
+                staging = await asyncio.to_thread(self._infer_staging_from_path, path)
+
+        if not path or not await asyncio.to_thread(os.path.isfile, path):
+            raise ProtocolError("NOT_FOUND", "media not available")
+
+        return await asyncio.to_thread(self._build_media_info_payload, ref, path, staging)
 
     # ------------------------------------------------------------------ lexical
     def _has_mock_or_injected_llm(self) -> bool:

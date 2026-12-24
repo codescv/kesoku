@@ -52,6 +52,7 @@ STAGING_EXCLUDED_SUFFIXES: tuple[str, ...] = (
     ".pending.json",
     ".error.json",
     ".job.json",
+    ".meta.json",
     ".part",
 )
 # Upper bound on files counted inside one first-level directory (keeps huge trees cheap to list).

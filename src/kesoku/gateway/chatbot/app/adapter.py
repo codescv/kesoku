@@ -515,6 +515,7 @@ class AppChatbot(Chatbot):
             "avatar.generate": p.handle_avatar_generate,
             "avatar.apply": p.handle_avatar_apply,
             "media.hydrate": r.handle_media_hydrate,
+            "media.info": r.handle_media_info,
             "lexical.explain": r.handle_lexical_explain,
             "workspace.list": r.handle_workspace_list,
             "workspace.read": r.handle_workspace_read,
