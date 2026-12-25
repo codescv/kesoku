@@ -3275,7 +3275,7 @@ print(json.dumps({"ok": True}))
 
 async def test_roster_update_gm_render_delegation_and_fallbacks(env, monkeypatch) -> None:
     """`roster.update` delegates context refresh to `gm.py roster render` and falls back cleanly on absence/errors."""
-    from kesoku.gateway.chatbot.app import commands as app_commands
+    from kesoku.gateway.chatbot.app import game_state as app_game_state
 
     tmp = env["tmp"]
     sid = await create_session(env)
@@ -3426,7 +3426,7 @@ print(json.dumps({{"ok": True, "rendered": ["60-roster.md", "20-scene.md"]}}))
     (staging / "context" / "60-roster.md").unlink()
     warn_msgs: list[str] = []
     monkeypatch.setattr(
-        app_commands.logger,
+        app_game_state.logger,
         "warning",
         lambda msg, *a, **_kw: warn_msgs.append(msg % a if a else str(msg)),
     )
