@@ -1,7 +1,7 @@
 """Contracts shared by the app channel adapter and its feature services.
 
-Feature services (`commands`, `persona`, `proposals`, `memory_policy`, ...) receive an `AppHost` (implemented
-by `AppChatbot`) and expose async request handlers::
+Feature services (`commands`, `game_state`, `persona`, `proposals`, `memory_policy`, ...) receive an `AppHost`
+(implemented by `AppChatbot`) and expose async request handlers::
 
     async def handle_xxx(self, ctx: RequestContext, payload: dict) -> dict | Reply | None
 

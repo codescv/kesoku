@@ -24,6 +24,7 @@ from kesoku.db import Message
 from kesoku.db.manager import DatabaseManager
 from kesoku.gateway.attachment_manager import AttachmentManager
 from kesoku.gateway.chatbot.app.commands import CROSS_CHANNEL_IGNORE_GLOBS, RequestHandlers
+from kesoku.gateway.chatbot.app.game_state import GameStateService
 from kesoku.gateway.chatbot.app.host import Reply, RequestContext, realpath_within
 from kesoku.gateway.chatbot.app.lexical import extract_japanese_sentences_from_segments
 from kesoku.gateway.chatbot.app.link import EngineLink
@@ -220,6 +221,7 @@ class AppChatbot(Chatbot):
         if self.proposals.on_staged not in listeners:
             listeners.append(self.proposals.on_staged)
         self.persona = PersonaService(self)
+        self.game_state = GameStateService(self, scan_state=self.state_watcher.scan)
         self.requests = RequestHandlers(self)
         self.attachment_manager = AttachmentManager(sessions_dir=self.sessions_dir)
 
@@ -472,6 +474,7 @@ class AppChatbot(Chatbot):
     def _build_handlers(self) -> dict[str, Callable[[RequestContext, dict[str, Any]], Awaitable[Any]]]:
         r = self.requests
         p = self.persona
+        g = self.game_state
         return {
             "sync.replay": r.handle_sync_replay,
             "session.list": r.handle_session_list,
@@ -490,11 +493,11 @@ class AppChatbot(Chatbot):
             "mode.defaults.get": r.handle_mode_defaults_get,
             "mode.defaults.set": r.handle_mode_defaults_set,
             "llm.defaults.set": r.handle_llm_defaults_set,
-            "character.list": r.handle_character_list,
-            "roster.update": r.handle_roster_update,
-            "roster.delete": r.handle_roster_delete,
-            "party.update": r.handle_party_update,
-            "rules.update": r.handle_rules_update,
+            "character.list": g.handle_character_list,
+            "roster.update": g.handle_roster_update,
+            "roster.delete": g.handle_roster_delete,
+            "party.update": g.handle_party_update,
+            "rules.update": g.handle_rules_update,
             "model.set": r.handle_model_set,
             "role.set": r.handle_role_set,
             "memory.list": r.handle_memory_list,
