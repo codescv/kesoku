@@ -31,7 +31,7 @@ import tempfile
 import textwrap
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 import yaml
@@ -735,6 +735,8 @@ class InlineMediaDispatcher:
         user_turn: int | None = None,
         supports_deferred_media: bool = False,
         max_per_turn: int = 6,
+        max_per_kind: dict[str, int] | None = None,
+        max_per_kind_resolver: Callable[[], dict[str, int]] | None = None,
         extra_env: dict[str, str] | None = None,
         all_rules: list[InlineMediaRule] | None = None,
     ) -> None:
@@ -749,6 +751,8 @@ class InlineMediaDispatcher:
             supports_deferred_media: Whether the chatbot delivers two-phase deferred media
                 (`KESOKU_DEFERRED_MEDIA=1`, short `timeout_seconds`) or needs the file before delivery.
             max_per_turn: Maximum number of blocks executed per reply.
+            max_per_kind: Optional static per-kind maximum block counts (e.g. `{"image": 1}`).
+            max_per_kind_resolver: Optional callback returning dynamic per-kind maximum counts (merged via `min`).
             extra_env: Extra environment variables applied before the engine variables (e.g. `[shell].env`).
             all_rules: Every configured rule (only used to tell "kind configured for another role" apart in logs).
         """
@@ -759,6 +763,10 @@ class InlineMediaDispatcher:
         self.user_turn = user_turn
         self.supports_deferred_media = supports_deferred_media
         self.max_per_turn = max(0, int(max_per_turn))
+        self.max_per_kind: dict[str, int] = {}
+        self._merge_max_per_kind(self.max_per_kind, max_per_kind)
+        self._max_per_kind_resolver = max_per_kind_resolver
+        self._round_max_per_kind: dict[str, int] | None = None
         self.extra_env = dict(extra_env or {})
         self._all_kinds = {r.kind for r in (all_rules or rules)}
         self._tasks: dict[tuple[int, str], asyncio.Task[MediaOutcome]] = {}
@@ -766,6 +774,42 @@ class InlineMediaDispatcher:
         self._task_targets: dict[str, tuple[int, str]] = {}
         self._round_targets_by_body: dict[str, tuple[str, str]] = {}
         self._claimed_targets: set[str] = set()
+
+    @staticmethod
+    def _merge_max_per_kind(target: dict[str, int], raw: Any) -> None:
+        """Merge a `{kind: limit}` mapping into `target` using `min`, safely ignoring invalid entries."""
+        if not isinstance(raw, Mapping):
+            if raw is not None:
+                logger.warning(f"Ignoring non-mapping inline media limits: {type(raw).__name__}")
+            return
+        for raw_k, raw_v in raw.items():
+            kind = str(raw_k or "").strip().lower()
+            if not kind or isinstance(raw_v, bool):
+                continue
+            try:
+                cap = max(0, int(raw_v))
+            except (TypeError, ValueError):
+                logger.warning(f"Ignoring invalid inline media limit for kind {kind!r}: {raw_v!r}")
+                continue
+            target[kind] = min(target[kind], cap) if kind in target else cap
+
+    def _resolve_max_per_kind(self) -> dict[str, int]:
+        """Return effective per-kind caps by merging static caps with any dynamic resolver (strictest cap wins)."""
+        limits = dict(self.max_per_kind)
+        if self._max_per_kind_resolver is not None:
+            try:
+                dynamic = self._max_per_kind_resolver()
+            except Exception as e:  # noqa: BLE001 - dynamic limit lookup must never break media dispatch
+                logger.warning(f"Failed to resolve dynamic inline media limits: {e}")
+                dynamic = None
+            self._merge_max_per_kind(limits, dynamic)
+        return limits
+
+    def _get_round_max_per_kind(self) -> dict[str, int]:
+        """Return per-kind caps cached for the current streaming round."""
+        if self._round_max_per_kind is None:
+            self._round_max_per_kind = self._resolve_max_per_kind()
+        return self._round_max_per_kind
 
     @property
     def active(self) -> bool:
@@ -1083,7 +1127,11 @@ class InlineMediaDispatcher:
         started = 0
         scan = _scan(visible_text)
         blocks = scan.blocks
+        if not blocks:
+            return 0
+        kind_limits = self._get_round_max_per_kind()
         last_end_by_kind: dict[str, int] = {}
+        dispatched_by_kind: dict[str, int] = {}
         for block in blocks:
             if block.index >= self.max_per_turn:
                 break
@@ -1091,11 +1139,16 @@ class InlineMediaDispatcher:
                 cached_kind = self._task_kinds.get(block.key, "")
                 if cached_kind:
                     last_end_by_kind[cached_kind] = block.end
+                    dispatched_by_kind[cached_kind] = dispatched_by_kind.get(cached_kind, 0) + 1
                 continue
             parsed = parse_media_body(block.body) or {}
             kind_key = str(parsed.get("kind") or "").strip().lower()
             if not kind_key and len(self.rules) == 1:
                 kind_key = next(iter(self.rules))
+            if kind_key:
+                kind_limit = kind_limits.get(kind_key)
+                if kind_limit is not None and dispatched_by_kind.get(kind_key, 0) >= kind_limit:
+                    continue
             since_offset = last_end_by_kind.get(kind_key, 0) if kind_key else 0
             ctx_before = _extract_context_before(
                 visible_text, blocks, block, since_offset=since_offset, orphan_lines=scan.orphan_lines
@@ -1107,6 +1160,7 @@ class InlineMediaDispatcher:
             if job.rule is not None:
                 self._task_kinds[block.key] = job.rule.kind
                 last_end_by_kind[job.rule.kind] = block.end
+                dispatched_by_kind[job.rule.kind] = dispatched_by_kind.get(job.rule.kind, 0) + 1
             self._task_targets[job.target] = block.key
             started += 1
             logger.info(f"Inline media block {block.index} ({job.output_name}) dispatched while streaming")
@@ -1120,6 +1174,7 @@ class InlineMediaDispatcher:
         self._task_targets = {}
         self._round_targets_by_body = {}
         self._claimed_targets = set()
+        self._round_max_per_kind = None
         for task in tasks:
             if not task.done():
                 task.cancel()
@@ -1185,6 +1240,8 @@ class InlineMediaDispatcher:
         unused = dict(self._tasks)
         seen_targets: set[str] = set()
         last_end_by_kind: dict[str, int] = {}
+        kind_limits = self._resolve_max_per_kind()
+        accepted_by_kind: dict[str, int] = {}
         for block in blocks:
             if block.index >= self.max_per_turn:
                 logger.warning(f"Dropping inline media block {block.index}: over the per-turn limit")
@@ -1194,6 +1251,15 @@ class InlineMediaDispatcher:
             kind_key = str(parsed.get("kind") or "").strip().lower()
             if not kind_key and len(self.rules) == 1:
                 kind_key = next(iter(self.rules))
+            if kind_key:
+                kind_limit = kind_limits.get(kind_key)
+                if kind_limit is not None and accepted_by_kind.get(kind_key, 0) >= kind_limit:
+                    logger.info(
+                        f"Dropping inline media block {block.index} (kind={kind_key!r}): "
+                        f"over the per-kind limit ({kind_limit})"
+                    )
+                    jobs.append(None)
+                    continue
             since_offset = last_end_by_kind.get(kind_key, 0) if kind_key else 0
             ctx_before = _extract_context_before(
                 final_text, blocks, block, since_offset=since_offset, orphan_lines=scan.orphan_lines
@@ -1209,6 +1275,8 @@ class InlineMediaDispatcher:
                 job.duplicate = True  # same output twice: one handler run, one attachment
                 continue
             seen_targets.add(job.target)
+            if job.runnable:
+                accepted_by_kind[job.rule.kind] = accepted_by_kind.get(job.rule.kind, 0) + 1
             task = unused.pop(block.key, None)
             if task is None:
                 match = next((k for k in unused if k[1] == block.body), None)
@@ -1223,6 +1291,7 @@ class InlineMediaDispatcher:
         self._task_targets = {}
         self._round_targets_by_body = {}
         self._claimed_targets = set()
+        self._round_max_per_kind = None
         results = await asyncio.gather(*waits.values(), *unused.values(), return_exceptions=True)
         outcomes: dict[int, MediaOutcome] = {}
         for idx, res in zip(waits.keys(), results[: len(waits)]):

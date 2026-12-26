@@ -232,3 +232,33 @@ async def test_session_title_frontmatter_never_leaks_into_context_blocks(tmp_pat
     assert [(e.name, e.content) for e in entries] == [("scene", "Scene body")]
     assert "Hidden Title" not in await build_context_prefix(str(tmp_path))
     assert all("Hidden Title" not in e.content for e in context_dir.collect_context_entries_sync(str(tmp_path)))
+
+
+@pytest.mark.asyncio
+async def test_inline_media_limits_frontmatter_parsing_and_resolution(tmp_path: Path) -> None:
+    """`inline_media_limits` frontmatter parses per-kind caps, takes the strictest cap, and never leaks into body."""
+    assert context_dir.resolve_session_inline_media_limits(str(tmp_path)) == {}
+    assert context_dir.resolve_session_inline_media_limits("") == {}
+
+    ctx = tmp_path / "context"
+    ctx.mkdir()
+    (ctx / "10-game-gal#1.md").write_text(
+        "---\nmemory_policy: confirm_only\n"
+        "inline_media_limits: image=1, bogus, bad=abc, neg=-2, uni=², voice=3\n---\nDate rules",
+        encoding="utf-8",
+    )
+    (ctx / "20-nested.md").write_text(
+        "---\ninline_media_limits: image=2, voice=2\n---\n",
+        encoding="utf-8",
+    )
+
+    entries = await collect_context_entries(str(tmp_path), include_policy_only=True)
+    assert len(entries) == 2
+    assert entries[0].inline_media_limits == (("image", 1), ("voice", 3))
+    assert entries[1].inline_media_limits == (("image", 2), ("voice", 2))
+    assert context_dir.resolve_inline_media_limits(entries) == {"image": 1, "voice": 2}
+    assert context_dir.resolve_session_inline_media_limits(str(tmp_path)) == {"image": 1, "voice": 2}
+
+    rendered = await build_context_prefix(str(tmp_path))
+    assert "inline_media_limits" not in rendered
+    assert "Date rules" in rendered

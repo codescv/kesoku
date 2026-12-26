@@ -31,6 +31,9 @@ _NUMERIC_PREFIX_RE = re.compile(r"^\d+[-_]")
 # Strict key-value line check for safe YAML frontmatter stripping in `context/*.md` (R2-4).
 _FRONTMATTER_KV_LINE_RE = re.compile(r"^([a-zA-Z0-9_-]+)\s*:(.*)$")
 _VALID_MEMORY_POLICIES = frozenset({"full", "real_facts_only", "confirm_only", "isolated"})
+# Frontmatter key a mode/skill may set in `context/*.md` to cap inline ```media blocks per kind (e.g. `image=1`).
+INLINE_MEDIA_LIMITS_KEY = "inline_media_limits"
+_INLINE_MEDIA_LIMIT_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # Frontmatter key a mode/skill may set in `context/*.md` to declare whether the session runs on the real-world clock
 # (`realtime`, the default) or inside a fictional timeline (`fictional`: real-world clock prompts and timestamps are
 # withheld from the model).
@@ -71,6 +74,51 @@ class ContextEntry:
     content: str
     memory_policy: str | None = None
     clock_policy: str | None = None
+    inline_media_limits: tuple[tuple[str, int], ...] = ()
+
+
+def _parse_inline_media_limits(fm: dict[str, str], filename: str) -> tuple[tuple[str, int], ...]:
+    """Parse validated `inline_media_limits` (`kind=N[,kind2=M]`) frontmatter entries of one context file."""
+    raw = fm.get(INLINE_MEDIA_LIMITS_KEY, "").strip()
+    if not raw:
+        return ()
+    limits: dict[str, int] = {}
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            logger.warning(f"Context file '{filename}' has malformed inline_media_limits entry '{part}'; ignoring")
+            continue
+        raw_kind, raw_val = part.split("=", 1)
+        kind = raw_kind.strip().lower()
+        val_str = raw_val.strip()
+        if not _INLINE_MEDIA_LIMIT_KIND_RE.match(kind) or not (val_str.isascii() and val_str.isdigit()):
+            logger.warning(f"Context file '{filename}' has invalid inline_media_limits entry '{part}'; ignoring")
+            continue
+        val = int(val_str)
+        limits[kind] = min(limits[kind], val) if kind in limits else val
+    return tuple(sorted(limits.items()))
+
+
+def resolve_inline_media_limits(entries: Sequence[ContextEntry]) -> dict[str, int]:
+    """Resolve per-kind inline media limits across context entries (strictest/minimum limit per kind wins)."""
+    merged: dict[str, int] = {}
+    for entry in entries:
+        for kind, cap in entry.inline_media_limits:
+            merged[kind] = min(merged[kind], cap) if kind in merged else cap
+    return merged
+
+
+def resolve_session_inline_media_limits(staging_dir: str | None) -> dict[str, int]:
+    """Resolve per-kind inline media limits declared by a session's `context/*.md` files (`{}` on failure)."""
+    if not staging_dir:
+        return {}
+    try:
+        return resolve_inline_media_limits(collect_context_entries_sync(staging_dir, include_policy_only=True))
+    except Exception as e:  # noqa: BLE001 - inline media must never fail because of context files
+        logger.warning(f"Failed to resolve inline_media_limits from '{staging_dir}': {e}")
+        return {}
 
 
 def _parse_clock_policy(fm: dict[str, str], filename: str) -> str | None:
@@ -255,7 +303,9 @@ def collect_context_entries_sync(
             else:
                 logger.warning(f"Context file '{filename}' has unknown memory_policy '{raw_policy}'; ignoring")
         clock_policy = _parse_clock_policy(fm, filename)
-        if content or (include_policy_only and (policy is not None or clock_policy is not None)):
+        inline_media_limits = _parse_inline_media_limits(fm, filename)
+        has_policy = policy is not None or clock_policy is not None or bool(inline_media_limits)
+        if content or (include_policy_only and has_policy):
             name = context_block_name(filename)
             entries.append(
                 ContextEntry(
@@ -263,6 +313,7 @@ def collect_context_entries_sync(
                     truncate_context_content(content) if content else "",
                     memory_policy=policy,
                     clock_policy=clock_policy,
+                    inline_media_limits=inline_media_limits,
                 )
             )
     return entries
@@ -321,7 +372,9 @@ async def collect_context_entries(
             else:
                 logger.warning(f"Context file '{filename}' has unknown memory_policy '{raw_policy}'; ignoring")
         clock_policy = _parse_clock_policy(fm, filename)
-        if content or (include_policy_only and (policy is not None or clock_policy is not None)):
+        inline_media_limits = _parse_inline_media_limits(fm, filename)
+        has_policy = policy is not None or clock_policy is not None or bool(inline_media_limits)
+        if content or (include_policy_only and has_policy):
             name = context_block_name(filename)
             entries.append(
                 ContextEntry(
@@ -329,6 +382,7 @@ async def collect_context_entries(
                     truncate_context_content(content) if content else "",
                     memory_policy=policy,
                     clock_policy=clock_policy,
+                    inline_media_limits=inline_media_limits,
                 )
             )
     return entries

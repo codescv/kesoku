@@ -346,3 +346,62 @@ async def test_reply_channel_private_blocks_never_dispatch(tmp_path: Path) -> No
     assert not (env.staging / "secret.png").exists()
     for text in env.previews:
         assert not text or ("`" not in text and "secret" not in text)
+
+
+async def test_context_inline_media_limits_enforced_after_round1_tool_writes_context(tmp_path: Path) -> None:
+    """`inline_media_limits: image=1` created in round 1 caps round 2 to one image while keeping voice."""
+    env = _Env(tmp_path, stream=True)
+    voice_script = tmp_path / "handler.py"
+    env.cfg.agent.inline_media.append(
+        type(env.cfg.agent.inline_media[0])(
+            kind="voice",
+            tag="voice",
+            ext=".wav",
+            command=[sys.executable, str(voice_script), "{spec_file}", "{output_path}"],
+            required_fields=["text"],
+        )
+    )
+
+    async def exec_tool(call: Any, tc_msg: Message, **kwargs: Any) -> Message:
+        ctx_dir = env.staging / "context"
+        ctx_dir.mkdir(parents=True, exist_ok=True)
+        (ctx_dir / "10-game-gal#1.md").write_text(
+            "---\nmemory_policy: confirm_only\ninline_media_limits: image=1\n---\n# Date\n",
+            encoding="utf-8",
+        )
+        return Message(
+            session_id=SID, chatbot_id=tc_msg.chatbot_id, channel_id=tc_msg.channel_id, sender="run_shell_command",
+            role=MessageRole.TOOL, type=MessageType.TOOL_RESULT, content="started", status="responded",
+            parent_id=tc_msg.id,
+        )
+
+    async def round1(on_chunk: Any) -> LLMResponse:
+        return LLMResponse(
+            content="",
+            tool_calls=[ToolCallRequest(tool_call_id="c1", name="run_shell_command", arguments={"command": "start"})],
+        )
+
+    async def round2(on_chunk: Any) -> LLMResponse:
+        acc = await _stream(
+            on_chunk,
+            [
+                "Beat 1\n",
+                _block(kind="image", prompt="first cg", output="cg1.png") + "\n",
+                "Beat 2\n",
+                _block(kind="image", prompt="second cg", output="cg2.png") + "\n",
+                _block(kind="voice", text="好きだよ", output="v1.wav") + "\n",
+            ],
+        )
+        return LLMResponse(content=acc)
+
+    await env.run(_ScriptedLLM([round1, round2]), rounds=2, exec_tool=exec_tool)
+    assert {r["output"] for r in env.records()} == {"cg1.png", "v1.wav"}
+    assert (env.staging / "cg1.png").exists()
+    assert not (env.staging / "cg2.png").exists()
+    assert not (env.staging / "cg2.png.error.json").exists()
+    assert (env.staging / "v1.wav").exists()
+    finals = await env.finals()
+    assert len(finals) == 1
+    assert "[file: cg1.png]" in finals[0].content
+    assert "cg2.png" not in finals[0].content
+    assert "[voice: v1.wav]" in finals[0].content

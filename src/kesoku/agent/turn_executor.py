@@ -28,6 +28,7 @@ from kesoku.agent.context_dir import (
     insert_extra_entries,
     render_context_blocks,
     resolve_clock_policy,
+    resolve_session_inline_media_limits,
 )
 from kesoku.agent.context_policy import most_restrictive_policy, resolve_context_policy, resolve_memory_policy
 from kesoku.agent.history import (
@@ -1162,6 +1163,7 @@ class TurnExecutor:
                 user_turn=user_turn if isinstance(user_turn, int) and not isinstance(user_turn, bool) else None,
                 supports_deferred_media=getattr(tool_ctx, "supports_deferred_media", False) is True,
                 max_per_turn=cfg.agent.inline_media_max_per_turn,
+                max_per_kind_resolver=lambda sdir=staging_dir: resolve_session_inline_media_limits(sdir),
                 extra_env={str(k): str(v) for k, v in shell_env.items()} if isinstance(shell_env, dict) else None,
             )
         except Exception as e:  # noqa: BLE001 - inline media must never break the turn

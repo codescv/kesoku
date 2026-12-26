@@ -994,4 +994,68 @@ async def test_inline_media_context_before_handles_fences_orphans_and_malformed_
     assert "[media]" not in ctx
 
 
+@pytest.mark.asyncio
+async def test_inline_media_max_per_kind_caps_images_without_blocking_voice(media_env: dict[str, Any]) -> None:
+    """Per-kind limits drop excess `image` blocks during streaming and finalize while leaving `voice` unaffected."""
+    img_rule = _rule(media_env, kind="image", tag="file", ext=".png", required_fields=["prompt"])
+    voice_rule = _rule(media_env, kind="voice", tag="voice", ext=".wav", required_fields=["text"])
+    limits: dict[str, int] = {}
+    d = _dispatcher(
+        media_env,
+        [img_rule, voice_rule],
+        user_turn=24,
+        max_per_kind_resolver=lambda: dict(limits),
+    )
+
+    # Round 1 (no limit yet) populates `_round_max_per_kind`, then `cancel_round` clears it before round 2 sets image=1.
+    r1_block = _block(kind="image", prompt="r1 draft", output="r1.png") + "\n"
+    assert d.on_stream_text(r1_block) == 1
+    await d.cancel_round()
+    limits["image"] = 1
+    first = "First scene.\n" + _block(kind="image", prompt="shot 1", output="s1.png") + "\n"
+    second = "Second beat.\n" + _block(kind="image", prompt="shot 2", output="s2.png") + "\n"
+    voiced = "Spoken line.\n" + _block(kind="voice", text="おはよう", output="v1.wav") + "\n"
+
+    assert d.on_stream_text(first) == 1
+    assert d.on_stream_text(first + second) == 0  # 2nd image never spawns speculatively
+    assert d.on_stream_text(first + second + voiced) == 1  # voice still dispatches
+
+    rendered = await d.finalize(first + second + voiced)
+    assert rendered == "First scene.\n[file: s1.png]\nSecond beat.\nSpoken line.\n[voice: v1.wav]\n"
+    outputs = {r["spec"]["output"] for r in _records(media_env) if r["spec"]["output"] != "r1.png"}
+    assert outputs == {"s1.png", "v1.wav"}
+    staging = Path(media_env["staging"])
+    assert (staging / "s1.png").exists()
+    assert not (staging / "s2.png").exists()
+    assert not (staging / "s2.png.error.json").exists()
+    assert (staging / "v1.wav").exists()
+
+
+@pytest.mark.asyncio
+async def test_inline_media_max_per_kind_zero_drops_all_of_that_kind(media_env: dict[str, Any]) -> None:
+    """A per-kind limit of 0 suppresses every block of that kind cleanly without writing error sidecars."""
+    img_rule = _rule(media_env, kind="image", tag="file", ext=".png", required_fields=["prompt"])
+    d = _dispatcher(media_env, [img_rule], user_turn=25, max_per_kind={"image": 0})
+    reply = "Text only.\n" + _block(kind="image", prompt="blocked", output="no.png") + "\nEnd."
+    assert d.on_stream_text(reply) == 0
+    assert await d.finalize(reply) == "Text only.\nEnd."
+    assert _records(media_env) == []
+    assert not (Path(media_env["staging"]) / "no.png.error.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_inline_media_max_per_kind_ignores_bad_resolver_values_and_bools(media_env: dict[str, Any]) -> None:
+    """Malformed resolver outputs or `bool` values never break dispatch or wipe valid media blocks."""
+    img_rule = _rule(media_env, kind="image", tag="file", ext=".png", required_fields=["prompt"])
+    d = _dispatcher(
+        media_env,
+        [img_rule],
+        user_turn=26,
+        max_per_kind_resolver=lambda: {"image": "not-an-int", "voice": True},  # type: ignore[dict-item]
+    )
+    reply = "Ok.\n" + _block(kind="image", prompt="safe", output="safe.png")
+    assert await d.finalize(reply) == "Ok.\n[file: safe.png]"
+    assert (Path(media_env["staging"]) / "safe.png").exists()
+
+
 
