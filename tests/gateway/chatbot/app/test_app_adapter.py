@@ -5641,4 +5641,34 @@ async def test_media_info_sidecar_legacy_and_jail(env) -> None:
     assert sym["type"] == "error" and sym["payload"]["code"] == "NOT_FOUND"
 
 
+async def test_link_rotation_resets_pairing_only_on_status_probe(env) -> None:
+    """Split-brain status-probe rotation must re-sync pairing/revocation state to the fresh relay instance."""
+    from kesoku.gateway.chatbot.app.pairing import create_pairing_offer
+
+    adapter = env["bot"]
+    link = env["link"]
+    db = env["ctx"].sync_db
+
+    create_pairing_offer(db, "iPhone 17")
+    db.upsert_app_device("dev_revoked", "Old Phone", "pair", "ios", time.time())
+    db.revoke_app_device("dev_revoked", time.time())
+
+    await adapter.pairing.poll_once()
+    assert len(link.of_type("pair.offer")) == 1
+    assert len(link.of_type("device.revoked")) == 1
+
+    # Same-instance `relay.rotate` preserves pairing state (avoids resetting relay attempt counters).
+    await adapter._on_link_rotated("relay")
+    await adapter.pairing.poll_once()
+    assert len(link.of_type("pair.offer")) == 1
+    assert len(link.of_type("device.revoked")) == 1
+
+    # Split-brain `status_probe` rotation lands on a fresh container -> must re-forward offer & revocations.
+    await adapter._on_link_rotated("status_probe")
+    await adapter.pairing.poll_once()
+    assert len(link.of_type("pair.offer")) == 2
+    assert len(link.of_type("device.revoked")) == 2
+
+
+
 

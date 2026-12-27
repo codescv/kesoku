@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from aiohttp import WSMsgType, web
 
-from kesoku.gateway.chatbot.app.link import EngineLink
+from kesoku.gateway.chatbot.app.link import EngineLink, _status_url_for
 from kesoku.gateway.chatbot.app.protocol import (
     ProtocolError,
     decode_binary_frame,
@@ -57,12 +57,16 @@ class FakeRelay:
         self.on_hello: Responder | None = None
         self.on_text: Responder | None = None
         self.on_binary: Callable[[Conn, bytes], Awaitable[None]] | None = None
+        self.on_connect: Callable[[web.Request], None] | None = None
+        self.status_handler: Callable[[web.Request], Awaitable[web.StreamResponse]] | None = None
+        self.status_requests: list[web.Request] = []
         self._runner: web.AppRunner | None = None
         self.url = ""
 
     async def start(self) -> None:
         app = web.Application()
         app.router.add_get("/engine", self._handler)
+        app.router.add_get("/engine/status", self._status_endpoint)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, "127.0.0.1", 0)
@@ -78,7 +82,15 @@ class FakeRelay:
         async with asyncio.timeout(timeout):
             return await self.new_conns.get()
 
+    async def _status_endpoint(self, request: web.Request) -> web.StreamResponse:
+        self.status_requests.append(request)
+        if self.status_handler is not None:
+            return await self.status_handler(request)
+        return web.json_response({"online": True, "since": time.time()})
+
     async def _handler(self, request: web.Request) -> web.StreamResponse:
+        if self.on_connect is not None:
+            self.on_connect(request)
         if request.headers.get("Authorization") != f"Bearer {TOKEN}":
             self.rejected += 1
             raise web.HTTPUnauthorized()
@@ -121,6 +133,7 @@ class Harness:
         self.frames: asyncio.Queue[dict] = asyncio.Queue()
         self.connected = 0
         self.disconnected = 0
+        self.rotated: list[str] = []
         kw.setdefault("ping_interval", 5.0)
         kw.setdefault("backoff_initial", 0.02)
         kw.setdefault("backoff_max", 0.5)
@@ -138,12 +151,16 @@ class Harness:
         async def on_disconnected() -> None:
             self.disconnected += 1
 
+        async def on_rotated(reason: str) -> None:
+            self.rotated.append(reason)
+
         self.link = EngineLink(
             relay.url,
             token,
             on_frame=on_frame,
             on_connected=on_connected,
             on_disconnected=on_disconnected,
+            on_rotated=on_rotated,
             **kw,
         )
         self.task: asyncio.Task | None = None
@@ -314,6 +331,7 @@ async def test_seamless_rotation(relay, harness_factory, caplog):
     await new.ws.send_json(make_envelope("client.frame", {"n": 2}))
     assert (await h.next_frame("client.frame"))["payload"]["n"] == 2
     assert h.link.connected and h.connected == 1 and h.disconnected == 0
+    assert h.rotated == ["relay"]
     assert len(relay.conns) == 2
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
 
@@ -486,3 +504,298 @@ async def test_request_teardown_during_send_retrieves_future_exception():
         loop.set_exception_handler(previous)
     leaked = [c for c in contexts if "never retrieved" in str(c.get("message", ""))]
     assert not leaked, leaked
+
+
+@pytest.mark.parametrize(
+    ("relay_url", "expected"),
+    [
+        ("wss://kesoku.codescv.com/engine", "https://kesoku.codescv.com/engine/status"),
+        ("ws://127.0.0.1:8080/engine/", "http://127.0.0.1:8080/engine/status"),
+        ("wss://example.com/prefix/engine?foo=1", "https://example.com/prefix/engine/status"),
+        ("wss://example.com", "https://example.com/engine/status"),
+        ("ws://[::1]:8080/engine", "http://[::1]:8080/engine/status"),
+        ("https://example.com/engine", "https://example.com/engine/status"),
+        ("wss://user:secret@example.com:8443/engine", "https://example.com:8443/engine/status"),
+        ("ws://[::1", None),
+        ("ws://:8080/engine", None),
+        ("ws://@/engine", None),
+        ("ftp://example.com/engine", None),
+        ("", None),
+    ],
+)
+def test_status_url_derivation(relay_url: str, expected: str | None):
+    assert _status_url_for(relay_url) == expected
+
+
+async def test_status_probe_rotates_on_confirmed_split_brain(relay, harness_factory, caplog):
+    """When `/engine/status` confirms `online: false` while a leg is open, rotate seamlessly to the active instance."""
+    caplog.set_level(logging.INFO)
+    active_online = True
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        return web.json_response({"online": active_online, "since": time.time()})
+
+    async def on_hello(_conn: Conn, env: dict) -> None:
+        nonlocal active_online
+        if env["payload"]["conn_seq"] == 2:
+            active_online = True
+
+    relay.status_handler = status_handler
+    relay.on_hello = on_hello
+
+    h = harness_factory(ping_interval=0.05, status_probe_interval=0.25, status_probe_confirm_delay=0.04)
+    old = await relay.next_conn()
+    await wait_until(lambda: h.link.connected)
+    await wait_until(lambda: len(relay.status_requests) >= 1)
+    assert len(relay.conns) == 1  # online=True keeps leg 1
+
+    # Simulate Cloud Run spinning up a fresh instance that serves /engine/status=offline while old leg still pongs.
+    active_online = False
+    new = await relay.next_conn(timeout=2.0)
+    assert (await new.next_frame("engine.hello"))["payload"]["conn_seq"] == 2
+    await wait_until(lambda: h.link._primary is not None and h.link._primary.conn_seq == 2)
+
+    # Late inbound frames on old leg during grace period (~0.125s) still arrive; outbound goes to new leg only.
+    await old.ws.send_json(make_envelope("client.frame", {"n": 1}))
+    assert (await h.next_frame("client.frame"))["payload"]["n"] == 1
+    assert await h.link.send(make_envelope("engine.out", {"k": 1}))
+    assert (await new.next_frame("engine.out"))["payload"]["k"] == 1
+    assert not any(f["type"] == "engine.out" for f in old.frames)
+
+    await asyncio.wait_for(old.closed.wait(), 2.0)
+    assert h.link.connected and h.connected == 1 and h.disconnected == 0
+    assert h.rotated == ["status_probe"]
+    assert len(relay.conns) == 2
+    # Out-of-band status probes must never leak the engine Bearer token.
+    assert relay.status_requests
+    assert all("Authorization" not in r.headers for r in relay.status_requests)
+    assert TOKEN not in caplog.text
+
+
+async def test_status_probe_handles_chunked_response(relay, harness_factory):
+    """Chunked / multi-packet `/engine/status` JSON responses must be read in full before parsing."""
+    online = False
+
+    async def status_handler(req: web.Request) -> web.StreamResponse:
+        resp = web.StreamResponse(status=200, headers={"Content-Type": "application/json"})
+        await resp.prepare(req)
+        await resp.write(b'{"online":')
+        await asyncio.sleep(0.01)
+        await resp.write(b' false,"since":1}' if not online else b' true,"since":2}')
+        await resp.write_eof()
+        return resp
+
+    async def on_hello(_conn: Conn, env: dict) -> None:
+        nonlocal online
+        if env["payload"]["conn_seq"] == 2:
+            online = True
+
+    relay.status_handler = status_handler
+    relay.on_hello = on_hello
+    h = harness_factory(status_probe_interval=0.06, status_probe_confirm_delay=0.02)
+    await relay.next_conn()
+    new = await relay.next_conn(timeout=2.0)
+    assert (await new.next_frame("engine.hello"))["payload"]["conn_seq"] == 2
+    await wait_until(lambda: h.rotated == ["status_probe"])
+
+
+async def test_status_probe_ignores_single_transient_offline(relay, harness_factory):
+    """A single `online: false` probe followed by `online: true` on confirm must not trigger rotation."""
+    responses = iter([False, True, True, True, True])
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        online = next(responses, True)
+        return web.json_response({"online": online, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h = harness_factory(status_probe_interval=0.04, status_probe_confirm_delay=0.02)
+    await relay.next_conn()
+    await wait_until(lambda: len(relay.status_requests) >= 3)
+    await asyncio.sleep(0.08)
+    assert len(relay.conns) == 1
+    assert h.link.conn_seq == 1
+
+
+async def test_status_probe_confirm_error_skips_rotation(relay, harness_factory):
+    """If the confirmation probe fails (HTTP 503), no rotation should occur."""
+    calls = 0
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return web.json_response({"online": False, "since": time.time()})
+        return web.Response(status=503, text="unavailable")
+
+    relay.status_handler = status_handler
+    h = harness_factory(status_probe_interval=0.05, status_probe_confirm_delay=0.02)
+    await relay.next_conn()
+    await wait_until(lambda: len(relay.status_requests) >= 3)
+    assert len(relay.conns) == 1
+    assert h.rotated == []
+
+
+async def test_status_probe_ignores_non_200_and_malformed_payloads(relay, harness_factory, caplog):
+    """Non-200 HTTP codes, invalid/deeply nested JSON, oversize bodies, or non-bool `online` must not rotate or fail."""
+    caplog.set_level(logging.WARNING)
+    replies: list[Callable[[], web.StreamResponse]] = [
+        lambda: web.Response(status=404, text="not found"),
+        lambda: web.Response(status=503, text="unavailable"),
+        lambda: web.Response(status=200, text="not-json", content_type="application/json"),
+        lambda: web.Response(status=200, text="[" * 1800 + "]" * 1800, content_type="application/json"),
+        lambda: web.json_response({"online": "false"}),
+        lambda: web.Response(status=200, text="{" + " " * 5000 + ',"online":false}', content_type="application/json"),
+        lambda: web.Response(status=302, headers={"Location": "/other"}),
+    ]
+    idx = 0
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        nonlocal idx
+        fn = replies[min(idx, len(replies) - 1)]
+        idx += 1
+        return fn()
+
+    relay.status_handler = status_handler
+    h = harness_factory(status_probe_interval=0.02, status_probe_confirm_delay=0.01)
+    await relay.next_conn()
+    await wait_until(lambda: len(relay.status_requests) >= len(replies) + 1)
+    await asyncio.sleep(0.04)
+    assert len(relay.conns) == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+async def test_status_probe_skips_if_leg_rotated_during_confirm(relay, harness_factory):
+    """If a normal `relay.rotate` switches legs during confirm delay, the stale probe must skip confirm & rotation."""
+    first_probe_seen = asyncio.Event()
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        first_probe_seen.set()
+        return web.json_response({"online": False, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h = harness_factory(status_probe_interval=0.5, status_probe_confirm_delay=0.15)
+    leg1 = await relay.next_conn()
+    await asyncio.wait_for(first_probe_seen.wait(), 2.0)
+
+    # Rotate leg 1 -> leg 2 during confirm delay while `/engine/status` STILL returns online=False.
+    await leg1.ws.send_json(make_envelope("relay.rotate", {"grace_ms": 50}))
+    await relay.next_conn(timeout=2.0)
+    await asyncio.sleep(0.25)  # past confirm_delay (0.15s) but before next status_probe_interval (0.5s)
+    assert len(relay.status_requests) == 1
+    assert len(relay.conns) == 2
+    assert h.link.conn_seq == 2
+    assert h.rotated == ["relay"]
+
+
+async def test_status_probe_rotation_connect_failure_keeps_leg(relay, harness_factory):
+    """A transient connect failure on status-triggered rotation keeps the live leg and retries on the next cycle."""
+    online = False
+    fail_once = True
+
+    def on_connect(_req: web.Request) -> None:
+        nonlocal fail_once
+        if len(relay.conns) >= 1 and fail_once:
+            fail_once = False
+            raise web.HTTPServiceUnavailable()
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        return web.json_response({"online": online, "since": time.time()})
+
+    async def on_hello(_conn: Conn, env: dict) -> None:
+        nonlocal online
+        if env["payload"]["conn_seq"] == 2:
+            online = True
+
+    relay.on_connect = on_connect
+    relay.status_handler = status_handler
+    relay.on_hello = on_hello
+
+    h = harness_factory(status_probe_interval=0.06, status_probe_confirm_delay=0.02)
+    await relay.next_conn()
+    new = await relay.next_conn(timeout=2.0)
+    assert (await new.next_frame("engine.hello"))["payload"]["conn_seq"] == 2
+    assert h.connected == 1 and h.disconnected == 0
+    await wait_until(lambda: h.rotated == ["status_probe"])
+
+
+async def test_status_probe_backs_off_when_offline_persists(relay, harness_factory):
+    """Repeated offline status rotations back off exponentially and reset once `online: true` returns."""
+    online = False
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        return web.json_response({"online": online, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h = harness_factory(status_probe_interval=0.08, status_probe_confirm_delay=0.01)
+    conns = [await relay.next_conn(timeout=3.0) for _ in range(5)]
+    # 1->2 (~0.09s), 2->3 (~0.09s, sets interval=0.16s), 3->4 (~0.17s, sets 0.32s), 4->5 (~0.33s).
+    gap_2 = conns[2].opened_at - conns[1].opened_at
+    gap_3 = conns[3].opened_at - conns[2].opened_at
+    gap_4 = conns[4].opened_at - conns[3].opened_at
+    assert gap_3 > gap_2 * 1.4
+    assert gap_4 > gap_3 * 1.4
+
+    # Once active instance reports online, rotations stop and the probe backoff resets to base interval.
+    online = True
+    probes_before = len(relay.status_requests)
+    await wait_until(lambda: len(relay.status_requests) >= probes_before + 2, timeout=2.0)
+    assert len(relay.conns) == 5
+
+    # Flipping back offline rotates promptly at base interval again (well under the backed-off 0.64s).
+    t_flip = time.monotonic()
+    online = False
+    sixth = await relay.next_conn(timeout=2.0)
+    assert sixth.opened_at - t_flip < 0.35
+
+
+async def test_status_probe_disabled_when_interval_none_or_zero(relay, harness_factory):
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        return web.json_response({"online": False, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h1 = harness_factory(status_probe_interval=None)
+    await relay.next_conn()
+    h2 = harness_factory(status_probe_interval=0)
+    await relay.next_conn()
+    await asyncio.sleep(0.1)
+    assert relay.status_requests == []
+    assert h1.link.conn_seq == 1 and h2.link.conn_seq == 1
+
+
+async def test_stop_cancels_status_probe_cleanly(relay):
+    probe_started = asyncio.Event()
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        probe_started.set()
+        return web.json_response({"online": False, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h = Harness(relay, status_probe_interval=0.02, status_probe_confirm_delay=5.0).start()
+    await relay.next_conn()
+    await asyncio.wait_for(probe_started.wait(), 2.0)
+    t0 = time.monotonic()
+    await h.stop()
+    assert time.monotonic() - t0 < 1.0
+    assert link_tasks() == []
+
+
+async def test_stop_cancels_hung_status_probe_cleanly(relay):
+    probe_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def status_handler(_req: web.Request) -> web.StreamResponse:
+        probe_started.set()
+        await release.wait()
+        return web.json_response({"online": True, "since": time.time()})
+
+    relay.status_handler = status_handler
+    h = Harness(relay, status_probe_interval=0.02, status_probe_timeout=10.0).start()
+    await relay.next_conn()
+    await asyncio.wait_for(probe_started.wait(), 2.0)
+    t0 = time.monotonic()
+    try:
+        await h.stop()
+    finally:
+        release.set()
+    assert time.monotonic() - t0 < 1.0
+    assert link_tasks() == []

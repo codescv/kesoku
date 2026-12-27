@@ -8,7 +8,10 @@
   frame is lost;
 * `relay.restarting{retry_ms}` — reconnects after `retry_ms`;
 * silent peers — an app-level `ping` envelope every `ping_interval`; any inbound frame counts as liveness and
-  two missed intervals drop the leg and reconnect.
+  two missed intervals drop the leg and reconnect;
+* relay split-brain (e.g. a draining Cloud Run container still answering pings while a replacement container
+  serves traffic with `online: false`) — an out-of-band `GET /engine/status` probe every `status_probe_interval`;
+  two consecutive `online: false` responses trigger a seamless rotation onto the active relay instance.
 
 Inbound frames are delivered to `on_frame` sequentially, in arrival order, from a single dispatcher task that is
 independent of the socket readers: a slow handler never stalls liveness or reply matching, and a handler may
@@ -27,6 +30,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import aiohttp
 
@@ -46,7 +50,31 @@ DEFAULT_ROTATE_GRACE_MS = 3000
 MAX_ROTATE_GRACE_MS = 60_000
 DEFAULT_RESTART_RETRY_MS = 1000
 MAX_RESTART_RETRY_MS = 300_000
+DEFAULT_STATUS_PROBE_INTERVAL = 30.0
+DEFAULT_STATUS_PROBE_CONFIRM_DELAY = 5.0
+DEFAULT_STATUS_PROBE_TIMEOUT = 5.0
+MAX_STATUS_PROBE_BACKOFF = 300.0
+_STATUS_RESPONSE_MAX_BYTES = 4096
 _EXPIRED_REQUEST_MEMORY = 256
+
+
+def _status_url_for(relay_url: str) -> str | None:
+    """Derive the relay's public HTTP `/engine/status` URL from its `/engine` WebSocket URL."""
+    try:
+        parts = urlsplit(relay_url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = {"wss": "https", "ws": "http", "https": "https", "http": "http"}.get(parts.scheme.lower())
+    host = parts.hostname
+    if not scheme or not host:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parts.path.rstrip("/")
+    status_path = f"{path}/status" if path.endswith("/engine") else f"{path}/engine/status"
+    return urlunsplit((scheme, netloc, status_path, "", ""))
 
 
 def _bounded_ms(payload: dict[str, Any], key: str, default: int, hi: int) -> int:
@@ -58,6 +86,8 @@ def _bounded_ms(payload: dict[str, Any], key: str, default: int, hi: int) -> int
 
 def _describe(exc: BaseException) -> str:
     """Return a short, secret-free description of a connection error."""
+    if isinstance(exc, _ConnectRejected):
+        return f"handshake rejected (HTTP {exc.status})"
     if isinstance(exc, aiohttp.WSServerHandshakeError):
         return f"handshake rejected (HTTP {exc.status})"
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
@@ -80,6 +110,10 @@ class _Leg:
 class _ConnectRejected(Exception):
     """The relay refused the engine credentials during the HTTP handshake."""
 
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
 
 class EngineLink:
     """Resilient engine→relay WebSocket client (see module docstring)."""
@@ -92,12 +126,16 @@ class EngineLink:
         on_frame: Callable[[dict], Awaitable[None]],
         on_connected: Callable[[], Awaitable[None]] | None = None,
         on_disconnected: Callable[[], Awaitable[None]] | None = None,
+        on_rotated: Callable[[str], Awaitable[None]] | None = None,
         hello_extra: Callable[[], dict] | None = None,
         engine_version: str = "",
         ping_interval: float = 25.0,
         backoff_initial: float = 1.0,
         backoff_max: float = 30.0,
         request_timeout: float = 15.0,
+        status_probe_interval: float | None = DEFAULT_STATUS_PROBE_INTERVAL,
+        status_probe_confirm_delay: float = DEFAULT_STATUS_PROBE_CONFIRM_DELAY,
+        status_probe_timeout: float | None = None,
     ) -> None:
         """Configure the link; nothing connects until `run()` is awaited.
 
@@ -107,18 +145,23 @@ class EngineLink:
             on_frame: Receives every inbound envelope not consumed internally or by a pending request.
             on_connected: Awaited after the hello on each fresh (non-rotation) connection.
             on_disconnected: Awaited when a previously connected link has no live leg any more.
+            on_rotated: Awaited with the rotation reason (`"relay"` or `"status_probe"`) after switching primary leg.
             hello_extra: Returns extra `engine.hello` payload fields (e.g. `revoked_device_ids`, `last_inbound_id`).
             engine_version: Reported in `engine.hello`.
             ping_interval: Seconds between app-level pings; 2 silent intervals drop the leg.
             backoff_initial: First reconnect delay in seconds.
             backoff_max: Reconnect delay ceiling in seconds (also used after an auth rejection).
             request_timeout: Default `request()` timeout and connect timeout in seconds.
+            status_probe_interval: Seconds between out-of-band `GET /engine/status` probes (`None` or `<= 0` disables).
+            status_probe_confirm_delay: Seconds before confirming an `online: false` status probe prior to rotating.
+            status_probe_timeout: Per-request HTTP timeout in seconds for the status probe.
         """
         self._relay_url = relay_url
         self._token = token
         self._on_frame = on_frame
         self._on_connected = on_connected
         self._on_disconnected = on_disconnected
+        self._on_rotated = on_rotated
         self._hello_extra = hello_extra
         self._engine_version = engine_version
         self._ping_interval = float(ping_interval)
@@ -127,6 +170,20 @@ class EngineLink:
         self._request_timeout = float(request_timeout)
         self._close_timeout = max(0.2, min(5.0, self._ping_interval))
         self._healthy_after = self._ping_interval
+        self._status_url = _status_url_for(relay_url)
+        self._status_probe_interval = 0.0 if status_probe_interval is None else max(0.0, float(status_probe_interval))
+        self._status_probe_confirm_delay = max(0.0, float(status_probe_confirm_delay))
+        raw_probe_timeout = (
+            min(DEFAULT_STATUS_PROBE_TIMEOUT, self._request_timeout)
+            if status_probe_timeout is None
+            else float(status_probe_timeout)
+        )
+        self._status_probe_timeout = max(0.1, raw_probe_timeout)
+        self._status_rotate_grace = (
+            min(DEFAULT_ROTATE_GRACE_MS / 1000.0, self._status_probe_interval / 2.0)
+            if self._status_probe_interval > 0
+            else DEFAULT_ROTATE_GRACE_MS / 1000.0
+        )
 
         self.boot_id: int = int(time.time() * 1000)
         self.conn_seq: int = 0
@@ -162,7 +219,10 @@ class EngineLink:
             raise RuntimeError("EngineLink.run() is already running")
         self._running = True
         self._run_done.clear()
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(
+            connector=aiohttp.TCPConnector(force_close=True),
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
         self._dispatcher = asyncio.create_task(self._dispatch_loop(), name="engine-link-dispatch")
         backoff = self._backoff_initial
         try:
@@ -288,7 +348,7 @@ class EngineLink:
             )
         except aiohttp.WSServerHandshakeError as e:
             if e.status in (401, 403):
-                raise _ConnectRejected() from None
+                raise _ConnectRejected(e.status) from None
             raise
         self.conn_seq += 1
         leg = _Leg(ws, self.conn_seq)
@@ -323,6 +383,11 @@ class EngineLink:
             self._lost.set()
         self._primary = leg
         pinger = asyncio.create_task(self._ping_loop(), name="engine-link-ping")
+        prober = (
+            asyncio.create_task(self._status_probe_loop(), name="engine-link-status-probe")
+            if self._status_url is not None and self._status_probe_interval > 0
+            else None
+        )
         try:
             self._announced = True
             if self._on_connected is not None:
@@ -333,7 +398,11 @@ class EngineLink:
             await self._lost.wait()
         finally:
             pinger.cancel()
-            await asyncio.gather(pinger, return_exceptions=True)
+            tasks: list[asyncio.Task[None]] = [pinger]
+            if prober is not None:
+                prober.cancel()
+                tasks.append(prober)
+            await asyncio.gather(*tasks, return_exceptions=True)
             await self._teardown()
 
     async def _teardown(self) -> None:
@@ -397,15 +466,111 @@ class EngineLink:
                 return
             await self.send(make_envelope("ping", {}))
 
+    async def _probe_relay_online(self) -> bool | None:
+        """Query the relay's public `/engine/status` endpoint out-of-band.
+
+        Returns:
+            `True` or `False` when the active relay instance reports a boolean `online` status,
+            or `None` on non-200 responses, network/timeout errors, or malformed payloads.
+        """
+        if self._session is None or self._session.closed or self._status_url is None:
+            return None
+        timeout = aiohttp.ClientTimeout(total=self._status_probe_timeout)
+        try:
+            async with self._session.get(
+                self._status_url,
+                headers={"Cache-Control": "no-cache", "Connection": "close", "Accept-Encoding": "identity"},
+                allow_redirects=False,
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    logger.debug("engine link: status probe HTTP %d from %s", resp.status, self._status_url)
+                    return None
+                if resp.content_length is not None and resp.content_length > _STATUS_RESPONSE_MAX_BYTES:
+                    logger.debug("engine link: status probe response too large from %s", self._status_url)
+                    return None
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(_STATUS_RESPONSE_MAX_BYTES + 1):
+                    buf.extend(chunk)
+                    if len(buf) > _STATUS_RESPONSE_MAX_BYTES:
+                        logger.debug("engine link: status probe response too large from %s", self._status_url)
+                        return None
+                data = json.loads(buf.decode("utf-8"))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.debug("engine link: status probe failed (%s)", _describe(e))
+            return None
+        if not isinstance(data, dict):
+            return None
+        online = data.get("online")
+        return online if isinstance(online, bool) else None
+
+    async def _status_probe_loop(self) -> None:
+        base_interval = self._status_probe_interval
+        max_interval = max(base_interval * 10.0, MAX_STATUS_PROBE_BACKOFF)
+        interval = base_interval
+        consecutive_rotations = 0
+        while not self._stopping.is_set() and not self._lost.is_set():
+            await asyncio.sleep(interval)
+            leg = self._primary
+            if leg is None or self._stopping.is_set() or self._lost.is_set():
+                return
+            if self._rotation is not None and not self._rotation.done():
+                continue
+            online = await self._probe_relay_online()
+            if online is True:
+                interval = base_interval
+                consecutive_rotations = 0
+                continue
+            if online is not False:
+                continue
+            if self._status_probe_confirm_delay > 0:
+                await asyncio.sleep(self._status_probe_confirm_delay)
+            if (
+                self._stopping.is_set()
+                or self._lost.is_set()
+                or self._primary is not leg
+                or (self._rotation is not None and not self._rotation.done())
+            ):
+                continue
+            confirm = await self._probe_relay_online()
+            if confirm is True:
+                interval = base_interval
+                consecutive_rotations = 0
+                continue
+            if confirm is not False:
+                continue
+            if self._stopping.is_set() or self._lost.is_set():
+                return
+            if self._schedule_rotation(leg, self._status_rotate_grace, reason="status_probe"):
+                logger.warning(
+                    "engine link: relay /engine/status reports offline while leg %d is open; "
+                    "rotating to active instance",
+                    leg.conn_seq,
+                )
+                consecutive_rotations += 1
+                if consecutive_rotations >= 2:
+                    interval = min(interval * 2.0, max_interval)
+
     # ------------------------------------------------------------------ rotation
 
-    def _start_rotation(self, leg: _Leg, env: dict) -> None:
-        if leg is not self._primary or (self._rotation is not None and not self._rotation.done()):
-            return
-        grace_ms = _bounded_ms(env.get("payload") or {}, "grace_ms", DEFAULT_ROTATE_GRACE_MS, MAX_ROTATE_GRACE_MS)
-        self._rotation = asyncio.create_task(self._rotate(leg, grace_ms / 1000.0), name="engine-link-rotate")
+    def _schedule_rotation(self, leg: _Leg, grace: float, *, reason: str = "relay") -> bool:
+        if (
+            self._stopping.is_set()
+            or self._lost.is_set()
+            or leg is not self._primary
+            or (self._rotation is not None and not self._rotation.done())
+        ):
+            return False
+        self._rotation = asyncio.create_task(self._rotate(leg, grace, reason=reason), name="engine-link-rotate")
+        return True
 
-    async def _rotate(self, old: _Leg, grace: float) -> None:
+    def _start_rotation(self, leg: _Leg, env: dict) -> None:
+        grace_ms = _bounded_ms(env.get("payload") or {}, "grace_ms", DEFAULT_ROTATE_GRACE_MS, MAX_ROTATE_GRACE_MS)
+        self._schedule_rotation(leg, grace_ms / 1000.0, reason="relay")
+
+    async def _rotate(self, old: _Leg, grace: float, *, reason: str = "relay") -> None:
         try:
             new = await self._open_leg()
         except asyncio.CancelledError:
@@ -418,6 +583,11 @@ class EngineLink:
             return
         self._primary = new
         logger.info("engine link: rotated leg %d -> %d (grace %.1fs)", old.conn_seq, new.conn_seq, grace)
+        if self._on_rotated is not None:
+            try:
+                await self._on_rotated(reason)
+            except Exception:
+                logger.exception("engine link: on_rotated handler failed")
         await asyncio.sleep(grace)
         await self._close_leg(old)
 

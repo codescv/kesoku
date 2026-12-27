@@ -254,6 +254,7 @@ class AppChatbot(Chatbot):
                     on_frame=self._on_frame,
                     on_connected=self._on_link_connected,
                     on_disconnected=self._on_link_disconnected,
+                    on_rotated=self._on_link_rotated,
                     hello_extra=self._hello_extra,
                     engine_version=get_kesoku_version(),
                 )
@@ -388,6 +389,11 @@ class AppChatbot(Chatbot):
     async def _on_link_connected(self) -> None:
         self.pairing.reset_link_state()
         logger.info(f"App channel '{self.chatbot_id}' connected to relay")
+
+    async def _on_link_rotated(self, reason: str) -> None:
+        if reason == "status_probe":
+            self.pairing.reset_link_state()
+            logger.info(f"App channel '{self.chatbot_id}' rotated onto active relay instance; reset pairing sync state")
 
     async def _on_link_disconnected(self) -> None:
         logger.warning(f"App channel '{self.chatbot_id}' lost its relay connection; reconnecting")
