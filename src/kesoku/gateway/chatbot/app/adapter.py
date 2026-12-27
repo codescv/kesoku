@@ -497,6 +497,7 @@ class AppChatbot(Chatbot):
             "roster.update": g.handle_roster_update,
             "roster.delete": g.handle_roster_delete,
             "party.update": g.handle_party_update,
+            "shop.action": g.handle_shop_action,
             "rules.update": g.handle_rules_update,
             "model.set": r.handle_model_set,
             "role.set": r.handle_role_set,

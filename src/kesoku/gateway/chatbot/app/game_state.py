@@ -56,6 +56,17 @@ PARTY_MAX_COMBATANTS = 4
 # `party.update{action: "dismiss"}`: only off-field members can be dismissed; their equipped gear is sold on the spot.
 PARTY_DISMISSIBLE_ROLES = frozenset({"reserve", "support"})
 PARTY_ACTIONS = ("deploy", "bench", "swap", "dismiss")
+SHOP_ACTIONS = ("show", "restock", "twist", "reveal", "idea", "evolve_preview", "checkout")
+SHOP_VIBES = ("random", "plot", "roast", "mascot", "epic")
+SHOP_MODES = ("ai", "local")
+SHOP_DIRECTIONS = ("wilder", "plot", "epic", "persona")
+SHOP_SLOTS = ("weapon", "armor", "accessory")
+SHOP_GM_TIMEOUT_SECONDS = 48.0
+SHOP_FAST_TIMEOUT_SECONDS = 15.0
+SHOP_TEXT_MAX_CHARS = 160
+SHOP_NOTE_MAX_CHARS = 400
+SHOP_ITEM_ID_MAX_CHARS = 64
+SHOP_CART_MAX_ITEMS = 16
 # Fallback resale rule (mirrors the reference `gm.py party dismiss`): a recorded purchase `cost` sells at 50%;
 # otherwise `(base + per_point * points) * tier` with `points` from the item's numeric bonuses and triggers.
 PARTY_RESALE_RATIO_PCT = 50
@@ -437,7 +448,22 @@ class GameStateService:
                     if resolved_ref is not None
                     else str(tf.get("ref") or base.get("ref") or card.get("ref") or "")
                 )
+                duration_meta = {
+                    k: tf[k]
+                    for k in (
+                        "duration_turns",
+                        "remaining_turns",
+                        "created_turn",
+                        "expire_turn",
+                        "resumed_turn",
+                        "created_round",
+                        "last_tick_key",
+                        "permanent",
+                    )
+                    if k in tf
+                }
                 card["transformed_appearance"] = {
+                    **duration_meta,
                     "prompt": clean_tf,
                     "ref": effective_ref,
                     "rendered": True,
@@ -603,6 +629,225 @@ class GameStateService:
         if action == "dismiss":
             result.update({k: v for k, v in sale.items() if k != "note"})
         return result
+
+    async def handle_shop_action(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
+        """`shop.action{session_id, action, ...}` -> delegate TRPG shop actions to `<awd>/skills/gm/gm.py shop`."""
+        session_id = require_session_id(payload)
+        action = require_str(payload, "action", max_len=24)
+        if action not in SHOP_ACTIONS:
+            raise ProtocolError("BAD_REQUEST", f"'action' must be one of {', '.join(SHOP_ACTIONS)}")
+
+        def _opt_str(field: str, max_len: int) -> str:
+            raw = payload.get(field)
+            if raw is None:
+                return ""
+            if not isinstance(raw, str) or "\x00" in raw or len(raw) > max_len:
+                raise ProtocolError("BAD_REQUEST", f"'{field}' must be a string (≤ {max_len} chars)")
+            return raw.strip()
+
+        def _resolve_shop_paths(workspace_name: str, need_gm: bool) -> tuple[str, str, str | None]:
+            st = os.path.join(self.app.sessions_dir, workspace_name)
+            if os.path.islink(st) or not realpath_within(self.app.sessions_dir, st):
+                raise ProtocolError("BAD_REQUEST", "invalid session staging path")
+            gm_path = os.path.join(self.app.awd, "skills", "gm", "gm.py")
+            if need_gm and (
+                os.path.islink(gm_path)
+                or not os.path.isfile(gm_path)
+                or not realpath_within(self.app.awd, gm_path)
+            ):
+                raise ProtocolError("NOT_FOUND", "shop engine unavailable in current workspace")
+            cwd = self.app.awd if os.path.isdir(self.app.awd) else None
+            return st, gm_path, cwd
+
+        if action == "show":
+            is_foreign_ro = False
+            try:
+                session = await self._require_writable_game_session(session_id)
+            except ProtocolError as exc:
+                if exc.code == "BAD_REQUEST" and "read-only" in exc.message:
+                    session = await self._get_session(session_id)
+                    is_foreign_ro = True
+                else:
+                    raise
+            staging, gm_py, awd_cwd = await asyncio.to_thread(
+                _resolve_shop_paths, session.workspace_name, not is_foreign_ro
+            )
+            # Foreign read-only sessions: serve shop snapshot directly without spawning gm.py write hooks.
+            if is_foreign_ro:
+                def _read_ro_shop() -> dict[str, Any]:
+                    def _load(rel: str) -> dict[str, Any]:
+                        p = os.path.join(staging, rel)
+                        if os.path.islink(p) or not os.path.isfile(p) or not realpath_within(staging, p):
+                            return {}
+                        try:
+                            with open(p, encoding="utf-8") as fh:
+                                data = json.load(fh)
+                            return data if isinstance(data, dict) else {}
+                        except (OSError, ValueError):
+                            return {}
+
+                    sdata = _load("game/shop.json")
+                    ldata = _load("game/ledger.json")
+                    pdata = _load("game/party.json")
+                    g_val = (
+                        (ldata.get("global") or {}).get("gold")
+                        if isinstance(ldata.get("global"), dict)
+                        else None
+                    )
+                    if not isinstance(g_val, int):
+                        g_val = pdata.get("gold") if isinstance(pdata.get("gold"), int) else 0
+                    return {
+                        "ok": True,
+                        "session_id": session_id,
+                        "action": "show",
+                        "shop": sdata,
+                        "gold": max(0, int(g_val)),
+                    }
+
+                return await asyncio.to_thread(_read_ro_shop)
+        else:
+            session = await self._require_writable_game_session(session_id)
+            staging, gm_py, awd_cwd = await asyncio.to_thread(_resolve_shop_paths, session.workspace_name, True)
+
+        argv: list[str] = [
+            sys.executable,
+            gm_py,
+            "--staging-dir",
+            staging,
+            "--games-dir",
+            os.path.join(self.app.awd, "games"),
+            "shop",
+        ]
+        stdin_text: str | None = None
+        timeout_secs = SHOP_FAST_TIMEOUT_SECONDS
+
+        if action == "show":
+            argv.append("show")
+        elif action == "restock":
+            timeout_secs = SHOP_GM_TIMEOUT_SECONDS
+            actor = _opt_str("actor", PARTY_KEY_MAX_CHARS)
+            vibe = _opt_str("vibe", 24) or "random"
+            if vibe not in SHOP_VIBES:
+                raise ProtocolError("BAD_REQUEST", f"'vibe' must be one of {', '.join(SHOP_VIBES)}")
+            wish = _opt_str("wish", SHOP_TEXT_MAX_CHARS)
+            mode = _opt_str("mode", 16) or "ai"
+            if mode not in SHOP_MODES:
+                raise ProtocolError("BAD_REQUEST", "'mode' must be 'ai' or 'local'")
+            raw_mys = payload.get("include_mystery", True)
+            if not isinstance(raw_mys, bool):
+                raise ProtocolError("BAD_REQUEST", "'include_mystery' must be a boolean")
+            argv.extend(["restock", f"--vibe={vibe}", f"--mode={mode}"])
+            if actor:
+                argv.append(f"--actor={actor}")
+            if wish:
+                argv.append(f"--wish={wish}")
+            if not raw_mys:
+                argv.append("--no-mystery")
+        elif action == "twist":
+            timeout_secs = SHOP_GM_TIMEOUT_SECONDS
+            item_id = _opt_str("item_id", SHOP_ITEM_ID_MAX_CHARS)
+            if not item_id:
+                raise ProtocolError("BAD_REQUEST", "'item_id' is required")
+            wish = _opt_str("wish", SHOP_TEXT_MAX_CHARS)
+            direction = _opt_str("direction", 24) or "wilder"
+            if direction not in SHOP_DIRECTIONS:
+                raise ProtocolError("BAD_REQUEST", f"'direction' must be one of {', '.join(SHOP_DIRECTIONS)}")
+            mode = _opt_str("mode", 16) or "ai"
+            if mode not in SHOP_MODES:
+                raise ProtocolError("BAD_REQUEST", "'mode' must be 'ai' or 'local'")
+            argv.extend(["twist", f"--direction={direction}", f"--mode={mode}"])
+            if wish:
+                argv.append(f"--wish={wish}")
+            argv.extend(["--", item_id])
+        elif action == "reveal":
+            item_id = _opt_str("item_id", SHOP_ITEM_ID_MAX_CHARS)
+            if not item_id:
+                raise ProtocolError("BAD_REQUEST", "'item_id' is required")
+            argv.extend(["reveal", "--", item_id])
+        elif action == "idea":
+            timeout_secs = SHOP_GM_TIMEOUT_SECONDS
+            actor = _opt_str("actor", PARTY_KEY_MAX_CHARS)
+            slot = _opt_str("slot", 24) or "weapon"
+            if slot not in SHOP_SLOTS:
+                raise ProtocolError("BAD_REQUEST", f"'slot' must be one of {', '.join(SHOP_SLOTS)}")
+            seed = _opt_str("seed", 80)
+            vibe = _opt_str("vibe", 24) or "random"
+            if vibe not in SHOP_VIBES:
+                raise ProtocolError("BAD_REQUEST", f"'vibe' must be one of {', '.join(SHOP_VIBES)}")
+            mode = _opt_str("mode", 16) or "ai"
+            if mode not in SHOP_MODES:
+                raise ProtocolError("BAD_REQUEST", "'mode' must be 'ai' or 'local'")
+            argv.extend(["idea", f"--slot={slot}", f"--vibe={vibe}", f"--mode={mode}"])
+            if actor:
+                argv.append(f"--actor={actor}")
+            if seed:
+                argv.append(f"--seed={seed}")
+        elif action == "evolve_preview":
+            timeout_secs = SHOP_GM_TIMEOUT_SECONDS
+            actor = _opt_str("actor", PARTY_KEY_MAX_CHARS)
+            slot = _opt_str("slot", 24)
+            if not actor:
+                raise ProtocolError("BAD_REQUEST", "'actor' is required")
+            if slot not in SHOP_SLOTS:
+                raise ProtocolError("BAD_REQUEST", f"'slot' must be one of {', '.join(SHOP_SLOTS)}")
+            wish = _opt_str("wish", SHOP_TEXT_MAX_CHARS)
+            avoid = _opt_str("avoid", SHOP_NOTE_MAX_CHARS)
+            mode = _opt_str("mode", 16) or "ai"
+            if mode not in SHOP_MODES:
+                raise ProtocolError("BAD_REQUEST", "'mode' must be 'ai' or 'local'")
+            argv.extend(["evolve-preview", f"--actor={actor}", f"--slot={slot}", f"--mode={mode}"])
+            if wish:
+                argv.append(f"--wish={wish}")
+            if avoid:
+                argv.append(f"--avoid={avoid}")
+        else:  # checkout
+            raw_items = payload.get("items")
+            if not isinstance(raw_items, list) or not raw_items or len(raw_items) > SHOP_CART_MAX_ITEMS:
+                raise ProtocolError("BAD_REQUEST", f"'items' must be a list of 1..{SHOP_CART_MAX_ITEMS} entries")
+            if any(not isinstance(it, dict) for it in raw_items):
+                raise ProtocolError("BAD_REQUEST", "each cart item must be an object")
+            note = _opt_str("note", SHOP_NOTE_MAX_CHARS)
+            argv.extend(["checkout", "--stdin"])
+            stdin_text = json.dumps({"items": raw_items, "note": note}, ensure_ascii=False)
+
+        env = os.environ.copy()
+        env["GM_DIRECTOR"] = "0"
+        env.pop("USER_TURN", None)
+        rc, parsed, err_msg = await _exec_gm_subprocess(
+            argv,
+            awd_cwd=awd_cwd,
+            env=env,
+            timeout_secs=timeout_secs,
+            label=f"shop {action}",
+            stdin_text=stdin_text,
+        )
+        if rc != 0:
+            raise ProtocolError("BAD_REQUEST", err_msg)
+
+        receipt = parsed if isinstance(parsed, dict) else {}
+        if action in ("restock", "twist", "reveal", "checkout"):
+            await self._scan_session_state(session_id)
+
+        if action == "checkout":
+            summary_raw = str(receipt.get("summary") or "").strip()
+            safe_summary = _clip_one_line(_sanitize_event_label(summary_raw).replace(";", ","), 1400)
+            event_summary = (
+                f"shop.checkout: {safe_summary} "
+                "(already equipped & paid in party.json/ledger.json; do NOT re-run party equip/item add "
+                "or re-charge gold; honor every custom_req in narration & visuals)"
+            )
+            await asyncio.to_thread(
+                self.db.append_pending_session_event,
+                session_id,
+                {"kind": "shop.checkout", "summary": event_summary, "ts": time.time()},
+            )
+
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "action": action,
+            **{k: v for k, v in receipt.items() if k not in ("ok", "session_id", "action")},
+        }
 
     async def handle_rules_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
         """`rules.update{session_id, action, rule_id?, text?, scope?, reason?, pinned?, force_revive?}`."""
@@ -870,18 +1115,20 @@ async def _exec_gm_subprocess(
     env: dict[str, str],
     timeout_secs: float,
     label: str,
+    stdin_text: str | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
     """Execute `<awd>/skills/gm/gm.py` without shell interpolation and return `(rc, parsed_json, err_msg)`."""
     proc = await asyncio.create_subprocess_exec(
         *argv,
-        stdin=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         cwd=awd_cwd,
         env=env,
     )
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_secs)
+        stdin_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout_secs)
     except TimeoutError as e:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()

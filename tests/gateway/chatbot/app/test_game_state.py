@@ -120,6 +120,7 @@ def test_adapter_wires_game_state_service(env) -> None:  # noqa: F811
         "roster.update": bot.game_state.handle_roster_update,
         "roster.delete": bot.game_state.handle_roster_delete,
         "party.update": bot.game_state.handle_party_update,
+        "shop.action": bot.game_state.handle_shop_action,
         "rules.update": bot.game_state.handle_rules_update,
     }
     for rpc_name, handler in expected.items():
@@ -330,3 +331,128 @@ async def test_unbound_session_without_channel_bindings_allows_game_state_mutato
 
     ru_add = await rpc(env, "rules.update", {"session_id": sid, "action": "add", "text": "Unbound rule ok"})
     assert ru_add["type"] == "rules.update.result", ru_add
+
+
+async def test_roster_update_preserves_transform_duration_metadata(env) -> None:  # noqa: F811
+    """Editing `transform_prompt` preserves duration metadata while clearing stale `form_key`."""
+    tmp = env["tmp"]
+    sess = await env["gw"].create_session(title="TF Duration", chatbot_id="app", channel_id="app:tf", role="helper")
+    staging = tmp / "sessions" / sess.workspace_name
+    roster_path, _, _, _, _ = _seed_game_files(staging)
+    rdata = json.loads(roster_path.read_text(encoding="utf-8"))
+    rdata["members"]["Hero"]["form_state"] = "transformed"
+    rdata["members"]["Hero"]["transformed_appearance"] = {
+        "prompt": "old form",
+        "ref": "HeroRef",
+        "form_key": "FoxForm",
+        "duration_turns": 3,
+        "remaining_turns": 2,
+        "expire_turn": 15,
+    }
+    roster_path.write_text(json.dumps(rdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    res = await rpc(
+        env,
+        "roster.update",
+        {"session_id": sess.id, "key": "Hero", "transform_prompt": "updated fox look"},
+    )
+    assert res["type"] == "roster.update.result", res
+    tf = res["payload"]["member"]["transformed_appearance"]
+    assert tf["prompt"] == "updated fox look"
+    assert "form_key" not in tf
+    assert tf["duration_turns"] == 3
+    assert tf["remaining_turns"] == 2
+    assert tf["expire_turn"] == 15
+    assert tf["rendered"] is True
+
+
+async def test_shop_action_validation_readonly_guard_and_checkout_event(env) -> None:  # noqa: F811
+    """`shop.action` validates args, guards foreign read-only sessions, and enqueues delivery report."""
+    tmp = env["tmp"]
+    foreign = await env["gw"].create_session(
+        title="Foreign Shop", chatbot_id="wechat", channel_id="wx-shop", role="helper"
+    )
+    app_sess = await env["gw"].create_session(title="App Shop", chatbot_id="app", channel_id="app:shop", role="helper")
+    _seed_game_files(tmp / "sessions" / foreign.workspace_name)
+    _seed_game_files(tmp / "sessions" / app_sess.workspace_name)
+
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    stub_gm = "\n".join(
+        [
+            "import json, sys",
+            "argv = sys.argv[1:]",
+            "if 'checkout' in argv:",
+            "    data = json.loads(sys.stdin.read())",
+            "    out = {",
+            "        'ok': True,",
+            "        'bought': data['items'],",
+            "        'total_cost': 120,",
+            "        'gold_after': 380,",
+            "        'summary': f\"共结算 {len(data['items'])} 件：{data.get('note', '')}\",",
+            "    }",
+            "    print(json.dumps(out, ensure_ascii=False))",
+            "else:",
+            "    out = {'ok': True, 'shop': {'shelf': [], 'focus_actor': 'Hero'}, 'source': 'local', 'argv': argv}",
+            "    print(json.dumps(out, ensure_ascii=False))",
+        ]
+    )
+    (gm_dir / "gm.py").write_text(stub_gm + "\n", encoding="utf-8")
+
+    # Read-only foreign channel blocked for mutating shop actions, but allowed read-only `show` without invoking gm.py
+    ro_err = await rpc(env, "shop.action", {"session_id": foreign.id, "action": "restock", "actor": "Hero"})
+    assert ro_err["type"] == "error" and ro_err["payload"]["code"] == "BAD_REQUEST"
+    assert "read-only" in ro_err["payload"]["message"]
+    ro_show = await rpc(env, "shop.action", {"session_id": foreign.id, "action": "show"})
+    assert ro_show["type"] == "shop.action.result" and ro_show["payload"]["action"] == "show"
+    assert "argv" not in ro_show["payload"]
+
+    # Invalid action rejected
+    bad_act = await rpc(env, "shop.action", {"session_id": app_sess.id, "action": "explode"})
+    assert bad_act["type"] == "error" and bad_act["payload"]["code"] == "BAD_REQUEST"
+
+    # Restock delegates actor + vibe + hyphen-prefixed wish via `--flag=value` cleanly
+    rs = await rpc(
+        env,
+        "shop.action",
+        {
+            "session_id": app_sess.id,
+            "action": "restock",
+            "actor": "Hero",
+            "vibe": "roast",
+            "wish": "-赛博斗篷",
+            "mode": "local",
+        },
+    )
+    assert rs["type"] == "shop.action.result", rs
+    assert rs["payload"]["action"] == "restock"
+    assert "--actor=Hero" in rs["payload"]["argv"]
+    assert "--wish=-赛博斗篷" in rs["payload"]["argv"]
+
+    # Checkout passes cart JSON via stdin and queues a pending_session_event
+    co = await rpc(
+        env,
+        "shop.action",
+        {
+            "session_id": app_sess.id,
+            "action": "checkout",
+            "note": "试穿拍张照",
+            "items": [
+                {
+                    "kind": "custom",
+                    "actor": "Hero",
+                    "slot": "armor",
+                    "name": "黑金风衣",
+                    "ac": 2,
+                    "custom_req": "带猫耳",
+                }
+            ],
+        },
+    )
+    assert co["type"] == "shop.action.result", co
+    assert co["payload"]["total_cost"] == 120 and co["payload"]["gold_after"] == 380
+    pending = await asyncio.to_thread(env["bot"].sync_db.pop_pending_session_events, app_sess.id)
+    assert any(
+        ev.get("kind") == "shop.checkout" and "already equipped & paid" in str(ev.get("summary") or "")
+        for ev in pending
+    )
