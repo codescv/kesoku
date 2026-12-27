@@ -1502,6 +1502,12 @@ class Chatbot(ABC):
                     await self._attempt_send_attachment(segment, message)
 
                 elif segment["type"] == "question":
+                    choices_list = list(segment.get("choices") or [])
+                    if not choices_list:
+                        prompt_only = str(segment.get("question") or "").strip()
+                        if prompt_only:
+                            await self.send_formatted_text(prompt_only, message)
+                        continue
                     choice_labels = segment.get("choice_labels")
                     if self.question_text_only and choice_labels:
                         await self.send_question_as_text(
@@ -1515,7 +1521,7 @@ class Chatbot(ABC):
                         await self.send_question_segment(
                             message.channel_id,
                             segment["question"],
-                            segment["choices"],
+                            choices_list,
                             message,
                             multi=segment.get("multi", False),
                             max_choices=segment.get("max", 1),

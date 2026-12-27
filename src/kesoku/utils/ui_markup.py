@@ -46,7 +46,7 @@ logger = setup_logger(__name__)
 UI_TYPE_SELECT = "select"
 UI_TYPE_MULTISELECT = "multiselect"
 UI_TYPES = (UI_TYPE_SELECT, UI_TYPE_MULTISELECT)
-UI_LAYOUTS = ("cards", "list")
+UI_LAYOUTS = ("cards", "list", "shop")
 # Recognized keys of a structured option mapping (any other key means an accidental YAML mapping).
 _OPTION_ITEM_KEYS = frozenset(
     {
@@ -344,8 +344,12 @@ def _strict_parse(body: str) -> dict[str, Any] | None:
         return None
     if not isinstance(data, dict):
         return None
-    options = data.get("options")
-    if not isinstance(options, list):
+    lowered = {str(k).lower(): v for k, v in data.items()}
+    is_shop_layout = isinstance(lowered.get("layout"), str) and lowered["layout"].strip().lower() == "shop"
+    options = lowered.get("options")
+    if options is None and is_shop_layout:
+        options = []
+    elif not isinstance(options, list):
         return None
     if any(isinstance(o, dict) for o in options):
         # Structured option items: accept dicts mixed with plain scalars (numbers are stringified). A dict with
@@ -368,9 +372,10 @@ def _strict_parse(body: str) -> dict[str, Any] | None:
                 return None
     elif not all(isinstance(o, str) for o in options):
         return None
-    if not isinstance(data.get("prompt"), str):
+    prompt = lowered.get("prompt")
+    if not isinstance(prompt, str) and not (is_shop_layout and prompt is None):
         return None
-    return {str(k).lower(): v for k, v in data.items()}
+    return lowered
 
 
 def _strip_file_wrapper(value: str) -> str:
@@ -472,21 +477,29 @@ def _validate(data: dict[str, Any]) -> UiQuestion | None:
         ui_type = UI_TYPE_SELECT
     elif ui_type not in UI_TYPES:
         return None
-    prompt = data.get("prompt")
-    if not isinstance(prompt, str) or not prompt.strip():
-        return None
-    raw_options = data.get("options")
-    if not isinstance(raw_options, list):
-        return None
-    options, option_items = _normalize_options(raw_options)
-    if not options:
-        return None
     raw_layout = data.get("layout")
     layout = str(raw_layout).strip().lower() if isinstance(raw_layout, str) else ""
     layout_value = layout if layout in UI_LAYOUTS else None
+    is_shop_layout = layout_value == "shop"
+    prompt = data.get("prompt")
+    if isinstance(prompt, str) and prompt.strip():
+        prompt_text = prompt.strip()
+    elif is_shop_layout and (prompt is None or isinstance(prompt, str)):
+        prompt_text = ""
+    else:
+        return None
+    raw_options = data.get("options")
+    if raw_options is None and is_shop_layout:
+        options, option_items = [], ()
+    elif isinstance(raw_options, list):
+        options, option_items = _normalize_options(raw_options)
+        if not options and not is_shop_layout:
+            return None
+    else:
+        return None
     multi = ui_type == UI_TYPE_MULTISELECT
     max_choices = 1
-    if multi:
+    if multi and options:
         max_choices = len(options)
         raw_max = data.get("max")
         if raw_max is not None:
@@ -496,7 +509,7 @@ def _validate(data: dict[str, Any]) -> UiQuestion | None:
                 return None
             max_choices = max(1, min(max_choices, len(options)))
     return UiQuestion(
-        prompt=prompt.strip(),
+        prompt=prompt_text,
         options=options,
         multi=multi,
         max=max_choices,

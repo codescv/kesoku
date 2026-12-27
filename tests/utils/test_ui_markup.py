@@ -800,3 +800,43 @@ def test_tricky_scalars_in_badge_and_mutex_and_lenient_fallback() -> None:
     assert [i.get("badge_tone") for i in lq.option_items[1:]] == ["accent", "warn", "danger", "primary", "muted"]
     assert lq.option_items[1]["mutex_group"] == "m1" and lq.option_items[2]["mutex_group"] == "m1"
     assert collapse_ui_blocks(f"```ui\n{lenient_body}```") == "P"
+
+
+def test_shop_layout_allows_optional_prompt_and_empty_or_followup_options() -> None:
+    """`layout: shop` is valid with follow-up options, empty options, or omitted prompt/options."""
+    q_empty = parse_ui_block_body("type: select\nlayout: shop\n")
+    assert q_empty is not None
+    assert q_empty.layout == "shop"
+    assert q_empty.prompt == ""
+    assert q_empty.options == []
+    assert q_empty.max == 1
+    assert q_empty.to_segment(rich=True) == {
+        "type": "question",
+        "question": "",
+        "choices": [],
+        "multi": False,
+        "max": 1,
+        "layout": "shop",
+    }
+
+    q_follow = parse_ui_block_body(
+        "type: select\nlayout: SHOP\nprompt: 逛完了吗？\noptions:\n"
+        "  - name: 先不买了\n    subtitle: 回到茶水间查加密柜\n"
+    )
+    assert q_follow is not None
+    assert q_follow.layout == "shop"
+    assert q_follow.prompt == "逛完了吗？"
+    assert q_follow.options == ["先不买了（回到茶水间查加密柜）"]
+    assert q_follow.option_items == (
+        {"value": "先不买了（回到茶水间查加密柜）", "name": "先不买了", "subtitle": "回到茶水间查加密柜"},
+    )
+    # Strict YAML handles omitted `prompt` with quoted commas in flow list `options`.
+    q_no_prompt = parse_ui_block_body('type: select\nlayout: shop\noptions: ["先不买, 回茶水间", "打听线索"]\n')
+    assert q_no_prompt is not None
+    assert q_no_prompt.layout == "shop"
+    assert q_no_prompt.prompt == ""
+    assert q_no_prompt.options == ["先不买, 回茶水间", "打听线索"]
+    # Non-shop layouts still require both prompt and non-empty options.
+    assert parse_ui_block_body("type: select\nlayout: list\n") is None
+    assert parse_ui_block_body("type: select\nprompt: Hi\noptions: []\n") is None
+

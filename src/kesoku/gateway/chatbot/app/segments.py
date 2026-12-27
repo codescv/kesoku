@@ -571,12 +571,8 @@ def enrich_question_segment(
     `choice_items` is still populated without forcing `cards`.
     """
     choices = [str(c) for c in item.get("choices") or []]
-    if not choices:
-        return
     layout = seg.get("layout")
     option_items = [i for i in seg.get("option_items") or [] if isinstance(i, dict)]
-    explicit_cards = layout == "cards" or any(i.get("avatar") for i in option_items)
-    has_group = any(i.get("group") or i.get("mutex_group") for i in option_items)
     has_rich_meta = any(
         i.get("subtitle")
         or i.get("group")
@@ -585,6 +581,15 @@ def enrich_question_segment(
         or (i.get("name") and i.get("name") != i.get("value"))
         for i in option_items
     )
+    if layout == "shop":
+        item["layout"] = "shop"
+        if choices and has_rich_meta:
+            item["choice_items"] = _metadata_choice_items(choices, option_items)
+        return
+    if not choices:
+        return
+    explicit_cards = layout == "cards" or any(i.get("avatar") for i in option_items)
+    has_group = any(i.get("group") or i.get("mutex_group") for i in option_items)
     if layout == "list" and not explicit_cards:
         item["layout"] = "list"
         if has_rich_meta:

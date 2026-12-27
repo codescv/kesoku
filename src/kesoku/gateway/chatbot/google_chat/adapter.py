@@ -671,20 +671,26 @@ class GoogleChatChatbot(Chatbot):
                     text_reply += seg["content"]
                 elif seg["type"] == "details":
                     text_reply += "\n" + render_details_as_text(seg["title"], seg["body"]) + "\n"
-                elif seg["type"] == "question" and seg.get("multi"):
-                    # Card buttons can only submit one choice; show multiselect questions as a text list
-                    # (structured options keep their `name — subtitle` labels).
-                    text_reply += "\n" + render_question_as_text(
-                        seg["question"],
-                        seg.get("choice_labels") or seg["choices"],
-                        True,
-                        seg.get("max", len(seg["choices"])),
-                    ) + "\n"
                 elif seg["type"] == "question":
-                    question_text = seg["question"]
-                    # The question card lists choices as text only (no buttons), so structured options show their
-                    # `name — subtitle` labels instead of the bare values.
-                    choices = seg.get("choice_labels") or seg["choices"]
+                    seg_choices = seg.get("choice_labels") or seg.get("choices") or []
+                    if not seg_choices:
+                        prompt_only = str(seg.get("question") or "").strip()
+                        if prompt_only:
+                            text_reply += "\n" + prompt_only + "\n"
+                    elif seg.get("multi"):
+                        # Card buttons can only submit one choice; show multiselect questions as a text list
+                        # (structured options keep their `name — subtitle` labels).
+                        text_reply += "\n" + render_question_as_text(
+                            seg["question"],
+                            seg_choices,
+                            True,
+                            seg.get("max", len(seg_choices)),
+                        ) + "\n"
+                    else:
+                        question_text = seg["question"]
+                        # The question card lists choices as text only (no buttons), so structured options show their
+                        # `name — subtitle` labels instead of the bare values.
+                        choices = seg_choices
 
             body = {}
             if message.channel_id and "threads" in message.channel_id:

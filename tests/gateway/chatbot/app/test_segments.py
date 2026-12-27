@@ -772,3 +772,69 @@ def test_message_to_record_history_carries_pending_flag(tmp_path: Path) -> None:
     rec = message_to_record(msg, "app", workspace_dir=str(ws), staging_dir=str(staging))
     files = [s for s in rec["segments"] if s["type"] == "file"]
     assert files == [{"type": "file", "ref": "cg.png", "name": "cg.png", "mime": "image/png", "pending": True}]
+
+
+def test_to_wire_segments_preserves_shop_layout_with_empty_and_followup_options(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    _write_registry(
+        ws,
+        "hero",
+        [
+            {"name": "林小夏", "avatar": "characters/hero/hero.png"},
+            {"name": "陈小秋", "avatar": "characters/hero/ally.png"},
+        ],
+        ["characters/hero/hero.png", "characters/hero/ally.png"],
+    )
+
+    # Empty options shop block still emits `layout: "shop"`.
+    empty_segs = [
+        {"type": "question", "question": "随便逛逛", "choices": [], "multi": False, "max": 1, "layout": "shop"}
+    ]
+    wire_empty, _ = to_wire_segments(empty_segs, message_id="m_shop_1", live=False, workspace_dir=str(ws))
+    assert wire_empty == [
+        {
+            "type": "question",
+            "prompt": "随便逛逛",
+            "choices": [],
+            "multi": False,
+            "max": 1,
+            "question_message_id": "m_shop_1",
+            "layout": "shop",
+        }
+    ]
+
+    # Without `layout: "shop"`, these character-prefixed options auto-convert to `layout: "cards"`.
+    plain_segs = [
+        {
+            "type": "question",
+            "question": "找谁聊？",
+            "choices": ["林小夏（先离开地摊）", "陈小秋（去查账本）"],
+            "multi": False,
+            "max": 1,
+        }
+    ]
+    wire_plain, _ = to_wire_segments(plain_segs, message_id="m_plain_1", live=False, workspace_dir=str(ws))
+    assert wire_plain[0].get("layout") == "cards"
+
+    # With `layout: "shop"`, follow-up options keep rich metadata and NEVER auto-convert to character `cards`.
+    follow_segs = [
+        {
+            "type": "question",
+            "question": "挑完再去哪？",
+            "choices": ["林小夏（先离开地摊）", "陈小秋（去查账本）"],
+            "multi": False,
+            "max": 1,
+            "layout": "shop",
+            "option_items": [
+                {"value": "林小夏（先离开地摊）", "name": "林小夏", "subtitle": "先离开地摊"},
+                {"value": "陈小秋（去查账本）", "name": "陈小秋", "subtitle": "去查账本"},
+            ],
+        }
+    ]
+    wire_follow, _ = to_wire_segments(follow_segs, message_id="m_shop_2", live=False, workspace_dir=str(ws))
+    assert wire_follow[0]["layout"] == "shop"
+    assert wire_follow[0]["choice_items"] == [
+        {"value": "林小夏（先离开地摊）", "name": "林小夏", "subtitle": "先离开地摊"},
+        {"value": "陈小秋（去查账本）", "name": "陈小秋", "subtitle": "去查账本"},
+    ]
+
