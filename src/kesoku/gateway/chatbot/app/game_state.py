@@ -55,7 +55,8 @@ PARTY_COMBAT_ROLES = frozenset({"player", "active"})
 PARTY_MAX_COMBATANTS = 4
 # `party.update{action: "dismiss"}`: only off-field members can be dismissed; their equipped gear is sold on the spot.
 PARTY_DISMISSIBLE_ROLES = frozenset({"reserve", "support"})
-PARTY_ACTIONS = ("deploy", "bench", "swap", "dismiss")
+PARTY_ACTIONS = ("deploy", "bench", "swap", "dismiss", "equip_edit")
+PARTY_EQUIP_MAX_BYTES = 16 * 1024
 SHOP_ACTIONS = ("show", "restock", "twist", "reveal", "idea", "evolve_preview", "checkout")
 SHOP_VIBES = ("random", "plot", "roast", "mascot", "epic")
 SHOP_MODES = ("ai", "local")
@@ -505,15 +506,16 @@ class GameStateService:
         return {"ok": True, "session_id": session_id, "key": key, "deleted": True}
 
     async def handle_party_update(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
-        """`party.update{session_id, action, member, replace_member?, to_role?}` -> update `game/party.json`.
+        """`party.update{session_id, action, member, ...}` -> update `game/party.json`.
 
         `action: "dismiss"` removes an off-field (`reserve` / `support`) member outside combat, selling their
         equipped gear on the spot; the result then carries `sold_items` / `gold_gained` / `gold_total`.
+        `action: "equip_edit"` delegates to `gm.py party equip-edit --stdin` to edit one equipped slot at 0 gold.
         """
         session_id = require_session_id(payload)
         action = require_str(payload, "action", max_len=16)
         if action not in PARTY_ACTIONS:
-            raise ProtocolError("BAD_REQUEST", "'action' must be 'deploy', 'bench', 'swap', or 'dismiss'")
+            raise ProtocolError("BAD_REQUEST", "'action' must be 'deploy', 'bench', 'swap', 'dismiss', or 'equip_edit'")
 
         member = require_str(payload, "member", max_len=PARTY_KEY_MAX_CHARS)
         if "\x00" in member:
@@ -530,12 +532,41 @@ class GameStateService:
             raise ProtocolError("BAD_REQUEST", "'replace_member' is only valid when action is 'swap'")
 
         raw_to_role = payload.get("to_role")
+        if action == "equip_edit" and raw_to_role is not None:
+            raise ProtocolError("BAD_REQUEST", "'to_role' is not valid when action is 'equip_edit'")
         if raw_to_role is None:
             to_role = "reserve"
         elif isinstance(raw_to_role, str) and raw_to_role in ("reserve", "support"):
             to_role = raw_to_role
         else:
             raise ProtocolError("BAD_REQUEST", "'to_role' must be 'reserve' or 'support'")
+
+        slot: str | None = None
+        equip_stdin: str | None = None
+        if action == "equip_edit":
+            slot = require_str(payload, "slot", max_len=24)
+            if slot not in SHOP_SLOTS:
+                raise ProtocolError("BAD_REQUEST", "'slot' must be 'weapon', 'armor', or 'accessory'")
+            raw_equip = payload.get("equip")
+            if not isinstance(raw_equip, dict):
+                raise ProtocolError("BAD_REQUEST", "'equip' must be an object")
+            _validate_equip_json_shape(raw_equip)
+            try:
+                equip_stdin = json.dumps(
+                    {"member": member, "slot": slot, "equip": raw_equip},
+                    ensure_ascii=False,
+                    allow_nan=False,
+                )
+                equip_bytes = equip_stdin.encode("utf-8")
+            except (TypeError, ValueError) as exc:
+                raise ProtocolError("BAD_REQUEST", f"'equip' must be JSON-serializable: {exc}") from exc
+            if len(equip_bytes) > PARTY_EQUIP_MAX_BYTES:
+                raise ProtocolError("BAD_REQUEST", "'equip' payload is too large")
+        else:
+            if "slot" in payload and payload["slot"] is not None:
+                raise ProtocolError("BAD_REQUEST", "'slot' is only valid when action is 'equip_edit'")
+            if "equip" in payload and payload["equip"] is not None:
+                raise ProtocolError("BAD_REQUEST", "'equip' is only valid when action is 'equip_edit'")
 
         session = await self._require_writable_game_session(session_id)
         staging = os.path.join(self.app.sessions_dir, session.workspace_name)
@@ -559,13 +590,19 @@ class GameStateService:
                 raise ProtocolError("NOT_FOUND", f"party member '{replace_member}' not found")
             if action == "dismiss":
                 _check_party_dismissible(staging, data, member)
-            before_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
             has_gm_script = not os.path.islink(gm_py) and os.path.isfile(gm_py) and realpath_within(self.app.awd, gm_py)
+            if action == "equip_edit":
+                if str(members[member].get("role") or "").lower() == "narrator":
+                    raise ProtocolError("BAD_REQUEST", f"cannot edit equipment of narrator '{member}'")
+                if not has_gm_script:
+                    raise ProtocolError("BAD_REQUEST", "equipment editing requires gm skill")
+            before_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
             awd_dir = self.app.awd if os.path.isdir(self.app.awd) else None
             return has_gm_script, awd_dir, before_roles
 
         has_gm, awd_cwd, before_roles = await asyncio.to_thread(_precheck)
         sale: dict[str, Any] = {}
+        receipt: dict[str, Any] = {}
         if has_gm:
             receipt = await _run_party_gm_command(
                 self.app.awd,
@@ -576,6 +613,7 @@ class GameStateService:
                 member,
                 replace_member,
                 to_role,
+                stdin_text=equip_stdin,
             )
             updated_data = await asyncio.to_thread(_read_validated_party_json, staging, party_path)
             if action == "dismiss":
@@ -595,7 +633,21 @@ class GameStateService:
         await self._scan_session_state(session_id)
         members = updated_data["members"]
         after_roles = {str(k): v.get("role") for k, v in members.items() if isinstance(v, dict)}
-        if before_roles != after_roles:
+        if action == "equip_edit":
+            safe_member = _clip_one_line(_sanitize_event_label(member).replace(";", ","), 60)
+            eq_out = receipt.get("equipped") if isinstance(receipt.get("equipped"), dict) else {}
+            eq_name = _clip_one_line(_sanitize_event_label(str(eq_out.get("name") or "")).replace(";", ","), 60)
+            summary = (
+                f"party.update: edited {safe_member} {slot}「{eq_name}」 "
+                "(already saved in party.json/45-party.md, do NOT re-run party equip or charge gold, "
+                "reflect updated fx/effects in narration)"
+            )
+            await asyncio.to_thread(
+                self.db.append_pending_session_event,
+                session_id,
+                {"kind": "party.update", "summary": summary, "ts": time.time()},
+            )
+        elif before_roles != after_roles:
             safe_member = _sanitize_event_label(member)
             if action == "swap":
                 safe_replace = _sanitize_event_label(replace_member or "")
@@ -628,6 +680,13 @@ class GameStateService:
         }
         if action == "dismiss":
             result.update({k: v for k, v in sale.items() if k != "note"})
+        elif action == "equip_edit":
+            result["slot"] = slot
+            if isinstance(receipt.get("equipped"), dict):
+                result["equipped"] = receipt["equipped"]
+            notice = str(receipt.get("notice") or "").strip()
+            if notice:
+                result["notice"] = notice
         return result
 
     async def handle_shop_action(self, ctx: RequestContext, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1225,6 +1284,30 @@ async def _run_roster_gm_render(
     return True, rc, ""
 
 
+def _validate_equip_json_shape(value: Any, *, max_depth: int = 8, max_nodes: int = 256) -> None:
+    """Iteratively reject NUL bytes, excessive nesting, or huge node counts in `equip` payloads."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            raise ProtocolError("BAD_REQUEST", "'equip' payload is too deeply nested")
+        nodes += 1
+        if nodes > max_nodes:
+            raise ProtocolError("BAD_REQUEST", "'equip' payload has too many entries")
+        if isinstance(cur, str):
+            if "\x00" in cur:
+                raise ProtocolError("BAD_REQUEST", "'equip' must not contain NUL bytes")
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                if isinstance(k, str) and "\x00" in k:
+                    raise ProtocolError("BAD_REQUEST", "'equip' must not contain NUL bytes")
+                stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            for item in cur:
+                stack.append((item, depth + 1))
+
+
 async def _run_party_gm_command(
     awd: str,
     awd_cwd: str | None,
@@ -1234,6 +1317,8 @@ async def _run_party_gm_command(
     member: str,
     replace_member: str | None,
     to_role: str,
+    *,
+    stdin_text: str | None = None,
 ) -> dict[str, Any]:
     """Delegate `party.update` to `<awd>/skills/gm/gm.py` without shell interpolation; return its JSON receipt."""
     argv: list[str] = [
@@ -1254,6 +1339,8 @@ async def _run_party_gm_command(
         argv.extend(["--", member])
     elif action == "dismiss":
         argv.extend(["dismiss", "--no-image", "--no-flip", "--", member])
+    elif action == "equip_edit":
+        argv.extend(["equip-edit", "--stdin"])
     else:
         argv.append("swap")
         if to_role == "support":
@@ -1270,6 +1357,7 @@ async def _run_party_gm_command(
         env=env,
         timeout_secs=PARTY_GM_TIMEOUT_SECONDS,
         label="party update",
+        stdin_text=stdin_text,
     )
     if rc != 0:
         raise ProtocolError("BAD_REQUEST", err_msg)

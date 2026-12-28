@@ -186,6 +186,13 @@ async def test_unbound_foreign_session_rejects_party_update_all_actions(
         {"session_id": foreign.id, "action": "bench", "member": "Ally1", "to_role": "reserve"},
         {"session_id": foreign.id, "action": "swap", "member": "Scout1", "replace_member": "Ally1"},
         {"session_id": foreign.id, "action": "dismiss", "member": "Scout1"},
+        {
+            "session_id": foreign.id,
+            "action": "equip_edit",
+            "member": "Scout1",
+            "slot": "weapon",
+            "equip": {"name": "X"},
+        },
     ]
     for payload in payloads:
         err = await rpc(env, "party.update", payload)
@@ -455,4 +462,101 @@ async def test_shop_action_validation_readonly_guard_and_checkout_event(env) -> 
     assert any(
         ev.get("kind") == "shop.checkout" and "already equipped & paid" in str(ev.get("summary") or "")
         for ev in pending
+    )
+
+
+async def test_party_update_equip_edit_validation_and_delegation(env) -> None:  # noqa: F811
+    """`party.update{action: 'equip_edit'}` validates envelope/gm presence, delegates via stdin, and emits event."""
+    tmp = env["tmp"]
+    sess = await env["gw"].create_session(title="Equip Edit", chatbot_id="app", channel_id="app:eq", role="helper")
+    staging = tmp / "sessions" / sess.workspace_name
+    _, _, party_path, _, _ = _seed_game_files(staging)
+    pdata = json.loads(party_path.read_text(encoding="utf-8"))
+    pdata["members"]["Narr"] = {"name": "Narr", "role": "narrator"}
+    party_path.write_text(json.dumps(pdata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    # Missing gm.py rejected cleanly.
+    no_gm = await rpc(
+        env,
+        "party.update",
+        {
+            "session_id": sess.id,
+            "action": "equip_edit",
+            "member": "Scout1",
+            "slot": "weapon",
+            "equip": {"name": "Bow+"},
+        },
+    )
+    assert no_gm["type"] == "error" and no_gm["payload"]["code"] == "BAD_REQUEST"
+    assert "gm skill" in no_gm["payload"]["message"]
+
+    # Install stub gm.py that updates party.json and echoes stdin.
+    gm_dir = tmp / "skills" / "gm"
+    gm_dir.mkdir(parents=True, exist_ok=True)
+    stub = "\n".join(
+        [
+            "import json, sys",
+            "from pathlib import Path",
+            "argv = sys.argv[1:]",
+            "st = Path(argv[argv.index('--staging-dir') + 1])",
+            "assert 'equip-edit' in argv and '--stdin' in argv",
+            "req = json.loads(sys.stdin.read())",
+            "pp = st / 'game' / 'party.json'",
+            "d = json.loads(pp.read_text(encoding='utf-8'))",
+            "eq = dict(d['members'][req['member']].get('equip', {}).get(req['slot']) or {})",
+            "eq.update(req['equip'])",
+            "d['members'][req['member']].setdefault('equip', {})[req['slot']] = eq",
+            "pp.write_text(json.dumps(d, ensure_ascii=False), encoding='utf-8')",
+            "out = {'ok': True, 'member': req['member'], 'slot': req['slot'], 'equipped': eq, 'notice': 'clamped +2'}",
+            "print(json.dumps(out, ensure_ascii=False))",
+        ]
+    )
+    (gm_dir / "gm.py").write_text(stub + "\n", encoding="utf-8")
+
+    # Invalid slot / equip / narrator / forbidden cross-action fields.
+    deep: dict[str, Any] = {}
+    cur = deep
+    for _ in range(50):
+        nxt: dict[str, Any] = {}
+        cur["a"] = nxt
+        cur = nxt
+    base_eq: dict[str, Any] = {"session_id": sess.id, "action": "equip_edit", "member": "Scout1"}
+    for bad in (
+        {**base_eq, "slot": "boots", "equip": {"name": "X"}},
+        {**base_eq, "slot": "weapon", "equip": "nope"},
+        {**base_eq, "slot": "weapon", "equip": {"fx": "a\x00b"}},
+        {**base_eq, "slot": "weapon", "equip": {"fx": "\ud800"}},
+        {**base_eq, "slot": "weapon", "equip": deep},
+        {**base_eq, "slot": "weapon", "equip": {"fx": "x" * 20000}},
+        {**base_eq, "member": "Narr", "slot": "weapon", "equip": {"name": "X"}},
+        {**base_eq, "slot": "weapon", "equip": {}, "to_role": "reserve"},
+        {"session_id": sess.id, "action": "deploy", "member": "Scout1", "slot": "weapon"},
+    ):
+        err = await rpc(env, "party.update", bad)
+        assert err["type"] == "error" and err["payload"]["code"] == "BAD_REQUEST", (bad, err)
+
+    # Valid edit returns updated members + equipped and appends pending session event even though roles didn't change.
+    res = await rpc(
+        env,
+        "party.update",
+        {
+            "session_id": sess.id,
+            "action": "equip_edit",
+            "member": "Scout1",
+            "slot": "weapon",
+            "equip": {"name": "Long;Bow", "fx": "Wind whistle", "hit": 2},
+        },
+    )
+    assert res["type"] == "party.update.result", res
+    assert res["payload"]["slot"] == "weapon"
+    assert res["payload"]["equipped"]["name"] == "Long;Bow"
+    assert res["payload"]["notice"] == "clamped +2"
+    assert res["payload"]["members"]["Scout1"]["equip"]["weapon"]["fx"] == "Wind whistle"
+    pending_eq = await asyncio.to_thread(env["bot"].sync_db.pop_pending_session_events, sess.id)
+    assert any(
+        ev.get("kind") == "party.update"
+        and "edited Scout1 weapon「Long,Bow」" in str(ev.get("summary") or "")
+        and ";" not in str(ev.get("summary") or "")
+        and "reflect updated fx/effects in narration" in str(ev.get("summary") or "")
+        for ev in pending_eq
     )
