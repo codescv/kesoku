@@ -1324,12 +1324,18 @@ class Chatbot(ABC):
                     raw_abs_path = cleaned_path
                 raw_abs_path = await async_realpath(raw_abs_path)
                 raw_filename = os.path.basename(raw_abs_path)
+                raw_nums = tuple(int(d) for d in re.findall(r"\d+", os.path.splitext(raw_filename)[0]))
 
                 best_candidate = None
                 best_score = 0.0
 
                 for candidate in abs_staging_files:
                     candidate_filename = os.path.basename(candidate)
+                    # Refuse to fuzzy-match across distinct version/index numbers (e.g. `foo_v7.png` -> `foo_v5.png`),
+                    # so a missing regenerated file triggers self-healing instead of silently sending a stale version.
+                    cand_nums = tuple(int(d) for d in re.findall(r"\d+", os.path.splitext(candidate_filename)[0]))
+                    if raw_nums != cand_nums:
+                        continue
 
                     # 60% weight for filename similarity, 40% weight for full path similarity
                     fn_ratio = difflib.SequenceMatcher(None, raw_filename, candidate_filename).ratio()

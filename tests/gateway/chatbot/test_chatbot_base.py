@@ -209,6 +209,23 @@ async def test_resolve_outbound_path(tmp_path) -> None:
         resolved = await chatbot.resolve_outbound_path("sessions/xxx/yyy", "session123")
         assert resolved == str(awd_file.resolve())
 
+        # 10. Version/index digit mismatch must NOT fuzzy-match to a stale version (v7 != v5),
+        #     while a non-numeric typo within the same version still fuzzy-matches.
+        v5_file = staging_dir / "minimalist_chicken_v5.png"
+        v5_file.write_text("v5")
+        sheet1_file = staging_dir / "sheet_1.png"
+        sheet1_file.write_text("sheet1")
+        unversioned_file = staging_dir / "minimalist_duck.png"
+        unversioned_file.write_text("duck")
+
+        assert (
+            await chatbot.resolve_outbound_path("minimalist_chicken_v7.png", "session123")
+            == "minimalist_chicken_v7.png"
+        )
+        assert await chatbot.resolve_outbound_path("sheet_2.png", "session123") == "sheet_2.png"
+        assert await chatbot.resolve_outbound_path("minimalist_duck_v2.png", "session123") == "minimalist_duck_v2.png"
+        assert await chatbot.resolve_outbound_path("minimalist_chickn_v5.png", "session123") == str(v5_file.resolve())
+
 
 @pytest.mark.asyncio
 async def test_resolve_or_create_session_updates_prompt(tmp_path) -> None:
