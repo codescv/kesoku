@@ -19,6 +19,7 @@ from kesoku.agent.state_snapshot import (
     JobsSnapshot,
     sorted_running,
 )
+from kesoku.agent.tools.file import expand_path_variables
 from kesoku.agent.tools.registry import ToolContext, default_registry
 from kesoku.config import get_config
 from kesoku.constants import MessageRole, MessageStatus, MessageType
@@ -519,8 +520,8 @@ async def run_shell_command(
             "Shell commands must be executed within an active session context."
         )
 
-    # Resolve target working directory
-    exec_dir = PathResolver.resolve(cwd)
+    # Resolve target working directory (expanding $STAGING_DIR / $AWD / $MEMORY_DIR if present)
+    exec_dir = PathResolver.resolve(expand_path_variables(cwd, context))
     os.makedirs(exec_dir, exist_ok=True)
 
     # Prepare environment variables

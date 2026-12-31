@@ -16,6 +16,7 @@ from kesoku.agent.tools.media import analyze_media
 from kesoku.config import (
     KesokuConfig,
     WorkspaceConfig,
+    get_config,
 )
 from kesoku.context import KesokuContext
 from kesoku.db import DatabaseManager, Message, Session
@@ -455,6 +456,62 @@ async def test_analyze_media_tool_not_found() -> None:
     ctx = ToolContext(session_id="s1", session_workspace="ws1")
     res = await analyze_media(path="non_existent_video.mp4", context=ctx)
     assert "does not exist" in res
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw_path,rel_target",
+    [
+        ("$STAGING_DIR/star_jar_v5.png", "sessions/ws_env/star_jar_v5.png"),
+        ("${STAGING_DIR}/star_jar_v5.png", "sessions/ws_env/star_jar_v5.png"),
+        ("$AWD/awd_sample.png", "awd/awd_sample.png"),
+    ],
+)
+async def test_analyze_media_expands_path_variables(tmp_path, raw_path: str, rel_target: str) -> None:
+    """`analyze_media` expands `$STAGING_DIR` / `${STAGING_DIR}` / `$AWD` consistently with `read_file`."""
+    from kesoku.agent.tools.media import analyze_media
+
+    cfg = get_config()
+    old_awd, old_sessions = cfg.agent_working_dir, cfg.workspace.sessions_dir
+    cfg.agent_working_dir = str(tmp_path / "awd")
+    cfg.workspace.sessions_dir = str(tmp_path / "sessions")
+    os.makedirs(cfg.agent_working_dir, exist_ok=True)
+    try:
+        media_file = tmp_path / rel_target
+        media_file.parent.mkdir(parents=True, exist_ok=True)
+        media_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        mock_llm = MagicMock()
+        mock_llm.generate = AsyncMock(return_value=LLMResponse(content="Round clear glass star jar."))
+        mock_gateway = MagicMock()
+        mock_gateway.context.get_llm.return_value = mock_llm
+        ctx = ToolContext(session_id="sess_env", session_workspace="ws_env", gateway=mock_gateway)
+
+        res = await analyze_media(path=raw_path, prompt="Describe the jar.", context=ctx)
+        assert res == "Round clear glass star jar."
+        att = mock_llm.generate.call_args.kwargs["history"][0].metadata["attachments"][0]
+        assert att["path"] == str(media_file)
+        assert att["mime_type"] == "image/png"
+    finally:
+        cfg.agent_working_dir, cfg.workspace.sessions_dir = old_awd, old_sessions
+
+
+@pytest.mark.asyncio
+async def test_run_shell_command_cwd_expands_staging_dir(tmp_path) -> None:
+    """`run_shell_command` expands `$STAGING_DIR` in `cwd` instead of creating a literal `$STAGING_DIR` directory."""
+    cfg = get_config()
+    old_awd, old_sessions = cfg.agent_working_dir, cfg.workspace.sessions_dir
+    cfg.agent_working_dir = str(tmp_path / "awd")
+    cfg.workspace.sessions_dir = str(tmp_path / "sessions")
+    os.makedirs(cfg.agent_working_dir, exist_ok=True)
+    try:
+        ctx = ToolContext(session_id="sess_cwd", session_workspace="ws_cwd")
+        res = await run_shell_command("pwd", cwd="$STAGING_DIR", context=ctx)
+        expected_dir = str((tmp_path / "sessions" / "ws_cwd").resolve())
+        assert expected_dir in res
+        assert not (tmp_path / "awd" / "$STAGING_DIR").exists()
+    finally:
+        cfg.agent_working_dir, cfg.workspace.sessions_dir = old_awd, old_sessions
 
 
 @pytest.mark.asyncio

@@ -629,3 +629,43 @@ def test_read_and_update_file_expands_memory_dir(tmp_path, path: str) -> None:
     finally:
         cfg.agent_working_dir, cfg.workspace.roles_dir = old_awd, old_roles
 
+
+def test_update_file_parallel_same_file_no_lost_edits(staging_cfg) -> None:
+    """Concurrent `update_file` calls targeting disjoint blocks of one file never lose edits or read 0 lines."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ctx = ToolContext(session_id="sess_par", session_workspace="sess_par")
+    path = "$STAGING_DIR/pillow_fight_physics.html"
+    blocks = [f"const BLOCK_{i} = 'old_{i}';\n" + f"// padding line {i}\n" * 40 for i in range(6)]
+    create_res = update_file(path, None, "".join(blocks), context=ctx)
+    assert create_res.startswith("Success: Created"), create_res
+
+    def _edit(i: int) -> str:
+        return update_file(path, f"const BLOCK_{i} = 'old_{i}';", f"const BLOCK_{i} = 'new_{i}';", context=ctx)
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_edit, range(6)))
+
+    assert all(r.startswith("Success: Updated") for r in results), results
+    final_text = (staging_cfg / "sessions" / "sess_par" / "pillow_fight_physics.html").read_text(encoding="utf-8")
+    for i in range(6):
+        assert f"const BLOCK_{i} = 'new_{i}';" in final_text
+        assert f"const BLOCK_{i} = 'old_{i}';" not in final_text
+
+
+def test_update_file_parallel_create_same_file_exactly_one_wins(staging_cfg) -> None:
+    """Concurrent create-mode `update_file` calls on the same new path serialize cleanly with one winner."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    ctx = ToolContext(session_id="sess_par_create", session_workspace="sess_par_create")
+    path = "$STAGING_DIR/once.txt"
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: update_file(path, None, f"payload-{i}\n", context=ctx), range(4)))
+
+    successes = [r for r in results if r.startswith("Success: Created")]
+    rejects = [r for r in results if "already exists" in r]
+    assert len(successes) == 1 and len(rejects) == 3, results
+    content = (staging_cfg / "sessions" / "sess_par_create" / "once.txt").read_text(encoding="utf-8")
+    assert content.startswith("payload-") and content.endswith("\n")
+

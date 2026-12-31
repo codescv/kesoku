@@ -1,8 +1,13 @@
 """File management tools for Kesoku AI Agent."""
 
+import contextlib
 import difflib
 import os
 import re
+import tempfile
+import threading
+import weakref
+from collections.abc import Iterator
 
 from kesoku.agent.tools.registry import ToolContext, default_registry
 from kesoku.config import get_config
@@ -32,6 +37,55 @@ _HINT_LINE_MAX_CHARS = 200
 _MATCH_LIST_MAX = 10
 _MATCH_CONTEXT_MAX = 3
 _MATCH_CONTEXT_LINES = 2
+
+
+class _PathLock:
+    """Weak-referenceable wrapper around a `threading.Lock` for per-path serialization."""
+
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        """Initialize an unlocked per-path mutex."""
+        self.lock = threading.Lock()
+
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: weakref.WeakValueDictionary[str, _PathLock] = weakref.WeakValueDictionary()
+
+
+@contextlib.contextmanager
+def _file_lock(resolved_path: str) -> Iterator[None]:
+    """Serialize concurrent `update_file` calls targeting the same canonical file path."""
+    key = os.path.realpath(resolved_path)
+    with _FILE_LOCKS_GUARD:
+        holder = _FILE_LOCKS.get(key)
+        if holder is None:
+            holder = _PathLock()
+            _FILE_LOCKS[key] = holder
+    with holder.lock:
+        yield
+
+
+def _atomic_write_text(resolved_path: str, content: str) -> None:
+    """Atomically write UTF-8 `content` via a same-directory temp file and `os.replace`."""
+    parent = os.path.dirname(resolved_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    existing_mode: int | None = None
+    with contextlib.suppress(OSError):
+        existing_mode = os.stat(resolved_path).st_mode & 0o7777
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(resolved_path)}.", suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, existing_mode if existing_mode is not None else 0o644)
+        os.replace(tmp_path, resolved_path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        raise
 
 
 def _resolve_role_sync(context: ToolContext | None) -> str:
@@ -550,9 +604,7 @@ def _create_file(file_name: str, resolved_path: str, new_content: str) -> str:
     if new_content == "":
         return "Error: new_content is empty."
     try:
-        os.makedirs(os.path.dirname(resolved_path), exist_ok=True)
-        with open(resolved_path, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        _atomic_write_text(resolved_path, new_content)
     except OSError as e:
         return f"Error creating file '{file_name}': {e}"
     return f"Success: Created file '{file_name}' ({_count_lines(new_content)} lines)."
@@ -592,43 +644,43 @@ def update_file(
     if mem_target is not None:
         return _update_memory_file_locked(file_name, resolved_path, old_content, new_content, mem_target, context)
 
-    if old_content is None or old_content == "":
-        return _create_file(file_name, resolved_path, new_content)
+    with _file_lock(resolved_path):
+        if old_content is None or old_content == "":
+            return _create_file(file_name, resolved_path, new_content)
 
-    if not os.path.exists(resolved_path):
-        return (
-            f"Error: File '{file_name}' does not exist.{_suggestion_text(resolved_path)} "
-            "If you meant to create it, omit old_content."
-        )
+        if not os.path.exists(resolved_path):
+            return (
+                f"Error: File '{file_name}' does not exist.{_suggestion_text(resolved_path)} "
+                "If you meant to create it, omit old_content."
+            )
 
-    try:
-        with open(resolved_path, encoding="utf-8") as f:
-            content = f.read()
-    except (OSError, UnicodeDecodeError) as e:
-        return f"Error reading file '{file_name}': {e}"
+        try:
+            with open(resolved_path, encoding="utf-8") as f:
+                content = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            return f"Error reading file '{file_name}': {e}"
 
-    needle = old_content
-    note = ""
-    offsets = _find_all(content, needle)
-    stripped = _strip_line_number_prefixes(old_content) if not offsets else None
-    if not offsets and stripped:
-        # The model pasted read_file output including the `N: ` prefixes; retry without them.
-        stripped_offsets = _find_all(content, stripped)
-        if stripped_offsets:
-            needle, offsets = stripped, stripped_offsets
-            note = " (note: stripped read_file line-number prefixes from old_content)"
+        needle = old_content
+        note = ""
+        offsets = _find_all(content, needle)
+        stripped = _strip_line_number_prefixes(old_content) if not offsets else None
+        if not offsets and stripped:
+            # The model pasted read_file output including the `N: ` prefixes; retry without them.
+            stripped_offsets = _find_all(content, stripped)
+            if stripped_offsets:
+                needle, offsets = stripped, stripped_offsets
+                note = " (note: stripped read_file line-number prefixes from old_content)"
 
-    if not offsets:
-        return _not_found_message(file_name, content, old_content, stripped)
-    if len(offsets) > 2:
-        return _too_many_matches_message(file_name, content, needle, offsets)
+        if not offsets:
+            return _not_found_message(file_name, content, old_content, stripped)
+        if len(offsets) > 2:
+            return _too_many_matches_message(file_name, content, needle, offsets)
 
-    new_file_content = content.replace(needle, new_content)
-    try:
-        with open(resolved_path, "w", encoding="utf-8") as f:
-            f.write(new_file_content)
-    except OSError as e:
-        return f"Error writing to file '{file_name}': {e}"
+        new_file_content = content.replace(needle, new_content)
+        try:
+            _atomic_write_text(resolved_path, new_file_content)
+        except OSError as e:
+            return f"Error writing to file '{file_name}': {e}"
 
     # Report where the new text now lives (offsets shift by the length delta of earlier replacements).
     delta = len(new_content) - len(needle)

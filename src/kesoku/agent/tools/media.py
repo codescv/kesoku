@@ -5,6 +5,7 @@ import mimetypes
 import os
 
 from kesoku.agent.llm import get_llm
+from kesoku.agent.tools.file import expand_path_variables
 from kesoku.agent.tools.registry import ToolContext, default_registry
 from kesoku.constants import MessageRole, MessageType
 from kesoku.db import Message
@@ -27,6 +28,7 @@ async def analyze_media(
 
     Args:
         path: Target path to the multimedia file (image, audio, video).
+            `$STAGING_DIR`, `$AWD`, and `$MEMORY_DIR` are expanded.
         prompt: Question or analysis prompt to execute against the file.
         context: Optional tool execution context.
 
@@ -36,8 +38,9 @@ async def analyze_media(
     if not context:
         return "Error: ToolContext is missing."
 
+    expanded_path = expand_path_variables(path, context)
     resolved_path = None
-    abs_path = PathResolver.resolve(path)
+    abs_path = PathResolver.resolve(expanded_path)
     ready_deferred_path, deferred_error = await wait_for_deferred_file(
         [abs_path],
         poll_interval=0.5,
@@ -50,9 +53,9 @@ async def analyze_media(
         resolved_path = ready_deferred_path
     elif await async_exists(abs_path):
         resolved_path = abs_path
-    elif context.session_workspace and not os.path.isabs(path):
+    elif context.session_workspace and not os.path.isabs(expanded_path):
         try:
-            staging_path = os.path.join(PathResolver.get_session_staging_dir(context.session_workspace), path)
+            staging_path = os.path.join(PathResolver.get_session_staging_dir(context.session_workspace), expanded_path)
         except OSError:
             staging_path = None
         if staging_path:
